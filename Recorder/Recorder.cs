@@ -22,7 +22,7 @@ public static partial class Recorder
     private sealed record Ticket(long Number, string Segment) { public bool Accepted; }
     private static readonly ConditionalWeakTable<GameAction, Ticket> tickets = new();
     private static readonly Dictionary<(ulong, uint), Ticket?> choices = new();
-    private static StreamWriter? writer;
+    private static RunJournal? writer;
     private static string segment = "";
     private static long sequence;
     private static long nextTicket;
@@ -65,10 +65,11 @@ public static partial class Recorder
         if (writer == null || (ticket != null && ticket.Segment != segment)) return;
         var run = RunManager.Instance.DebugOnlyGetState();
         var battle = CombatManager.Instance.DebugOnlyGetState();
-        writer.WriteLine(JsonSerializer.Serialize(new {
+        writer.Record(new {
+            segment,
             seq = ++sequence, kind, action = ticket?.Number, combat,
             floor = run?.TotalFloor, turn = battle?.RoundNumber, data
-        }));
+        });
     }
 
     private static Ticket? Find(GameAction? action) =>
@@ -89,14 +90,30 @@ public static partial class Recorder
             string directory = System.IO.Path.Combine(ProjectSettings.GlobalizePath(
                 UserDataPathProvider.GetProfileScopedBasePath(SaveManager.Instance.CurrentProfileId)), "spire-review");
             Directory.CreateDirectory(directory);
-            writer = new StreamWriter(System.IO.Path.Combine(directory, segment + ".jsonl")) { AutoFlush = true };
-            sequence = nextTicket = combat = 0;
-            Write("segment_started", data: new {
-                schema = 1, segment, loadedSave = loadedSaves.TryGetValue(__result, out var load) ? load.Hash : null, historyStartTime = ____startTime, profile = SaveManager.Instance.CurrentProfileId,
+            var character = __result.Players[0].Character.Id.Entry;
+            var profile = SaveManager.Instance.CurrentProfileId;
+            var identity = System.Text.Encoding.UTF8.GetBytes($"{____startTime}|{character}|{__result.Rng.StringSeed}");
+            string runId = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(identity));
+            var header = new {
+                schema = 2, runId, historyStartTime = ____startTime, profile,
                 mode = __result.GameMode.ToString(), ascension = __result.AscensionLevel,
-                character = __result.Players[0].Character.Id.Entry, recorder = "0.1.0",
-                assembly = typeof(GameAction).Module.ModuleVersionId, modelComparable = false
-            });
+                custom = __result.IsCustomGame, modifiers = __result.Modifiers.Select(m => m.Id.Entry).ToArray(),
+                character, recorder = "0.2.0", game = typeof(GameAction).Module.ModuleVersionId, modelComparable = false
+            };
+            string? diagnostic = null;
+            if (File.Exists(System.IO.Path.Combine(directory, "diagnostics.enabled")))
+            {
+                var folder = System.IO.Path.Combine(directory, "diagnostics");
+                Directory.CreateDirectory(folder);
+                diagnostic = System.IO.Path.Combine(folder, segment + ".jsonl");
+            }
+            loadedSaves.TryGetValue(__result, out var load);
+            writer = new RunJournal(System.IO.Path.Combine(directory, $"{____startTime}-{runId}.review.jsonl"),
+                header, load?.Hash, diagnostic);
+            if (load?.RewrittenHash is string alias && alias != load.Hash)
+                writer.Commit(writer.Cursor, alias);
+            sequence = nextTicket = combat = 0;
+            Write("segment_started", data: new { segment });
             __instance.PlayerChoiceSynchronizer.PlayerChoiceReceived += OnChoice;
         });
     }
@@ -199,7 +216,13 @@ public static partial class Recorder
     [HarmonyPatch(typeof(RunManager), nameof(RunManager.OnEnded))]
     private static class End
     {
-        static void Postfix(bool isVictory) => Safe(() => Write("run_ended", data: new { isVictory }));
+        static void Prefix(RunManager __instance, out bool __state) => __state = !__instance.HasRunEnded;
+        static void Postfix(bool isVictory, bool __state) => Safe(() =>
+        {
+            if (!__state || writer == null) return;
+            Write("run_ended", data: new { isVictory });
+            writer.Commit(writer.Cursor, null);
+        });
     }
 
     [HarmonyPatch(typeof(RunManager), nameof(RunManager.CleanUp))]

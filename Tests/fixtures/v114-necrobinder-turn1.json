@@ -1,0 +1,102 @@
+[
+  {
+    "seq": 3,
+    "kind": "manual_attempt",
+    "action": 1
+  },
+  {
+    "seq": 4,
+    "kind": "submitted",
+    "action": 1,
+    "type": "PlayCardAction"
+  },
+  {
+    "seq": 5,
+    "kind": "accepted",
+    "action": 1
+  },
+  {
+    "seq": 6,
+    "kind": "execution_started",
+    "action": 1
+  },
+  {
+    "seq": 7,
+    "kind": "play_committed",
+    "action": 1
+  },
+  {
+    "seq": 8,
+    "kind": "choice_reserved",
+    "action": 1
+  },
+  {
+    "seq": 9,
+    "kind": "paused_for_choice",
+    "action": 1
+  },
+  {
+    "seq": 10,
+    "kind": "visible_hand_options",
+    "action": 1
+  },
+  {
+    "seq": 11,
+    "kind": "visible_hand_options",
+    "action": 1
+  },
+  {
+    "seq": 12,
+    "kind": "visible_hand_options",
+    "action": 1
+  },
+  {
+    "seq": 13,
+    "kind": "choice_result",
+    "action": 1,
+    "cards": [
+      2
+    ]
+  },
+  {
+    "seq": 14,
+    "kind": "resume_queued",
+    "action": 1
+  },
+  {
+    "seq": 15,
+    "kind": "resumed",
+    "action": 1
+  },
+  {
+    "seq": 16,
+    "kind": "execution_returned",
+    "action": 1
+  },
+  {
+    "seq": 17,
+    "kind": "submitted",
+    "action": 2,
+    "type": "EndPlayerTurnAction"
+  },
+  {
+    "seq": 18,
+    "kind": "accepted",
+    "action": 2
+  },
+  {
+    "seq": 19,
+    "kind": "execution_started",
+    "action": 2
+  },
+  {
+    "seq": 20,
+    "kind": "player_ended_turn",
+    "action": 2
+  },
+  {
+    "seq": 21,
+    "kind": "execution_returned",
+    "action": 2
+  }
+]

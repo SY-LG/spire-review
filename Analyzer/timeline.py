@@ -20,7 +20,39 @@ def read_segment(path):
     return rows
 
 
+def read_journal(path):
+    batches = {}
+    incomplete = False
+    with path.open("rb") as stream:
+        header = json.loads(stream.readline())
+        if header.get("schema") != 2:
+            raise ValueError("Unsupported journal schema")
+        for line in stream:
+            if not line.endswith(b"\n"):
+                incomplete = True
+                break
+            batch = json.loads(line)
+            index, parent = batch["id"], batch["parent"]
+            if index != len(batches) + 1 or not 0 <= parent < index:
+                raise ValueError("Invalid journal lineage")
+            batches[index] = batch
+    lineage = []
+    head = len(batches)
+    while head:
+        batch = batches[head]
+        lineage.append(batch["events"])
+        head = batch["parent"]
+    result = [{"kind": "run_header", "data": header}]
+    result.extend(row for batch in reversed(lineage) for row in batch)
+    if incomplete:
+        result.append({"kind": "gap", "reason": "incomplete final batch"})
+    return result
+
+
 def resolve(path):
+    with path.open("rb") as stream:
+        if json.loads(stream.readline()).get("schema") == 2:
+            return read_journal(path)
     chosen = read_segment(path)
     metadata = chosen[0]["data"]
     if metadata["schema"] != 1:

@@ -10,8 +10,9 @@ namespace SpireReviewRecorder;
 
 public static partial class Recorder
 {
-    private sealed record LoadedSave(string Hash);
-    private sealed record Checkpoint(string Segment, long Cursor, string Hash);
+    private sealed record LoadedSave(string Hash, string? RewrittenHash = null);
+    private static readonly ConditionalWeakTable<SerializableRun, LoadedSave> origins = new();
+    private sealed record Checkpoint(string Segment, long Cursor, string Hash, object? Boundary);
     private static readonly ConditionalWeakTable<RunState, LoadedSave> loadedSaves = new();
 
     // Hash only. The native save can contain hidden information and never enters the trace.
@@ -22,13 +23,45 @@ public static partial class Recorder
         return Convert.ToHexString(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(node)));
     }
 
+    // Model the same JSON -> DTO step as LoadRunSave: converters can fill defaults.
+    private static string StoredFingerprint(SerializableRun snapshot)
+    {
+        var typeInfo = JsonSerializationUtility.GetTypeInfo<SerializableRun>();
+        byte[] bytes = JsonSerializer.SerializeToUtf8Bytes(snapshot, typeInfo);
+        var loaded = JsonSerializer.Deserialize(bytes, typeInfo)
+            ?? throw new InvalidDataException("Could not round-trip native save");
+        return Fingerprint(loaded);
+    }
+
+    [HarmonyPatch(typeof(RunSaveManager), nameof(RunSaveManager.LoadRunSave))]
+    private static class NativeRead
+    {
+        static void Postfix(ReadSaveResult<SerializableRun> __result)
+        {
+            if (__result.Success && __result.SaveData is { } save)
+                Safe(() => origins.AddOrUpdate(save, new LoadedSave(Fingerprint(save))));
+        }
+    }
+
+    [HarmonyPatch(typeof(RunManager), nameof(RunManager.CanonicalizeSave))]
+    private static class Canonicalized
+    {
+        static void Postfix(SerializableRun save, SerializableRun __result)
+        {
+            if (origins.TryGetValue(save, out var origin)) origins.AddOrUpdate(__result, origin);
+        }
+    }
+
     [HarmonyPatch(typeof(RunManager), nameof(RunManager.SetUpSavedSingleplayer))]
     private static class Restore
     {
         static void Prefix(RunState state, SerializableRun save)
         {
             var marker = new LoadedSave("unresolved");
-            Safe(() => marker = new LoadedSave(Fingerprint(save)));
+            Safe(() => {
+                string rewritten = Fingerprint(save);
+                marker = new LoadedSave(origins.TryGetValue(save, out var original) ? original.Hash : rewritten, StoredFingerprint(save));
+            });
             loadedSaves.AddOrUpdate(state, marker);
         }
     }
@@ -40,7 +73,15 @@ public static partial class Recorder
         {
             Checkpoint? checkpoint = null;
             if (!isMultiplayer && writer != null)
-                Safe(() => checkpoint = new Checkpoint(segment, sequence, Fingerprint(save)));
+                Safe(() =>
+                {
+                    var room = save.PreFinishedRoom;
+                    object? boundary = room is { IsPreFinished: true, EncounterId: not null }
+                        ? new { kind = "combat_victory_saved", floor = save.FloorReached, segment, combat,
+                            turn = MegaCrit.Sts2.Core.Combat.CombatManager.Instance.DebugOnlyGetState()?.RoundNumber }
+                        : null;
+                    checkpoint = new Checkpoint(segment, writer.Cursor, StoredFingerprint(save), boundary);
+                });
             __state = checkpoint;
         }
 
@@ -53,7 +94,7 @@ public static partial class Recorder
         {
             await original;
             if (segment == checkpoint.Segment)
-                Safe(() => Write("checkpoint", data: new { hash = checkpoint.Hash, cursor = checkpoint.Cursor }));
+                Safe(() => writer?.Commit(checkpoint.Cursor, checkpoint.Hash, checkpoint.Boundary));
         }
     }
 }

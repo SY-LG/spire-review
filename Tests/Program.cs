@@ -12,6 +12,7 @@ internal class Program
             var file = Path.Combine(directory, name.Name + ".dll");
             return File.Exists(file) ? context.LoadFromAssemblyPath(file) : null;
         };
+        JournalTest.Verify();
         Verify();
     }
 
@@ -23,7 +24,7 @@ internal class Program
         {
             harmony.PatchAll(typeof(Recorder).Assembly);
             foreach (var m in harmony.GetPatchedMethods()) Console.WriteLine($"{m.DeclaringType?.Name}.{m.Name}");
-            if (harmony.GetPatchedMethods().Count() != 11) throw new Exception("Incomplete patch set");
+            if (harmony.GetPatchedMethods().Count() != 13) throw new Exception("Incomplete patch set");
         }
         finally { harmony.UnpatchAll(harmony.Id); }
     }
