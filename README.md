@@ -1,6 +1,6 @@
 # SpireReview · v0.114.0
 
-## 记录器 0.3.0
+## 记录器 0.4.0
 
 安装包是 `dist/SpireReviewRecorder/`。退出游戏，把整个目录复制到游戏的 `mods` 目录，覆盖旧版。记录位于当前 profile 的 `spire-review/`。在工作目录下的项目内运行 `.\build.ps1` 可重新构建、验证和打包。
 
@@ -14,9 +14,9 @@
 python Analyzer/timeline.py '完整路径\对应对局.review.jsonl'
 ```
 
-分析器也能读取 0.1.0 片段。安装新版前开始的一局，如果找不到新版检查点，第一次继续时会有前史缺口。动作编号按 (segment, action) 使用。0.3.0 在手动出牌、结束回合、嵌套手牌选择和确认输入时采集公开观察。observation_format 记录本次载入的编码器、schema、有效 resetFlags 和词表/目录哈希。默认申请 Calc6r4 格式（134216475）。decision_frame.bytes 为 Base64 SPOB 原始帧；rows 的零起始行号对应帧内 ACTIONS 表。rows 中的牌实例和目标用于核对，不能当模型输入。step 在片段内递增，autoSteps 固定为 0，完整对局的模型历史仍待实现。
+分析器也能读取 0.1.0 片段。安装新版前开始的一局，如果找不到新版检查点，第一次继续时会有前史缺口。动作编号按 (segment, action) 使用。0.3.1 在手动出牌、结束回合及战斗手牌选择窗口首次显示候选时采集公开观察。observation_format 记录本次载入的编码器、schema、有效 resetFlags 和词表/目录哈希。默认申请 Calc6r4 格式（134216475）。decision_frame.bytes 为 Base64 SPOB 原始帧；rows 的零起始行号对应帧内 ACTIONS 表。rows 中的牌实例和目标用于核对，不能当模型输入。step 在片段内递增，autoSteps 固定为 0，完整对局的模型历史仍待实现。
 
-inputIndex 仅关联当次输入。出牌须再核对同一动作的 play_committed，结束回合须有 player_ended_turn，手牌多选应按 choice 核对最终 choice_result 数组。uiOnly 的确认点击保留在过程记录。decision_gap、索引为空、输入取消和上下文不连续的步骤均不能用于自动判定分歧。旧版片段仍可读取。头部 modelComparable 保持 false，直至离线模型兼容性完成验证。
+inputIndex 仅关联当次输入。出牌须再核对同一动作的 play_committed，结束回合须有 player_ended_turn，手牌多选应按 choice 核对最终 choice_result 数组。手牌单选与多选均按一个窗口计一次决策。开窗帧的 inputIndex 为空，candidates 将每张候选牌实例映射到初始动作行，按 choice_result 的实例集合核对最终选择。赛后可对初始候选按模型偏好排序。decision_gap、索引为空、输入取消和上下文不连续的步骤均不能用于自动判定分歧。旧版片段仍可读取。头部 modelComparable 保持 false，直至离线模型兼容性完成验证。
 
 如需诊断 F5 前的未提交操作，在 profile 的 `spire-review` 目录创建空文件 `diagnostics.enabled`，下一次开始或继续游戏时生效。逐次尝试写在 `diagnostics/`。默认只写正式对局。
 
@@ -51,3 +51,11 @@ inputIndex 仅关联当次输入。出牌须再核对同一动作的 play_commit
 3. **公开观察与离线模型**。从固定提交引入编码器及只读游戏适配，记录原始帧、动作索引、目标、schema、reset_flags、词表与目录哈希。队列不稳定或场景不完整时保留操作并标缺失。在相同权重与帧序列上对齐参考引擎，按玩家实际索引更新 history/cycle/UXGuard；未知选择不得沿用 pending_recommended。不能证明上下文连续的步骤标为不可比较。分析结果另存权重 SHA-256、版本和修正元数据。
 4. **战斗外**。分别验证地图、选牌奖励、其他奖励、事件、商店与火堆，从提交到接受逐项建立映射，纳入同一有效历史。
 5. **展示**。本地选择已录对局，按楼层、战斗、回合展示当时局面、玩家动作与 UXGuard 最终推荐，支持筛选分歧和展开操作；概率为动作偏好，P(win) 为局面估计。只对高可信已匹配记录统计分歧。
+
+## 离线分析器 0.2.0
+
+用法与结果字段见 Analyzer/README.md。独立发布包由 python Tools/package_analyzer.py 生成。
+
+## 0.4.0 战斗外采集与 0.2.0 离线复盘
+
+地图按实际新增的访问坐标确认；普通事件按选项进入 Chosen 确认；商店、火堆、奖励以返回结果确认。卡牌奖励打开与领取分别记录。牌组窗口通过网络结果中的牌组索引，普通候选网格通过原始候选索引关联。特殊事件小游戏、部分自动推进与跨幕选项仍待适配。离线回归使用合成样例，真实房间仍待验证。独立发布包包含 Analyzer/viewer.html。

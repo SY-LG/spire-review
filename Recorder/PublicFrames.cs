@@ -2,7 +2,7 @@ using HarmonyLib;
 using MegaCrit.Sts2.Core.Debug;
 using MegaCrit.Sts2.Core.Entities.Multiplayer;
 using MegaCrit.Sts2.Core.Models;
-using MegaCrit.Sts2.Core.Nodes.Cards.Holders;
+using System.Runtime.CompilerServices;
 using MegaCrit.Sts2.Core.Nodes.Combat;
 using SpireAdvisor.Advisor;
 using SpireAdvisor.Decisions;
@@ -18,6 +18,8 @@ public static partial class Recorder
     private static FrameSource? frames;
     private static string? hookError;
     private static int frameStep;
+    private sealed record Reservation(ulong Player, uint Choice);
+    private static readonly ConditionalWeakTable<SelectionPrompt, Reservation> handChoices = new();
 
     private static void InstallFrameHooks()
     {
@@ -45,7 +47,7 @@ public static partial class Recorder
             var scanner = new Scanner(frames);
             SpireAdvisor.Entry.Loop = scanner;
             scanner.EnsureRunContext();
-            Write("observation_format", data: new { encoder = EncoderCommit, schema = SchemaV1.Version,
+            Write("observation_format", data: new { encoder = EncoderCommit, roomDecisions = true, schema = SchemaV1.Version,
                 resetFlags = frames.EffectiveResetFlags, vocabHash = frames.VocabHash,
                 catalogHash = unchecked((uint)frames.CatalogHash), frames.VersionWarning });
         }
@@ -59,7 +61,7 @@ public static partial class Recorder
     // NetCombatCard identifies the physical hand card for the lifetime of this combat.
     // A selection row, in contrast, may represent a public class of equivalent cards.
     internal sealed record ActionRow(int index, Verb verb, int seat, string kind, int source,
-        int targetOrdinal, int aux, int flags, uint? instance, uint? targetId);
+        int targetOrdinal, int aux, int flags, uint? instance, uint? targetId, string? label = null, int? price = null);
 
     internal static int? MatchRow(IEnumerable<ActionRow> rows, Verb verb, uint? instance, uint? target, int ordinal)
     {
@@ -96,7 +98,8 @@ public static partial class Recorder
         }
     }
 
-    private static void CaptureFrame(Ticket? ticket, Verb verb, CardModel? card = null, uint? target = null)
+    private static void CaptureFrame(Ticket? ticket, Verb verb, CardModel? card = null, uint? target = null,
+        SelectionPrompt? opening = null, CardModel[]? options = null, RoomInput? room = null, string? selectionIds = null)
     {
         if (writer == null) return;
         uint? choice = null;
@@ -104,31 +107,38 @@ public static partial class Recorder
         {
             var scanner = SpireAdvisor.Entry.Loop;
             if (scanner == null || frames == null) throw new InvalidOperationException("encoder_unavailable");
-            bool hand = verb is Verb.SelectCard or Verb.ConfirmSelection;
-            var scan = scanner.Scan();
+            bool hand = options != null;
+            if (hand && opening == null) throw new InvalidOperationException("missing_opening_prompt");
+            if (opening != null && handChoices.TryGetValue(opening, out var reservation) &&
+                choices.TryGetValue((reservation.Player, reservation.Choice), out var parent))
+            {
+                choice = reservation.Choice;
+                ticket = parent;
+            }
+            var scan = scanner.Scan(opening, options);
             if (scan.State is not (ScanState.Ask or ScanState.Auto))
                 throw new InvalidOperationException(scan.Note.Length == 0 ? scan.State.ToString() : scan.Note);
             var d = scan.Decision;
-            if (d.Kind != (hand ? DecisionKind.CardSelect : DecisionKind.Combat))
+            if (d.Kind != (room?.Kind ?? (hand ? DecisionKind.CardSelect : DecisionKind.Combat)))
                 throw new InvalidOperationException("unexpected_decision_" + d.Kind);
-            int ordinal = -1;
-            if (hand)
-            {
-                var selection = scan.Selection ?? throw new InvalidOperationException("missing_prompt");
-                if (selection.Prompt.ChoiceContext is MegaCrit.Sts2.Core.GameActions.Multiplayer.GameActionPlayerChoiceContext ctx)
-                    ticket = Find(ctx.Action);
-                var owner = selection.Prompt.Player.NetId;
-                var pending = choices.Where(k => k.Key.Item1 == owner && ticket != null && k.Value == ticket).ToArray();
-                if (pending.Length == 1) choice = pending[0].Key.Item2;
-                if (card != null) ordinal = selection.OrdinalOf(card);
-            }
             var rows = d.Actions.Select((a, i) => new ActionRow(i, a.Verb, a.Seat, a.Source.Kind.ToString(),
                 a.Source.Index, a.Target.Index, a.Aux, (int)a.Flags,
-                a.Source.Kind == RefKind.Card ? NetCombatCard.FromModel(a.Source.Card).CombatCardIndex : null,
-                a.Target.Kind == RefKind.Creature ? a.Target.Creature.CombatId : null)).ToArray();
+                room == null && selectionIds == null && a.Source.Kind == RefKind.Card ? NetCombatCard.FromModel(a.Source.Card).CombatCardIndex : null,
+                a.Target.Kind == RefKind.Creature ? a.Target.Creature.CombatId : null, room == null ? null : RoomLabel(a), (a.Source.Object as MegaCrit.Sts2.Core.Entities.Merchant.MerchantEntry)?.Cost)).ToArray();
             uint? instance = card == null ? null : NetCombatCard.FromModel(card).CombatCardIndex;
-            int? inputIndex = MatchRow(rows, verb, instance, target, ordinal);
-            if (hand && choice == null) inputIndex = null;
+            int? inputIndex = hand ? null : MatchRow(rows, verb, instance, target, -1);
+            if (room != null) inputIndex = room.Match(d);
+            int CandidateId(CardModel c)
+            {
+                if (selectionIds == "deckCards") return checked((int)NetDeckCard.FromModel(c).DeckIndex);
+                if (selectionIds != "indexes") return checked((int)NetCombatCard.FromModel(c).CombatCardIndex);
+                var original = opening!.GivenCards ?? opening.GivenResults?.Select(r => r.Card).ToArray();
+                if (original == null) throw new InvalidDataException("missing_original_candidates");
+                var indices = Enumerable.Range(0, original.Count).Where(i => ReferenceEquals(original[i], c)).ToArray();
+                return indices.Length == 1 ? indices[0] : throw new InvalidDataException("ambiguous_candidate_index");
+            }
+            var candidates = options?.Select(c => new { card = c.Id.Entry, instance = CandidateId(c),
+                row = MatchRow(rows, Verb.SelectCard, null, null, scan.Selection!.OrdinalOf(c)) }).ToArray();
             var stats = frames.Encoder.Stats;
             var overflows = stats.Overflows;
             var orderErrors = stats.ActionOrderViolations;
@@ -139,8 +149,11 @@ public static partial class Recorder
             ValidateFrame(bytes, rows, frames.VocabHash, unchecked((uint)frames.CatalogHash));
             Write("decision_frame", ticket, new { step, choice, prompt = scan.Selection?.Prompt.Serial,
                 uiOnly = scan.UiOnly, autoIndex = scan.AutoIndex, kind = d.Kind.ToString(), input = verb.ToString(),
-                instance, target, rows, bytes, inputIndex,
-                status = hand && choice == null ? "unlinked_choice" : inputIndex.HasValue ? "matched_input" : "unmatched_input" });
+                roomView = (room != null || selectionIds != null) ? RoomView() : null,
+                instance, target, rows, bytes, inputIndex, candidates, roomInput = room != null || selectionIds != null, selectionIds,
+                singleOffer = opening?.Kind == CardSelectKind.ChooseACard, skipAllowed = opening?.CanSkip,
+                minSelect = scan.Selection?.Context.MinSelect, maxSelect = scan.Selection?.Context.MaxSelect,
+                status = hand ? (choice.HasValue ? "awaiting_result" : "unlinked_choice") : inputIndex.HasValue ? "matched_input" : "unmatched_input" });
         }
         catch (Exception e)
         {
@@ -148,31 +161,4 @@ public static partial class Recorder
         }
     }
 
-    [HarmonyPatch(typeof(NPlayerHand), "SelectCardInSimpleMode")]
-    private static class HandPick
-    {
-        static void Prefix(NHandCardHolder holder) => Safe(() => CaptureFrame(CurrentTicket(), Verb.SelectCard, holder.CardNode?.Model));
-    }
-
-    [HarmonyPatch(typeof(NPlayerHand), "SelectCardInUpgradeMode")]
-    private static class HandUpgradePick
-    {
-        static void Prefix(NHandCardHolder holder) => Safe(() => CaptureFrame(CurrentTicket(), Verb.SelectCard, holder.CardNode?.Model));
-    }
-
-    [HarmonyPatch(typeof(NPlayerHand), nameof(NPlayerHand.DeselectCard))]
-    private static class HandDeselect
-    {
-        static void Prefix(MegaCrit.Sts2.Core.Nodes.Cards.NCard card) => Safe(() =>
-        {
-            if (writer != null) Write("decision_gap", CurrentTicket(), new { input = "DeselectCard",
-                instance = card.Model == null ? (uint?)null : NetCombatCard.FromModel(card.Model).CombatCardIndex, reason = "no_policy_undo_row" });
-        });
-    }
-
-    [HarmonyPatch(typeof(NPlayerHand), "OnSelectModeConfirmButtonPressed")]
-    private static class HandConfirm
-    {
-        static void Prefix() => Safe(() => CaptureFrame(CurrentTicket(), Verb.ConfirmSelection));
-    }
 }

@@ -14,5 +14,6 @@ $dist = Join-Path $PSScriptRoot 'dist/SpireReviewRecorder'
 New-Item -ItemType Directory -Force $dist | Out-Null
 Copy-Item "$PSScriptRoot/Recorder/bin/Release/net9.0/SpireReviewRecorder.dll","$PSScriptRoot/Recorder/SpireReviewRecorder.json" -Destination $dist
 
-Copy-Item "$PSScriptRoot/vendor/spire-advisor/vocab" -Recurse -Force -Destination $dist
+New-Item -ItemType Directory -Force "$dist/vocab" | Out-Null
+Copy-Item "$PSScriptRoot/vendor/spire-advisor/vocab/vocab.json","$PSScriptRoot/vendor/spire-advisor/vocab/catalog.json" -Force -Destination "$dist/vocab"
 Copy-Item "$PSScriptRoot/vendor/spire-advisor/LICENSE" -Destination "$dist/LICENSE-SpireAdvisor.txt"

@@ -86,6 +86,7 @@ public static partial class Recorder
             writer?.Dispose();
             writer = null;
             choices.Clear();
+            ClearRoomInputs();
             if (__instance.NetService.Type != NetGameType.Singleplayer) return;
             segment = Guid.NewGuid().ToString("N");
             string directory = System.IO.Path.Combine(ProjectSettings.GlobalizePath(
@@ -99,7 +100,7 @@ public static partial class Recorder
                 schema = 2, runId, historyStartTime = ____startTime, profile,
                 mode = __result.GameMode.ToString(), ascension = __result.AscensionLevel,
                 custom = __result.IsCustomGame, modifiers = __result.Modifiers.Select(m => m.Id.Entry).ToArray(),
-                character, recorder = "0.3.0", game = typeof(GameAction).Module.ModuleVersionId, modelComparable = false
+                character, recorder = "0.4.0", game = typeof(GameAction).Module.ModuleVersionId, modelComparable = false
             };
             string? diagnostic = null;
             if (File.Exists(System.IO.Path.Combine(directory, "diagnostics.enabled")))
@@ -197,18 +198,24 @@ public static partial class Recorder
     {
         static void Postfix(Player player, uint __result) => Safe(() =>
         {
-            if (writer == null || player.Creature.CombatState == null) return;
+            if (writer == null || (player.Creature.CombatState == null && SpireAdvisor.Game.SelectionCapture.EnteringPrompt == null)) return;
             var parent = CurrentTicket();
             choices[(player.NetId, __result)] = parent;
+            if (SpireAdvisor.Game.SelectionCapture.EnteringPrompt is { } prompt && ReferenceEquals(prompt.Player, player))
+                handChoices.AddOrUpdate(prompt, new Reservation(player.NetId, __result));
             Write("choice_reserved", parent, new { choice = __result, player = player.NetId });
         });
     }
 
     private static void OnChoice(Player player, uint choice, NetPlayerChoiceResult result) => Safe(() =>
     {
-        if (writer == null || player.Creature.CombatState == null) return;
+        if (writer == null || (player.Creature.CombatState == null && !choices.ContainsKey((player.NetId, choice)))) return;
         bool reserved = choices.Remove((player.NetId, choice), out var parent);
-        Write("choice_result", parent, new {
+        bool stableDeck = true;
+        if (deckWindows.Remove((player.NetId, choice), out var opened) && result.deckCards != null)
+            stableDeck = result.deckCards.All(c => opened.TryGetValue(c.DeckIndex, out var before) &&
+                c.DeckIndex < player.Deck.Cards.Count && ReferenceEquals(before, player.Deck.Cards[(int)c.DeckIndex]));
+        Write("choice_result", parent, new { stableDeck,
             choice, player = player.NetId, reserved, type = result.type.ToString(),
             combatCards = result.combatCards?.Select(c => c.CombatCardIndex).ToArray(),
             canonicalCards = result.canonicalCards?.Select(c => c.Id.Entry).ToArray(),
@@ -239,6 +246,7 @@ public static partial class Recorder
             writer?.Dispose();
             writer = null;
             choices.Clear();
+            ClearRoomInputs();
         });
     }
 }

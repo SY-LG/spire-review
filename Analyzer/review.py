@@ -1,0 +1,291 @@
+"""Offline combat review for committed v114 recorder journals."""
+import argparse
+import base64
+from collections import defaultdict
+import hashlib
+import json
+import os
+from pathlib import Path
+import sys
+import tempfile
+
+from timeline import resolve
+
+ROOT = Path(__file__).resolve().parents[1]
+VENDOR = ROOT / "vendor" / "spire-advisor"
+sys.path.insert(0, str(VENDOR / "server"))
+BASELINE = "7987115759ca4101ef9a0427f32696be8fe89615"
+VERSION = "0.2.0"
+ROOM_VERBS = {"Travel": 6, "ChooseOption": 11, "PickOfferCard": 12, "Proceed": 13}
+ENDINGS = {"combat_ended", "combat_won", "combat_victory_saved", "run_ended"}
+
+
+def digest(path):
+    h = hashlib.sha256()
+    with path.open("rb") as stream:
+        for block in iter(lambda: stream.read(1024 * 1024), b""):
+            h.update(block)
+    return h.hexdigest()
+
+
+def index_events(events):
+    closed, actions, choices = set(), defaultdict(list), defaultdict(list)
+    for pos, event in enumerate(events):
+        segment, action = event.get("segment"), event.get("action")
+        kind = event["kind"]
+        if kind in ENDINGS:
+            closed.add((segment, event.get("combat")))
+        if action is not None:
+            actions[segment, action].append((pos, event))
+        if kind == "choice_result":
+            choices[segment, event["data"]["choice"]].append((pos, event))
+    return closed, actions, choices
+
+
+def actual(event, actions, choices):
+    d = event["data"]
+    segment, ticket = event["segment"], event.get("action")
+    if d["kind"] == "CardSelect":
+        if d.get("candidates") is None:
+            return {"status": "legacy_selection"}, None
+        results = choices.get((segment, d.get("choice")), [])
+        if d.get("choice") is None or len(results) != 1:
+            return {"status": "missing_or_ambiguous_result"}, None
+        pos, result = results[0]
+        data = result["data"]
+        ids = d.get("selectionIds") or "combatCards"
+        if ids not in ("combatCards", "deckCards", "indexes"):
+            return {"status": "unknown_selection_id"}, None
+        if ids == "deckCards" and data.get("stableDeck") is False:
+            return {"status": "deck_changed_during_selection"}, None
+        cards = data.get(ids)
+        if d.get("status") != "awaiting_result" or not data.get("reserved") or result.get("action") != ticket or cards is None:
+            return {"status": "unlinked_result"}, None
+        if d.get("singleOffer") and d.get("skipAllowed") and cards == [-1]:
+            skip = [r["index"] for r in d["rows"] if r["verb"] == 10]
+            if len(skip) == 1:
+                return {"status": "confirmed_selection", "instances": [], "rows": skip}, pos
+        candidates = {c["instance"]: c.get("row") for c in d["candidates"]}
+        indices = [candidates.get(card) for card in cards]
+        if len(set(cards)) != len(cards) or len(candidates) != len(d["candidates"]) or any(
+            type(i) is not int or not 0 <= i < len(d["rows"]) or d["rows"][i]["verb"] != 7 for i in indices
+        ):
+            return {"status": "unmatched_selection", "instances": cards}, None
+        return {"status": "confirmed_selection", "instances": cards, "rows": indices}, pos
+    trace = actions.get((segment, ticket), [])
+    if any(e["kind"] in ("input_rejected", "cancelled", "execution_faulted") for _, e in trace):
+        return {"status": "rejected_cancelled_or_faulted"}, None
+    i = d.get("inputIndex")
+    if d.get("status") != "matched_input" or type(i) is not int or not 0 <= i < len(d["rows"]):
+        return {"status": "unmatched_input"}, None
+    row = d["rows"][i]
+    if d.get("roomInput"):
+        submitted = [e["data"] for _, e in trace if e["kind"] == "room_submitted"]
+        outcomes = [(pos, e["kind"]) for pos, e in trace if e["kind"] in ("room_confirmed", "room_declined", "room_faulted")]
+        if len(submitted) != 1 or submitted[0]["kind"] != d["kind"] or submitted[0]["verb"] != d["input"]:
+            return {"status": "unlinked_submission"}, None
+        ordinal = submitted[0].get("ordinal")
+        if row["verb"] != ROOM_VERBS.get(d["input"]) or (ordinal is not None and row["source"] != ordinal):
+            return {"status": "action_mismatch"}, None
+        if len(outcomes) != 1:
+            return {"status": "unconfirmed_execution"}, None
+        pos, outcome = outcomes[0]
+        if outcome != "room_confirmed":
+            return {"status": outcome}, None
+        return {"status": "confirmed", "rows": [i], "label": row.get("label")}, pos
+    play = d["input"] == "PlayCard"
+    if d["input"] not in ("PlayCard", "EndTurn") or row["verb"] != (3 if play else 1):
+        return {"status": "action_mismatch"}, None
+    submitted = [e["data"] for _, e in trace if e["kind"] == "submitted"]
+    if len(submitted) != 1 or submitted[0]["type"] != ("PlayCardAction" if play else "EndPlayerTurnAction"):
+        return {"status": "unlinked_submission"}, None
+    if play and (row["instance"] != submitted[0]["instance"] or row["targetId"] != submitted[0]["target"]
+                 or row["instance"] != d["instance"] or row["targetId"] != d["target"]):
+        return {"status": "card_or_target_mismatch"}, None
+    commits = [pos for pos, e in trace if e["kind"] == ("play_committed" if play else "player_ended_turn")]
+    if len(commits) != 1:
+        return {"status": "unconfirmed_execution"}, None
+    return {"status": "confirmed", "rows": [i], "card": submitted[0].get("card")}, commits[0]
+
+
+def decode(data, fmt, model):
+    from spire.proto import parse_frame
+    from spire.schema import H, Kind
+    if not fmt or fmt.get("encoder") != BASELINE or fmt.get("schema") != 1:
+        raise ValueError("unknown or missing encoder format")
+    raw = base64.b64decode(data["bytes"], validate=True)
+    frame = parse_frame(raw, verify_hashes=True)
+    if not frame.is_obs or frame.elided or frame.hdraw is not None:
+        raise ValueError("expected a complete public observation")
+    if frame.step_id != data["step"] or frame.kind != {"Combat": Kind.COMBAT, "CardSelect": Kind.CARD_SELECT, "Event": Kind.EVENT, "Map": Kind.MAP,
+                                                      "Rest": Kind.REST, "Shop": Kind.SHOP, "Reward": Kind.REWARD, "CardReward": Kind.CARD_REWARD}[data["kind"]]:
+        raise ValueError("decision identity mismatch")
+    rows = data["rows"]
+    if len(rows) != frame.n_actions or any(r["index"] != i or r["verb"] != int(a[0]) or r["seat"] != int(a[1])
+                                           for i, (r, a) in enumerate(zip(rows, frame.actions))):
+        raise ValueError("action table mismatch")
+    if fmt["vocabHash"] != frame.vocab_hash & 0xffffffff or fmt["catalogHash"] != frame.catalog_hash & 0xffffffff:
+        raise ValueError("recorded vocab/catalog hash mismatch")
+    if model is not None:
+        if fmt["resetFlags"] != model.reset_flags or int(frame.header[H.N_TABLES]) not in model.allowed_n_tables:
+            raise ValueError("incompatible model observation format")
+        if frame.vocab_hash not in model.accepted_vocab_hashes or model.catalog is None or fmt["catalogHash"] != model.catalog.hash & 0xffffffff:
+            raise ValueError("incompatible model vocabulary/catalog")
+    return raw
+
+
+def analyze(events, engine=None):
+    header = events[0]["data"]
+    closed, actions, choices = index_events(events)
+    formats, steps = {}, []
+    group = prev = ready_at = last_step = None
+    game = "offline"
+    represented_actions = {(e.get("segment"), e.get("action")) for e in events
+                           if e["kind"] == "decision_frame" and e["data"]["kind"] == "Combat"}
+    represented_choices = {(e.get("segment"), e["data"]["choice"]) for e in events
+                           if e["kind"] == "decision_frame" and e["data"].get("choice") is not None}
+    windows = {(e.get("segment"), e["data"]["choice"]): e["data"] for e in events
+               if e["kind"] == "visible_hand_options" and e["data"].get("choice") is not None}
+    last_completed = max((pos for pos, e in enumerate(events) if e["kind"] in ENDINGS), default=-1)
+    for pos, event in enumerate(events):
+        kind, segment = event["kind"], event.get("segment")
+        key = (segment, event.get("combat"))
+        if kind == "observation_format":
+            formats[segment] = event["data"]
+        if kind in ("gap", "decision_gap", "observation_unavailable"):
+            steps.append({k: v for k, v in event.items() if k != "bytes"})
+            group = None
+        if ((kind in ("play_committed", "player_ended_turn") and (segment, event.get("action")) not in represented_actions)
+                or (kind == "choice_result" and (segment, event["data"]["choice"]) not in represented_choices)):
+            group = None
+        if kind != "decision_frame":
+            continue
+        d = event["data"]
+        step = {k: event.get(k) for k in ("segment", "seq", "floor", "combat", "turn", "action")}
+        step.update(step=d["step"], kind=d["kind"], choice=d.get("choice"))
+        steps.append(step)
+        room = d.get("roomInput", False)
+        if room and pos >= last_completed:
+            step["status"] = "awaiting_combat_or_run_end"
+            continue
+        if not room and key not in closed:
+            step["status"] = "combat_unfinished"
+            continue
+        try:
+            raw = decode(d, formats.get(segment), engine.model if engine else None)
+            player, confirmed_at = actual(event, actions, choices)
+            if confirmed_at is not None and confirmed_at <= pos:
+                player, confirmed_at = {"status": "result_precedes_decision"}, None
+            step.update(actual=player, rows=d["rows"])
+            if d.get("roomView"):
+                step["publicView"] = d["roomView"]
+            trace = actions.get((segment, event.get("action")), [])
+            if d["kind"] == "CardSelect" and d.get("choice") is not None:
+                trace = [(j, e) for j, e in enumerate(events) if e.get("segment") == segment
+                         and e["kind"] in ("choice_reserved", "choice_result", "visible_hand_options")
+                         and (e.get("data") or {}).get("choice") == d["choice"]]
+            step["process"] = [dict(seq=e.get("seq"), kind=e["kind"],
+                                    data={k: v for k, v in (e.get("data") or {}).items() if k not in ("view", "options")})
+                               for _, e in trace if e["kind"] not in ("decision_frame", "decision_gap")]
+            if d["kind"] == "Combat":
+                trace = actions.get((segment, event.get("action")), [])
+                view = next((e["data"]["view"] for _, e in trace if e["kind"] in ("manual_attempt", "submitted")
+                             and e["data"].get("view")), None)
+                if view:
+                    step["publicView"] = view
+            window = windows.get((segment, d.get("choice")), {})
+            if d.get("candidates") is not None:
+                step["minSelect"], step["maxSelect"] = window.get("min", d.get("minSelect")), window.get("max", d.get("maxSelect"))
+                step["candidates"] = d["candidates"]
+            if engine is None:
+                step["status"] = "validated"
+                continue
+            history_group = segment if formats[segment].get("roomDecisions") else key
+            fresh = group != history_group or prev is None or ready_at is None or ready_at >= pos or d["step"] != last_step + 1
+            if fresh:
+                engine.reset_game(game)
+            resp = engine.infer(req_id=pos, game=game, frame_bytes=raw, prev_action=-1 if fresh else prev)
+            if not resp.get("ok") or resp.get("character_mismatch"):
+                raise ValueError(resp.get("error", "model character mismatch"))
+            if resp.get("frame_character") != header.get("character"):
+                raise ValueError("unknown or incompatible frame character")
+            # The final guard choice can override the largest policy probability.
+            chosen = engine.games[game].pending_recommended
+            ranking = [{"row": a["row"], "probability": a["prob"]} for a in resp["actions"] if not a["banned"]]
+            ranking.sort(key=lambda item: item["row"] != chosen)
+            step.update(status="analyzed", context="combat_partial_reset" if fresh or resp["trackers_reset"] else "recorded_sequence",
+                        recommendedRow=chosen, ranking=ranking, estimatedPwin=resp["pwin"],
+                        guardEvent=resp["ux_guard_event"], guardReason=resp["ux_guard_reason"])
+            if player["status"] == "confirmed":
+                step["agreesWithFirst"] = player["rows"] == [chosen]
+            if d["kind"] == "CardSelect":
+                step["candidatePriority"] = [r for r in ranking if d["rows"][r["row"]]["verb"] == 7]
+            selected = player.get("rows", [])
+            single_action = d["kind"] != "CardSelect" or step.get("minSelect") == step.get("maxSelect") == 1
+            prev = selected[0] if single_action and len(selected) == 1 else None
+            ready_at, last_step, group = confirmed_at, d["step"], history_group
+        except (ValueError, KeyError, TypeError, RuntimeError, AssertionError, IndexError) as exc:
+            step.update(status="unavailable", reason=str(exc) or type(exc).__name__)
+            group = None
+    outcome = next(((e.get("data") or {}).get("isVictory") for e in reversed(events) if e["kind"] == "run_ended"), None)
+    return {"outcome": outcome, "modeName": header.get("mode"), "ascension": header.get("ascension"), "analyzer": VERSION, "encoderBaseline": BASELINE, "runId": header.get("runId"), "character": header.get("character"),
+            "scope": "recorded_decisions", "decisionCount": sum(s.get("step") is not None for s in steps),
+            "steps": steps}
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("journal", type=Path)
+    parser.add_argument("--model", type=Path, help="Author-provided local checkpoint; omit for capture validation")
+    parser.add_argument("--device", default="cpu")
+    parser.add_argument("--output", type=Path)
+    args = parser.parse_args()
+    events = resolve(args.journal)
+    if events[0]["kind"] != "run_header":
+        parser.error("This analyzer requires a .review.jsonl journal (schema 2).")
+    header = events[0]["data"]
+    engine = metadata = None
+    if args.model:
+        if header.get("character") != "NECROBINDER" or header.get("modifiers") or not (
+            header.get("mode") == "Standard" and (not header.get("custom") or header.get("ascension") == 10)
+        ):
+            parser.error("Unsupported run for model analysis (see --help and README)")
+        if not any(e["kind"] == "decision_frame" for e in events):
+            parser.error("No observation frames in the committed journal.")
+        from infer import AdvisorEngine, load_model, resolve_device
+        model_hash = digest(args.model)
+        model = load_model(args.model.resolve(), device=resolve_device(args.device), vocab_dir=VENDOR / "vocab")
+        if model.effective_character != header["character"]:
+            parser.error("Checkpoint character is unknown or incompatible with this run.")
+        engine = AdvisorEngine.from_loaded_model(model, ux_guard=True, allow_auto_switch=False)
+        metadata = {"sha256": model_hash, "file": args.model.name, "weights": model.weights,
+                    "version": model.version, "resetFlags": model.reset_flags, "character": model.effective_character,
+                    "uxGuard": "v6", "uxGuardSHA256": digest(VENDOR / "server" / "ux_guard.py")}
+    report = analyze(events, engine)
+    report["model"] = metadata
+    report["mode"] = "inference" if engine else "capture_validation"
+    tag = metadata["sha256"] if metadata else "validation"
+    output = args.output or args.journal.with_suffix(f".{tag}.json")
+    if output.resolve() in {args.journal.resolve(), args.model.resolve() if args.model else None}:
+        parser.error("Output must be separate from the journal and checkpoint.")
+    output.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=output.parent, delete=False) as temp:
+        name = temp.name
+    try:
+        Path(name).write_text(json.dumps(report, ensure_ascii=False, allow_nan=False, indent=2), encoding="utf-8")
+        os.replace(name, output)
+    finally:
+        Path(name).unlink(missing_ok=True)
+    print(f"{output} ({report['decisionCount']} decision frames)")
+    counts = {}
+    for step in report["steps"]:
+        status = step.get("status", step.get("kind"))
+        counts[status] = counts.get(status, 0) + 1
+    if counts:
+        print(json.dumps(counts, ensure_ascii=False))
+    if not report["decisionCount"]:
+        print("No committed observation frames. Older recordings support timeline review only.")
+
+
+if __name__ == "__main__":
+    main()

@@ -121,7 +121,7 @@ public sealed class Scanner
         return Context;
     }
 
-    public ScanResult Scan()
+    public ScanResult Scan(SelectionPrompt? openingHand = null, IReadOnlyList<CardModel>? visible = null)
     {
         ScanResult r = _result;
         r.AutoIndex = -1;
@@ -205,7 +205,7 @@ public sealed class Scanner
                 return r;
             }
             WinHistory.Fill(run, Counters);
-            built = BuildDecision(rm, run, me, r);
+            built = BuildDecision(rm, run, me, r, openingHand, visible);
         }
         if (!built)
         {
@@ -250,12 +250,12 @@ public sealed class Scanner
         return !rm.ActionExecutor.IsRunning && rm.ActionExecutor.CurrentlyRunningAction == null && rm.ActionQueueSet.IsEmpty;
     }
 
-    private bool BuildDecision(RunManager rm, RunState run, Player me, ScanResult r)
+    private bool BuildDecision(RunManager rm, RunState run, Player me, ScanResult r, SelectionPrompt? openingHand, IReadOnlyList<CardModel>? visible)
     {
         IOverlayScreen? top = NOverlayStack.Instance?.Peek();
 
         // P1: a selection prompt the game is waiting for (CARD_SELECT), or a nested selection screen.
-        SelectionPrompt? prompt = SelectionCapture.Top();
+        SelectionPrompt? prompt = openingHand ?? SelectionCapture.Top();
         if (prompt != null)
         {
             if (!ReferenceEquals(prompt.Player, me))
@@ -269,7 +269,7 @@ public sealed class Scanner
                 r.Note = "selection screen opening";
                 return false;
             }
-            if (prompt.Kind == CardSelectKind.ChooseACard && top is NChooseACardSelectionScreen choose)
+            if (openingHand == null && prompt.Kind == CardSelectKind.ChooseACard && top is NChooseACardSelectionScreen choose)
             {
                 ulong nowTicks = Time.GetTicksMsec();
                 if (choose._screenComplete || choose._openedTicks == 0 || nowTicks < choose._openedTicks || nowTicks - choose._openedTicks <= 350)
@@ -280,7 +280,7 @@ public sealed class Scanner
             }
             if (_selection == null || !ReferenceEquals(_selection.Prompt, prompt))
             {
-                _selection = new CardSelectBuilder(prompt, Context!, _frames.ClassProvider, 0);
+                _selection = new CardSelectBuilder(prompt, Context!, _frames.ClassProvider, 0, visible);
             }
             _selection.Build(_d, selected, 0);
             return true;

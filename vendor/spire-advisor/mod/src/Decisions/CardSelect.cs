@@ -334,12 +334,12 @@ public sealed class CardSelectBuilder
     /// <summary>Picked instances in pick order (kept across scans: the screens hold their selection in a HashSet).</summary>
     private readonly List<CardModel> _pickOrder = new List<CardModel>(8);
 
-    public CardSelectBuilder(SelectionPrompt prompt, RunContext ctx, ObsEncoder classProvider, int seat)
+    public CardSelectBuilder(SelectionPrompt prompt, RunContext ctx, ObsEncoder classProvider, int seat, IReadOnlyList<CardModel>? visible = null)
     {
         Prompt = prompt;
         // Rebuilt when the prompt's screen is first seen open: the real branch of every entry point awaits
         // SignalPlayerChoiceBegun before it computes the list, so the list does not exist yet when the From* call returns.
-        _raw = CandidateList.Rebuild(prompt);
+        _raw = visible != null && prompt.InnerEntry == CardSelectEntry.DeckGeneric ? visible.ToList() : CandidateList.Rebuild(prompt);
         Initialise(ctx, classProvider, seat);
     }
 

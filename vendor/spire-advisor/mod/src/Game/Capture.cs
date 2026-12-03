@@ -88,6 +88,8 @@ public static class SelectionCapture
         return _open.Count == 0 ? null : _open[_open.Count - 1];
     }
 
+    internal static SelectionPrompt? EnteringPrompt => _current.Value;
+
     public static void Clear() => _open.Clear();
 
     public static void Install(Harmony h)
