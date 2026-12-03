@@ -7,7 +7,7 @@
     <GameDir Condition="'$(GameDir)' == ''">D:\Programs\Steam\steamapps\common\Slay the Spire 2</GameDir>
   </PropertyGroup>
   <ItemGroup>
-    <Compile Include="../Recorder/RunJournal.cs" Link="RunJournal.cs" />
+
     <ProjectReference Include="../Recorder/SpireReviewRecorder.csproj" />
     <Reference Include="sts2"><HintPath>$(GameDir)\data_sts2_windows_x86_64\sts2.dll</HintPath><Private>false</Private></Reference>
     <Reference Include="0Harmony"><HintPath>$(GameDir)\data_sts2_windows_x86_64\0Harmony.dll</HintPath><Private>false</Private></Reference>

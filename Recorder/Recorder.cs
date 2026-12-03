@@ -34,6 +34,7 @@ public static partial class Recorder
         try
         {
             harmony.PatchAll(typeof(Recorder).Assembly);
+            InstallFrameHooks();
             CombatManager.Instance.CombatBegan += _ => Safe(() => { combat++; Write("combat_began"); });
             CombatManager.Instance.CombatWon += _ => Safe(() => Write("combat_won"));
             CombatManager.Instance.CombatEnded += _ => Safe(() => Write("combat_ended"));
@@ -98,7 +99,7 @@ public static partial class Recorder
                 schema = 2, runId, historyStartTime = ____startTime, profile,
                 mode = __result.GameMode.ToString(), ascension = __result.AscensionLevel,
                 custom = __result.IsCustomGame, modifiers = __result.Modifiers.Select(m => m.Id.Entry).ToArray(),
-                character, recorder = "0.2.0", game = typeof(GameAction).Module.ModuleVersionId, modelComparable = false
+                character, recorder = "0.3.0", game = typeof(GameAction).Module.ModuleVersionId, modelComparable = false
             };
             string? diagnostic = null;
             if (File.Exists(System.IO.Path.Combine(directory, "diagnostics.enabled")))
@@ -114,6 +115,7 @@ public static partial class Recorder
                 writer.Commit(writer.Cursor, alias);
             sequence = nextTicket = combat = 0;
             Write("segment_started", data: new { segment });
+            BeginFrames();
             __instance.PlayerChoiceSynchronizer.PlayerChoiceReceived += OnChoice;
         });
     }
@@ -153,6 +155,9 @@ public static partial class Recorder
             var ticket = TicketForSubmission(action);
             tickets.Add(action, ticket);
             var play = action as PlayCardAction;
+            if (play == null) CaptureFrame(ticket, SpireHost.Driver.Verb.EndTurn);
+            else if (currentAttempt?.Ticket != ticket)
+                Write("decision_gap", ticket, new { reason = "missing_manual_attempt" });
             Write("submitted", ticket, new { type = action.GetType().Name, card = play?.CardModelId.Entry,
                 instance = play?.NetCombatCard.CombatCardIndex, target = play?.TargetId, view = View() });
             void Mark(string kind, GameAction a) => Safe(() => Write(kind, ticket, new { queueId = a.Id }));

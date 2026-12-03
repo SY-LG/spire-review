@@ -1,6 +1,6 @@
 # SpireReview · v0.114.0
 
-## 记录器 0.2.0
+## 记录器 0.3.0
 
 安装包是 `dist/SpireReviewRecorder/`。退出游戏，把整个目录复制到游戏的 `mods` 目录，覆盖旧版。记录位于当前 profile 的 `spire-review/`。在工作目录下的项目内运行 `.\build.ps1` 可重新构建、验证和打包。
 
@@ -14,7 +14,9 @@
 python Analyzer/timeline.py '完整路径\对应对局.review.jsonl'
 ```
 
-分析器也能读取 0.1.0 片段。安装新版前开始的一局，如果找不到新版检查点，第一次继续时会有前史缺口。动作编号按 (segment, action) 使用。模型帧及完整合法动作尚待接入。
+分析器也能读取 0.1.0 片段。安装新版前开始的一局，如果找不到新版检查点，第一次继续时会有前史缺口。动作编号按 (segment, action) 使用。0.3.0 在手动出牌、结束回合、嵌套手牌选择和确认输入时采集公开观察。observation_format 记录本次载入的编码器、schema、有效 resetFlags 和词表/目录哈希。默认申请 Calc6r4 格式（134216475）。decision_frame.bytes 为 Base64 SPOB 原始帧；rows 的零起始行号对应帧内 ACTIONS 表。rows 中的牌实例和目标用于核对，不能当模型输入。step 在片段内递增，autoSteps 固定为 0，完整对局的模型历史仍待实现。
+
+inputIndex 仅关联当次输入。出牌须再核对同一动作的 play_committed，结束回合须有 player_ended_turn，手牌多选应按 choice 核对最终 choice_result 数组。uiOnly 的确认点击保留在过程记录。decision_gap、索引为空、输入取消和上下文不连续的步骤均不能用于自动判定分歧。旧版片段仍可读取。头部 modelComparable 保持 false，直至离线模型兼容性完成验证。
 
 如需诊断 F5 前的未提交操作，在 profile 的 `spire-review` 目录创建空文件 `diagnostics.enabled`，下一次开始或继续游戏时生效。逐次尝试写在 `diagnostics/`。默认只写正式对局。
 
@@ -38,7 +40,7 @@ python Analyzer/timeline.py '完整路径\对应对局.review.jsonl'
 
 ## 上游基线
 
-主要基线为 [SpireAdvisor v1.7.0](https://github.com/YuuLuo/spire-advisor/commit/7987115759ca4101ef9a0427f32696be8fe89615)。本次复用文件清单为空，本地修改为空。已核对 LICENSE 中的 MIT / Copyright (c) 2026 YuuLuo；单独的 Modelib 适配器有 modelib-mod/THIRD_PARTY_NOTICES.md。正式引入任何文件时按实际文件连同来源声明、许可证和哈希保存在 vendor 目录，并检查嵌入的第三方代码。不得根据最新版仓库拼装依赖。
+主要基线为 [SpireAdvisor v1.7.0](https://github.com/YuuLuo/spire-advisor/commit/7987115759ca4101ef9a0427f32696be8fe89615)。复用文件清单与原始哈希见 vendor/UPSTREAM.sha256，适配差异见 vendor/README.md。已核对 LICENSE 中的 MIT / Copyright (c) 2026 YuuLuo；单独的 Modelib 适配器有 modelib-mod/THIRD_PARTY_NOTICES.md。不得根据最新版仓库拼装依赖。
 
 已核对 InputLog.Match、Capture 的 SelectionCapture、FrameSource、AdvisorLoop、server/infer.py 的 AdvisorEngine/GameTrackers、server/ux_guard.py 的 UXGuard。HostSrc/SOURCES.sha256 提供 LF 规范化源码校验值。新版观测有 Calc5/6 扩展；上游测试会拒绝不匹配的帧表数。骨妹的一个已发布候选为 [SpireNet v2.1](https://github.com/YuuLuo/spirenet/releases/tag/v2.1) 中的 NECROBINDER-S50-v43692-ema.pt，兼容性须以实际权重和记录帧验证。权重由用户提供。
 

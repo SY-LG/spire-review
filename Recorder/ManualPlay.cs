@@ -23,6 +23,7 @@ public static partial class Recorder
                 var t = new Ticket(++nextTicket, segment);
                 attempt = new Attempt(__instance, target?.CombatId, t, currentAttempt);
                 currentAttempt = attempt;
+                CaptureFrame(t, SpireHost.Driver.Verb.PlayCard, __instance, target?.CombatId);
                 Write("manual_attempt", t, new { card = __instance.Id.Entry, instance = NetCombatCard.FromModel(__instance).CombatCardIndex,
                     target = target?.CombatId, view = View() });
             });
