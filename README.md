@@ -1,5 +1,33 @@
 # SpireReview · v0.114.0
 
+## 游戏内历史复盘 · 记录器 0.9.0
+
+游戏内复盘显示逐层胜率估计。曲线使用每层最后一次离层选路时的模型估值；点击楼层可跳到该层第一个步骤。缺少估值处断线，末层的实际结局单独标注。
+
+战斗中使用药水会在验证实际目标后、移除药水前采集。能力药水等效果产生的三选一保存全部候选、实际索引和独立的模型推荐。
+
+手动出牌在游戏确认牌和目标合法、即将扣费时采集一次公开观察。输入、执行帧与最终结果沿用同一个动作编号。嵌套选牌单独记录，恢复执行沿用原动作。分析器按帧的采集时机展示局面，旧日志继续使用当时记录的视图。
+
+在单人历史战绩右下角、分享左侧点击“赛后复盘”。默认用本机 pts/v22 下与角色对应的权重。按对局标识和权重 SHA-256 查找报告；未命中时，从已记录的日志启动独立的赛后分析进程，完成后自动打开。离线分析器生成自定义路径的报告时也会在日志旁登记关联。安装时完整复制 dist/SpireReviewRecorder（含本机生成的 history-local.json）；若移动项目、Python 环境或权重目录，同步修改该文件的路径。
+
+## 宝箱房 · 记录器 0.6.2 / 分析器 0.4.2
+
+宝箱房分别采集开箱、选择具体遗物、跳过遗物和继续。领取或跳过按游戏队列中对应动作的执行结果确认。旧日志中的宝箱房缺口继续显示为缺失。新版钩子已在 v114 程序集验证，游戏内操作仍待实测。
+
+## 地图确认 · 记录器 0.6.1 / 分析器 0.4.1
+
+新记录在进入地图节点时核对投票目标和实际新增的访问坐标。旧记录缺少确认事件时，分析器可用同一分段中紧邻决策的公开坐标补证。无法核对、同层多次投票、跨记录缺口或重新载入时保留未确认。
+
+## 记录器 0.6.0 · 六角色
+
+按角色适配 SpireNet v2.1。六角色均记录 Calc3 和 Calc6r4，静默另录 795（20 表），故障机器人另录 6939（21 表），供各自发布的权重使用。所有观察共享同一次决策扫描和动作编号。用分析器 0.4.0 或更新版读取三格式记录。
+
+## 记录器 0.5.0
+
+**回合倒带兼容性**：需要完整复盘时，请勿使用“皮皮倒带”的战斗内回合倒带功能（实测版本 0.26.21）。可以保留安装。该功能会重建战斗并自动重放动作，记录器暂无法将重放事件可靠关联到原回合。使用后，报告可能只包含断点之后的记录。普通读档和 F5 仍按存档检查点匹配。
+
+每个决策只扫描一次，分别编码 Calc3 和 Calc6r4。两份观察共享动作行、候选、决策编号和最终操作。observation_format.profiles 保存有效 flags，decision_frame.observations 保存各格式的 bytes、error 和编码耗时 elapsedUs（微秒）。两份观察的 ACTIONS 表有差异时记录缺口。旧日志保留原格式。
+
 ## 记录器 0.4.0
 
 安装包是 `dist/SpireReviewRecorder/`。退出游戏，把整个目录复制到游戏的 `mods` 目录，覆盖旧版。记录位于当前 profile 的 `spire-review/`。在工作目录下的项目内运行 `.\build.ps1` 可重新构建、验证和打包。
@@ -14,7 +42,7 @@
 python Analyzer/timeline.py '完整路径\对应对局.review.jsonl'
 ```
 
-分析器也能读取 0.1.0 片段。安装新版前开始的一局，如果找不到新版检查点，第一次继续时会有前史缺口。动作编号按 (segment, action) 使用。0.3.1 在手动出牌、结束回合及战斗手牌选择窗口首次显示候选时采集公开观察。observation_format 记录本次载入的编码器、schema、有效 resetFlags 和词表/目录哈希。默认申请 Calc6r4 格式（134216475）。decision_frame.bytes 为 Base64 SPOB 原始帧；rows 的零起始行号对应帧内 ACTIONS 表。rows 中的牌实例和目标用于核对，不能当模型输入。step 在片段内递增，autoSteps 固定为 0，完整对局的模型历史仍待实现。
+分析器也能读取 0.1.0 片段。安装新版前开始的一局，如果找不到新版检查点，第一次继续时会有前史缺口。动作编号按 (segment, action) 使用。0.3.1 在手动出牌、结束回合及战斗手牌选择窗口首次显示候选时采集公开观察。observation_format 记录本次载入的编码器、schema、有效 resetFlags 和词表/目录哈希。0.4.0 申请 Calc6r4 格式（134216475）。0.4.1 至 0.4.2 使用公开骨妹 S50 v43692 权重要求的 Calc3 格式（16775963）。decision_frame.bytes 为 Base64 SPOB 原始帧；rows 的零起始行号对应帧内 ACTIONS 表。rows 中的牌实例和目标用于核对，不能当模型输入。step 在片段内递增，autoSteps 固定为 0，完整对局的模型历史仍待实现。
 
 inputIndex 仅关联当次输入。出牌须再核对同一动作的 play_committed，结束回合须有 player_ended_turn，手牌多选应按 choice 核对最终 choice_result 数组。手牌单选与多选均按一个窗口计一次决策。开窗帧的 inputIndex 为空，candidates 将每张候选牌实例映射到初始动作行，按 choice_result 的实例集合核对最终选择。赛后可对初始候选按模型偏好排序。decision_gap、索引为空、输入取消和上下文不连续的步骤均不能用于自动判定分歧。旧版片段仍可读取。头部 modelComparable 保持 false，直至离线模型兼容性完成验证。
 
@@ -40,7 +68,7 @@ inputIndex 仅关联当次输入。出牌须再核对同一动作的 play_commit
 
 ## 上游基线
 
-主要基线为 [SpireAdvisor v1.7.0](https://github.com/YuuLuo/spire-advisor/commit/7987115759ca4101ef9a0427f32696be8fe89615)。复用文件清单与原始哈希见 vendor/UPSTREAM.sha256，适配差异见 vendor/README.md。已核对 LICENSE 中的 MIT / Copyright (c) 2026 YuuLuo；单独的 Modelib 适配器有 modelib-mod/THIRD_PARTY_NOTICES.md。不得根据最新版仓库拼装依赖。
+主要基线为 [SpireAdvisor v1.7.3](https://github.com/YuuLuo/spire-advisor/commit/7dbeca68faed29c100c9895422b6f6b3d2c0b118)。复用文件清单与原始哈希见 vendor/UPSTREAM.sha256，适配差异见 vendor/README.md。已核对 LICENSE 中的 MIT / Copyright (c) 2026 YuuLuo；单独的 Modelib 适配器有 modelib-mod/THIRD_PARTY_NOTICES.md。不得根据最新版仓库拼装依赖。
 
 已核对 InputLog.Match、Capture 的 SelectionCapture、FrameSource、AdvisorLoop、server/infer.py 的 AdvisorEngine/GameTrackers、server/ux_guard.py 的 UXGuard。HostSrc/SOURCES.sha256 提供 LF 规范化源码校验值。新版观测有 Calc5/6 扩展；上游测试会拒绝不匹配的帧表数。骨妹的一个已发布候选为 [SpireNet v2.1](https://github.com/YuuLuo/spirenet/releases/tag/v2.1) 中的 NECROBINDER-S50-v43692-ema.pt，兼容性须以实际权重和记录帧验证。权重由用户提供。
 

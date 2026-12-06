@@ -1452,20 +1452,21 @@ class ClassDeckMechModule(nn.Module):
             ref_is_gain = ref_rid_ok & (~ref_is_owned)
             ref_lose_used = ref_is_lose & used_up_rel_mask[ref_flat_key]
 
-            opt_lose_rid_tok = torch.zeros(BT + 1 + sink_bt, device=dev, dtype=torch.long).scatter_reduce(
+            ref_rid_i32 = ref_rid.to(torch.int32)
+            opt_lose_rid_tok = torch.zeros(BT + 1 + sink_bt, device=dev, dtype=torch.int32).scatter_reduce(
                 0,
                 torch.where(ref_is_lose, shared.rel0_tok, sink_bt_rows),
-                ref_rid,
+                ref_rid_i32,
                 reduce="amax",
                 include_self=True,
-            )[:BT]
-            opt_gain_rid_tok = torch.zeros(BT + 1 + sink_bt, device=dev, dtype=torch.long).scatter_reduce(
+            )[:BT].long()
+            opt_gain_rid_tok = torch.zeros(BT + 1 + sink_bt, device=dev, dtype=torch.int32).scatter_reduce(
                 0,
                 torch.where(ref_is_gain, shared.rel0_tok, sink_bt_rows),
-                ref_rid,
+                ref_rid_i32,
                 reduce="amax",
                 include_self=True,
-            )[:BT]
+            )[:BT].long()
             opt_lose_used_tok = torch.zeros(BT + 1 + sink_bt, device=dev, dtype=torch.float32).scatter_reduce(
                 0,
                 torch.where(ref_lose_used, shared.rel0_tok, sink_bt_rows),

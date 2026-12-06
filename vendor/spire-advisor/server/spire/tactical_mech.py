@@ -827,9 +827,10 @@ class TacticalMech(nn.Module):
             if self._dark_orb_fix:
                 # DarkOrb.Evoke() uses HittableEnemies.MinBy(c => c.CurrentHp): first enemy in stable Table.CREATURES
                 # order (smallest dest token index), NOT minimum HP+Block across tied enemies.
-                first_weak_dest = torch.full((B + sink_b,), BT + 1, device=dev, dtype=torch.long).scatter_reduce(
-                    0, torch.where(is_weakest, b_tok, sink_b_rows), dest, reduce="amin", include_self=True
-                )[:B]
+                # Use int32 scatter_reduce (not int64) for Apple M1 MPS compatibility (Metal lacks 64-bit ulong atomic min/max on Apple7).
+                first_weak_dest = torch.full((B + sink_b,), BT + 1, device=dev, dtype=torch.int32).scatter_reduce(
+                    0, torch.where(is_weakest, b_tok, sink_b_rows), dest.to(torch.int32), reduce="amin", include_self=True
+                )[:B].long()
                 is_dark_tgt = is_weakest & (dest == first_weak_dest[b_tok])
                 dark_tgt_hp = torch.zeros(B + sink_b, device=dev, dtype=torch.float32).index_add(
                     0, torch.where(is_dark_tgt, b_tok, sink_b_rows), cr_hp

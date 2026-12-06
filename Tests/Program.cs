@@ -13,8 +13,59 @@ internal class Program
             return File.Exists(file) ? context.LoadFromAssemblyPath(file) : null;
         };
         JournalTest.Verify();
+        VerifyHistoryMatch();
+        VerifyFloorTrend();
+        foreach (var reportPath in args.Skip(1))
+        {
+            using var json = System.Text.Json.JsonDocument.Parse(File.ReadAllBytes(reportPath));
+            var root = json.RootElement;
+            HistoryReader.ReadReport(reportPath, root.GetProperty("runId").GetString()!, root.GetProperty("character").GetString()!);
+            var steps = root.GetProperty("steps").EnumerateArray().ToArray();
+            int last = steps.Select(s => s.TryGetProperty("floor", out var f) && f.ValueKind == System.Text.Json.JsonValueKind.Number ? f.GetInt32() : 0).DefaultIfEmpty().Max();
+            var trend = FloorTrend.Read(steps, last);
+            Console.WriteLine($"Floor trend {Path.GetFileName(reportPath)}: {string.Join(", ", trend.Select((f,i) => $"{i+1}={f.Estimate:P1}@{f.FirstStep}"))}");
+        }
         VerifyFrameMatching();
+        if (Recorder.ExtraReleaseFlags("SILENT") != 795 || Recorder.ExtraReleaseFlags("DEFECT") != 6939 ||
+            new[] { "IRONCLAD", "REGENT", "NECROBINDER", "FOOL" }.Any(role => Recorder.ExtraReleaseFlags(role) != null))
+            throw new Exception("Unexpected v2.1 recording profile");
         Verify();
+    }
+
+    static void VerifyFloorTrend()
+    {
+        using var json = System.Text.Json.JsonDocument.Parse("""
+            [
+              {"floor":1,"kind":"Shop","estimatedPwin":0.4},
+              {"floor":1,"kind":"Map","segment":"a","status":"analyzed","actual":{"status":"confirmed"},"estimatedPwin":0.7},
+              {"floor":2,"kind":"Combat","segment":"a","estimatedPwin":0.1},
+              {"floor":3,"kind":"Map","segment":"a","status":"analyzed","actual":{"status":"unconfirmed_execution"},"estimatedPwin":0.8},
+              {"floor":4,"kind":"Map","segment":"a","status":"analyzed","actual":{"status":"confirmed"},"estimatedPwin":0.4},
+              {"floor":4,"kind":"decision_gap"},
+              {"floor":5,"kind":"Combat","estimatedPwin":0.0}
+            ]
+            """);
+        var data = FloorTrend.Read(json.RootElement.EnumerateArray().ToArray(), 6);
+        if (!data.Select(f => f.Estimate).SequenceEqual(new double?[] { 0.7, null, 0.8, null, null, null })
+            || !data.Select(f => f.FirstStep).SequenceEqual(new[] { 0, 2, 3, 4, 6, -1 }))
+            throw new Exception("Invalid floor estimates or navigation targets");
+    }
+
+    static void VerifyHistoryMatch()
+    {
+        var id = Recorder.RunIdentity(1796415511, "NECROBINDER", "71TR132VTRFZ");
+        if (id != "3A1AD3632963318AE970151CE56C46D50A327E4A55378DC4A628C7CE8FA0D5BF")
+            throw new Exception("Native history identity mismatch");
+        var file = Path.GetTempFileName();
+        try
+        {
+            File.WriteAllText(file, System.Text.Json.JsonSerializer.Serialize(new { runId=id, character="NECROBINDER", mode="inference", steps=Array.Empty<object>() }));
+            HistoryReader.ReadReport(file,id,"NECROBINDER");
+            try { HistoryReader.ReadReport(file,"different-run","NECROBINDER"); }
+            catch (InvalidDataException) { return; }
+            throw new Exception("Accepted a different run's report");
+        }
+        finally { File.Delete(file); }
     }
 
     static void VerifyFrameMatching()
@@ -48,6 +99,31 @@ internal class Program
             throw new Exception("Canonical action match failed");
     }
 
+    // Pandora's Box supplies a lazy transformation sequence whose enumeration consumes RNG.
+    static void VerifyDeferredTransform()
+    {
+        int enumerations = 0;
+        IEnumerable<MegaCrit.Sts2.Core.Entities.Cards.CardTransformation> Transformations()
+        {
+            enumerations++;
+            yield break;
+        }
+        var scanner = new SpireAdvisor.Decisions.Scanner(null!);
+        typeof(SpireAdvisor.Decisions.Scanner).GetProperty("Context")!.SetValue(scanner,
+            RuntimeHelpers.GetUninitializedObject(typeof(SpireHost.Driver.RunContext)));
+        SpireAdvisor.Entry.Loop = scanner;
+        try
+        {
+            var prefix = AccessTools.DeclaredMethod(typeof(SpireAdvisor.Game.DrawKnowledgeTracker), "TransformPrefix");
+            object?[] args = { Transformations(), null };
+            prefix.Invoke(null, args);
+            if (enumerations != 0) throw new Exception("Recorder enumerated an out-of-combat transform");
+            foreach (var _ in (System.Collections.IEnumerable)args[0]!) { }
+            if (enumerations != 1) throw new Exception("Game must enumerate transformations exactly once");
+        }
+        finally { SpireAdvisor.Entry.Loop = null; }
+    }
+
     [MethodImpl(MethodImplOptions.NoInlining)]
     static void Verify()
     {
@@ -56,12 +132,13 @@ internal class Program
         {
             harmony.PatchAll(typeof(Recorder).Assembly);
             foreach (var m in harmony.GetPatchedMethods()) Console.WriteLine($"{m.DeclaringType?.Name}.{m.Name}");
-            if (harmony.GetPatchedMethods().Count() != 28) throw new Exception("Incomplete patch set");
+            if (harmony.GetPatchedMethods().Count() != 37) throw new Exception("Incomplete patch set");
             SpireAdvisor.Game.SelectionCapture.Install(harmony);
             SpireAdvisor.Game.IntentTracker.Install(harmony);
             SpireAdvisor.Game.DrawKnowledgeTracker.Install(harmony);
             if (SpireAdvisor.Game.SelectionCapture.PatchCount != 15 || !SpireAdvisor.Game.DrawKnowledgeTracker.IsFullyInstalled)
                 throw new Exception("Incomplete observation hooks");
+            VerifyDeferredTransform();
             Console.WriteLine($"Observation hooks OK: {SpireAdvisor.Game.SelectionCapture.PatchCount} selection, {SpireAdvisor.Game.DrawKnowledgeTracker.PatchCount} draw knowledge, 1 intent.");
         }
         finally { harmony.UnpatchAll(harmony.Id); harmony.UnpatchAll("sylg.spirereview.drawknowledge"); }

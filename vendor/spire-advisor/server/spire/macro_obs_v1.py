@@ -2208,17 +2208,17 @@ class MacroObsV1Module(nn.Module):
                 & shared.rel0_tok_ok
                 & (raw[:, self._rf_cat].long() == int(RefCategory.RELIC))
             )
-            ref_rid_by_tok = torch.zeros(BT + 1 + sink_bt, device=dev, dtype=torch.long).scatter_reduce(
+            ref_rid_by_tok = torch.zeros(BT + 1 + sink_bt, device=dev, dtype=torch.int32).scatter_reduce(
                 0,
                 torch.where(is_ref_relic, shared.rel0_tok, sink_bt_rows),
                 torch.where(
                     is_ref_relic,
-                    (raw[:, self._rf_vid].long() - self._ref_relic_off).clamp(0, self.n_relic_rows - 1),
+                    (raw[:, self._rf_vid].to(torch.int32) - self._ref_relic_off).clamp(0, self.n_relic_rows - 1),
                     0,
                 ),
                 reduce="amax",
                 include_self=True,
-            )[: BT + 1]
+            )[: BT + 1].long()
             opt_linked_rid = torch.where(direct_rid > 1, direct_rid, ref_rid_by_tok[ti]).clamp(0, self.n_relic_rows - 1)
             opt_has_rel = is_ev_opt & (opt_linked_rid > 1)
             opt_rel_traits_6 = self.relic_trait_tbl[opt_linked_rid] * opt_has_rel.float().unsqueeze(1)

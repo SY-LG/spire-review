@@ -4,9 +4,9 @@ from zipfile import ZipFile, ZIP_DEFLATED
 
 ROOT = Path(__file__).resolve().parents[1]
 vendor = ROOT / "vendor" / "spire-advisor"
-out = ROOT / "dist" / "SpireReviewAnalyzer-0.2.0.zip"
+out = ROOT / "dist" / "SpireReviewAnalyzer-0.4.3.zip"
 out.parent.mkdir(exist_ok=True)
-files = [ROOT / "Analyzer" / name for name in ("review.py", "timeline.py", "viewer.html", "README.md")]
+files = [ROOT / "Analyzer" / name for name in ("review.py", "shop_branch.py", "history_reports.py", "timeline.py", "viewer.html", "names-zh.js", "README.md")]
 files += [vendor / "server" / name for name in ("infer.py", "ux_guard.py", "requirements.txt")]
 files += sorted((vendor / "server" / "spire").glob("*.py"))
 files += [vendor / "vocab" / name for name in ("vocab.json", "catalog.json", "removal-ratings.json", "fair-localization-eng.json")]

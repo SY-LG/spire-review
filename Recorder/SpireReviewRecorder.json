@@ -2,7 +2,7 @@
   "id": "SpireReviewRecorder",
   "name": "Spire Review Recorder",
   "author": "SYLG",
-  "version": "0.4.0",
+  "version": "0.12.0",
   "description": "Single-player post-game review capture, combat diagnostics for v0.114.0.",
   "has_dll": true,
   "has_pck": false,

@@ -23,7 +23,6 @@ public static partial class Recorder
                 var t = new Ticket(++nextTicket, segment);
                 attempt = new Attempt(__instance, target?.CombatId, t, currentAttempt);
                 currentAttempt = attempt;
-                CaptureFrame(t, SpireHost.Driver.Verb.PlayCard, __instance, target?.CombatId);
                 Write("manual_attempt", t, new { card = __instance.Id.Entry, instance = NetCombatCard.FromModel(__instance).CombatCardIndex,
                     target = target?.CombatId, view = View() });
             });
@@ -39,6 +38,19 @@ public static partial class Recorder
         {
             if (__state != null) currentAttempt = __state.Previous;
         }
+    }
+
+    [HarmonyPatch(typeof(CardModel), nameof(CardModel.SpendResources))]
+    private static class Prepayment
+    {
+        static void Prefix(CardModel __instance) => Safe(() =>
+        {
+            if (writer == null || MegaCrit.Sts2.Core.Runs.RunManager.Instance.ActionExecutor.CurrentlyRunningAction
+                is not PlayCardAction play || !ReferenceEquals(play.NetCombatCard.ToCardModelOrNull(), __instance) ||
+                Find(play) is not Ticket ticket || ticket.Segment != segment || ticket.CapturedPrepayment) return;
+            ticket.CapturedPrepayment = true;
+            CaptureFrame(ticket, SpireHost.Driver.Verb.PlayCard, __instance, play.TargetId, executing: play);
+        });
     }
 
     private static Ticket TicketForSubmission(GameAction action)

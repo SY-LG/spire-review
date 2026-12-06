@@ -45,6 +45,13 @@ public static class CombatDecision
         {
             return NotReady.NoCombat;
         }
+        return EnumerateState(rm, player, info, d, state, CombatReadiness.Seat(cm, rm, player, true));
+    }
+
+    // The caller has already verified the executing manual card and its target at SpendResources.
+    internal static NotReady EnumerateState(RunManager rm, Player player, CombatContext info, Decision d,
+        CombatState state, NotReady readiness, PotionModel? executingPotion = null)
+    {
         info.State = state;
         List<Creature> allies = state._allies;
         List<Creature> enemies = state._enemies;
@@ -65,14 +72,14 @@ public static class CombatDecision
         try
         {
             CombatSeatInfo seat = info.SeatSlot(0, player);
-            NotReady why = CombatReadiness.Seat(cm, rm, player, true);
+            NotReady why = readiness;
             seat.State = why;
             seat.ReadyToEndTurn = why == NotReady.ReadyToEndTurn;
             if (why != NotReady.Ready)
             {
                 return why;
             }
-            EnumerateSeat(rm, info, seat, d);
+            EnumerateSeat(rm, info, seat, d, executingPotion);
         }
         finally
         {
@@ -81,7 +88,7 @@ public static class CombatDecision
         return NotReady.Ready;
     }
 
-    private static void EnumerateSeat(RunManager rm, CombatContext info, CombatSeatInfo seat, Decision d)
+    private static void EnumerateSeat(RunManager rm, CombatContext info, CombatSeatInfo seat, Decision d, PotionModel? executingPotion)
     {
         int s = seat.Seat;
         Player player = seat.Player;
@@ -138,7 +145,7 @@ public static class CombatDecision
             PotionModel? potion = slots[i];
             bool usable = false;
             bool discardable = false;
-            if (potion != null && beltOpen && !potion.IsQueued)
+            if (potion != null && beltOpen && (!potion.IsQueued || ReferenceEquals(potion, executingPotion)))
             {
                 discardable = true;
                 GameRef slot = GameRef.OfPotionSlot(player, i);

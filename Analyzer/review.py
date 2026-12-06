@@ -2,6 +2,7 @@
 import argparse
 import base64
 from collections import defaultdict
+from functools import lru_cache
 import hashlib
 import json
 import os
@@ -14,9 +15,12 @@ from timeline import resolve
 ROOT = Path(__file__).resolve().parents[1]
 VENDOR = ROOT / "vendor" / "spire-advisor"
 sys.path.insert(0, str(VENDOR / "server"))
-BASELINE = "7987115759ca4101ef9a0427f32696be8fe89615"
-VERSION = "0.2.0"
-ROOM_VERBS = {"Travel": 6, "ChooseOption": 11, "PickOfferCard": 12, "Proceed": 13}
+BASELINE = "7dbeca68faed29c100c9895422b6f6b3d2c0b118"
+# Both pinned revisions use the same observation schema and layout.
+SUPPORTED_ENCODERS = {BASELINE, "7987115759ca4101ef9a0427f32696be8fe89615"}
+VERSION = "0.8.0"
+SUPPORTED_CHARACTERS = {"IRONCLAD", "SILENT", "DEFECT", "REGENT", "NECROBINDER", "FOOL"}
+ROOM_VERBS = {"DiscardPotion": 5, "Travel": 6, "ChooseOption": 11, "PickOfferCard": 12, "Proceed": 13, "OpenChest": 14, "Skip": 10}
 ENDINGS = {"combat_ended", "combat_won", "combat_victory_saved", "run_ended"}
 
 
@@ -93,6 +97,20 @@ def actual(event, actions, choices):
         if outcome != "room_confirmed":
             return {"status": outcome}, None
         return {"status": "confirmed", "rows": [i], "label": row.get("label")}, pos
+    if d["input"] == "UsePotion":
+        submitted = [e["data"] for _, e in trace if e["kind"] == "submitted"]
+        uses = [(pos, e["data"]) for pos, e in trace if e["kind"] == "potion_committed"]
+        phases = [e["kind"] for _, e in trace if e["kind"] in
+                  ("submitted", "accepted", "execution_started", "potion_committed", "execution_returned")]
+        if len(submitted) != 1 or len(uses) != 1 or phases != [
+                "submitted", "accepted", "execution_started", "potion_committed", "execution_returned"]:
+            return {"status": "unconfirmed_execution"}, None
+        pos, used = uses[0]
+        key = (row["source"], row["targetId"], row.get("label"))
+        if row["verb"] != 4 or submitted[0]["type"] != "UsePotionAction" or not key[2] or any(
+                (item.get("slot"), item.get("target"), item.get("potion")) != key for item in (submitted[0], used)):
+            return {"status": "potion_or_target_mismatch"}, None
+        return {"status": "confirmed", "rows": [i], "potion": used["potion"]}, pos
     play = d["input"] == "PlayCard"
     if d["input"] not in ("PlayCard", "EndTurn") or row["verb"] != (3 if play else 1):
         return {"status": "action_mismatch"}, None
@@ -105,20 +123,26 @@ def actual(event, actions, choices):
     commits = [pos for pos, e in trace if e["kind"] == ("play_committed" if play else "player_ended_turn")]
     if len(commits) != 1:
         return {"status": "unconfirmed_execution"}, None
+    if d.get("capturePoint") == "before_payment":
+        phases = [e["kind"] for _, e in trace if e["kind"] in
+                  ("submitted", "accepted", "execution_started", "play_committed", "execution_returned")
+                  or (e["kind"] == "decision_frame" and e["data"].get("capturePoint") == "before_payment")]
+        if phases != ["submitted", "accepted", "execution_started", "decision_frame", "play_committed", "execution_returned"]:
+            return {"status": "unconfirmed_execution"}, None
     return {"status": "confirmed", "rows": [i], "card": submitted[0].get("card")}, commits[0]
 
 
-def decode(data, fmt, model):
+def decode(data, fmt, model, encoded):
     from spire.proto import parse_frame
     from spire.schema import H, Kind
-    if not fmt or fmt.get("encoder") != BASELINE or fmt.get("schema") != 1:
+    if not fmt or fmt.get("encoder") not in SUPPORTED_ENCODERS or fmt.get("schema") != 1:
         raise ValueError("unknown or missing encoder format")
-    raw = base64.b64decode(data["bytes"], validate=True)
+    raw = base64.b64decode(encoded, validate=True)
     frame = parse_frame(raw, verify_hashes=True)
     if not frame.is_obs or frame.elided or frame.hdraw is not None:
         raise ValueError("expected a complete public observation")
     if frame.step_id != data["step"] or frame.kind != {"Combat": Kind.COMBAT, "CardSelect": Kind.CARD_SELECT, "Event": Kind.EVENT, "Map": Kind.MAP,
-                                                      "Rest": Kind.REST, "Shop": Kind.SHOP, "Reward": Kind.REWARD, "CardReward": Kind.CARD_REWARD}[data["kind"]]:
+                                                      "Rest": Kind.REST, "Shop": Kind.SHOP, "Reward": Kind.REWARD, "CardReward": Kind.CARD_REWARD, "Treasure": Kind.TREASURE}[data["kind"]]:
         raise ValueError("decision identity mismatch")
     rows = data["rows"]
     if len(rows) != frame.n_actions or any(r["index"] != i or r["verb"] != int(a[0]) or r["seat"] != int(a[1])
@@ -128,13 +152,200 @@ def decode(data, fmt, model):
         raise ValueError("recorded vocab/catalog hash mismatch")
     if model is not None:
         if fmt["resetFlags"] != model.reset_flags or int(frame.header[H.N_TABLES]) not in model.allowed_n_tables:
-            raise ValueError("incompatible model observation format")
+            raise ValueError(
+                f"incompatible model observation format: journal resetFlags={fmt['resetFlags']}, "
+                f"tables={int(frame.header[H.N_TABLES])}; model resetFlags={model.reset_flags}, "
+                f"accepted tables={list(model.allowed_n_tables)}"
+            )
         if frame.vocab_hash not in model.accepted_vocab_hashes or model.catalog is None or fmt["catalogHash"] != model.catalog.hash & 0xffffffff:
             raise ValueError("incompatible model vocabulary/catalog")
-    return raw
+    return raw, frame
 
 
-def analyze(events, engine=None):
+def observation(data, fmt, model, step):
+    if not fmt:
+        raise ValueError("missing observation format")
+    if "profiles" not in fmt:
+        raw, _ = decode(data, fmt, model, data["bytes"])
+        step["observationResetFlags"] = fmt["resetFlags"]
+        return raw
+
+    from spire.schema import H, ResetFlag, n_tables_for
+    profiles = fmt["profiles"]
+    variants = data["observations"]
+    by_flags = {v["resetFlags"]: v for v in variants}
+    if len(profiles) != len(set(profiles)) or len(by_flags) != len(variants) or set(by_flags) != set(profiles):
+        raise ValueError("missing or duplicate observation profile")
+    requested = profiles if model is None else [model.reset_flags]
+    if model is not None and model.reset_flags not in by_flags:
+        raise ValueError(f"incompatible model resetFlags={model.reset_flags}; recorded={profiles}")
+    selected = actions = episode = None
+    for flags in requested:
+        variant = by_flags[flags]
+        if variant.get("error"):
+            raise ValueError(f"profile {flags}: {variant['error']}")
+        raw, frame = decode(data, {**fmt, "resetFlags": flags}, model, variant["bytes"])
+        expected_tables = n_tables_for(
+            bool(flags & ResetFlag.FORECAST), calc=bool(flags & ResetFlag.CALC),
+            structured_obs=bool(flags & ResetFlag.STRUCTURED_REFS),
+            public_inputs_v2=bool(flags & ResetFlag.PUBLIC_INPUTS_V2),
+            calc5_inputs=bool(flags & ResetFlag.CALC5_TRUTH), calc6_inputs=bool(flags & ResetFlag.CALC6_TRUTH),
+        )
+        if frame.header[H.N_TABLES] != expected_tables:
+            raise ValueError(f"profile {flags}: expected {expected_tables} observation tables")
+        if episode is not None and episode != frame.header[H.EPISODE_ID]:
+            raise ValueError("profile episode mismatch")
+        if actions is not None and (actions.shape != frame.actions.shape or not (frame.actions == actions).all()):
+            raise ValueError("profile action table mismatch")
+        if selected is None:
+            selected, actions, episode = raw, frame.actions, frame.header[H.EPISODE_ID]
+    if selected is None:
+        raise ValueError("empty observation profiles")
+    if model is None:
+        step["validatedProfiles"] = list(profiles)
+    else:
+        step["observationResetFlags"] = model.reset_flags
+    return selected
+
+
+def map_destination(frame, row, ordinal):
+    from spire.schema import ActionCol, MapNodeCol, Table
+    action = frame.actions[row]
+    index = action[ActionCol.SRC_ROW]
+    nodes = frame.tables[Table.MAP_NODES]
+    if action[ActionCol.SRC_TABLE] != Table.MAP_NODES or not 0 <= index < len(nodes):
+        return None
+    point = nodes[index]
+    r, c = int(point[MapNodeCol.ROW]), int(point[MapNodeCol.COL])
+    return (r, c) if 0 <= c < 64 and r >= 0 and r * 64 + c == ordinal else None
+
+
+def public_location(frame):
+    from spire.schema import G
+    return tuple(frame.gvals[i] for i in (G.ACT_INDEX, G.TOTAL_FLOOR, G.CUR_ROW, G.CUR_COL))
+
+
+@lru_cache(maxsize=1)
+def display_vocab():
+    from spire.vocab import Vocab
+    return Vocab.load(VENDOR / "vocab" / "vocab.json")
+
+
+def map_snapshot(frame, rows):
+    """Project only the act map visible at this decision. Edges reference node indices."""
+    from spire.schema import G, MapNodeCol as C, MapNodeState, Table
+    vocab = display_vocab()
+    if frame.vocab_hash != vocab.hash:
+        return None
+    nodes = []
+    for point in frame.tables[Table.MAP_NODES]:
+        state = MapNodeState(int(point[C.STATE]))
+        node = dict(row=int(point[C.ROW]), col=int(point[C.COL]),
+                    type=vocab.name("enum:MapPointType", int(point[C.POINT_TYPE])),
+                    state=state.name.lower(), flags=int(point[C.FLAGS]))
+        if state in (MapNodeState.CURRENT, MapNodeState.VISITED) and point[C.RESOLVED_ROOM] > 1:
+            node["resolvedRoom"] = vocab.name("enum:RoomType", int(point[C.RESOLVED_ROOM]))
+        nodes.append(node)
+    edges = frame.tables[Table.MAP_EDGES].tolist()
+    if not nodes or any(not 0 <= endpoint < len(nodes) for edge in edges for endpoint in edge):
+        return None
+    from spire.schema import ActionCol
+    targets = [int(frame.actions[i][ActionCol.SRC_ROW])
+               if map_destination(frame, i, row.get("source")) is not None else None
+               for i, row in enumerate(rows)]
+    return dict(actIndex=int(frame.gvals[G.ACT_INDEX]), nodes=nodes, edges=edges, targets=targets)
+
+
+def shop_snapshot(raw):
+    from spire.proto import parse_frame
+    from spire.schema import (CardCol, ItemZone, OptionCol as O, OptionFlag, OptionKind,
+                              PotionCol as P, RelicCol, SeatCol, Table)
+    frame = parse_frame(raw)
+    vocab = display_vocab()
+    if frame.vocab_hash != vocab.hash:
+        return None
+    refs = {Table.CARDS: ("card", CardCol.CARD_ID), Table.POTIONS: ("potion", P.POTION_ID),
+            Table.RELICS: ("relic", RelicCol.RELIC_ID)}
+    entries = []
+    for row in frame.tables[Table.OPTIONS]:
+        if row[O.KIND] != OptionKind.SHOP_ENTRY:
+            continue
+        table, index = int(row[O.REF_TABLE]), int(row[O.REF_ROW])
+        flags = OptionFlag(int(row[O.FLAGS]))
+        entry = dict(slot=int(row[O.POS]), section=vocab.name("shop_section", int(row[O.KEY_ID])),
+                     stocked=bool(flags & OptionFlag.STOCKED), price=int(row[O.PRICE]),
+                     onSale=bool(flags & OptionFlag.ON_SALE), affordable=bool(flags & OptionFlag.AFFORDABLE))
+        if entry["stocked"] and table in refs and 0 <= index < len(frame.tables[table]):
+            name, col = refs[table]
+            item = frame.tables[table][index]
+            entry["item"] = vocab.name(name, int(item[col]))
+            if table == Table.CARDS:
+                entry["upgrade"] = int(item[CardCol.UPGRADE_LEVEL])
+        entries.append(entry)
+    belt = {str(int(p[P.SLOT])): vocab.name("potion", int(p[P.POTION_ID]))
+            for p in frame.tables[Table.POTIONS] if p[P.ZONE] == ItemZone.OWNED and p[P.SEAT] == 0}
+    seat = frame.tables[Table.SEATS][0]
+    return dict(entries=entries, belt=belt, capacity=int(seat[SeatCol.POTION_SLOTS]), gold=int(seat[SeatCol.GOLD]))
+
+
+def combat_view(raw, view):
+    from spire.proto import parse_frame
+    from spire.schema import CreatureCol as C, CreatureKind, IntentCol as I, Table
+    frame = parse_frame(raw)
+    vocab = display_vocab()
+    enemies = [dict(enemy) for enemy in view.get("enemies") or []]
+    if frame.vocab_hash != vocab.hash:
+        return view
+    # POS is the index in CombatState.Enemies in both capture paths.
+    for owner, creature in enumerate(frame.tables[Table.CREATURES]):
+        pos = int(creature[C.POS])
+        if creature[C.KIND] != CreatureKind.ENEMY or not 0 <= pos < len(enemies):
+            continue
+        enemy = enemies[pos]
+        if vocab.name("monster", int(creature[C.MODEL_ID])) != enemy.get("model"):
+            continue
+        hp = int(creature[C.HP])
+        enemy.update(hp=hp if hp >= 0 else None, intents=[])
+        for intent in frame.tables[Table.INTENTS]:
+            if int(intent[I.OWNER_ROW]) == owner:
+                enemy["intents"].append(dict(kind=vocab.name("enum:IntentType", int(intent[I.INTENT_TYPE])),
+                                             damage=int(intent[I.DMG_SEAT0]), hits=int(intent[I.HITS])))
+    return {**view, "enemies": enemies}
+
+
+def shop_continuation(events, start, fmt, model, actions, choices):
+    """Read the next public state only while the branch follows confirmed shop inputs."""
+    cursor = start
+
+    def following(row):
+        nonlocal cursor
+        current = events[cursor]
+        choice, confirmed_at = actual(current, actions, choices)
+        if choice.get("status") != "confirmed" or choice.get("rows") != [row]:
+            return None
+        submitted = None
+        for pos in range(cursor + 1, len(events)):
+            event = events[pos]
+            if event["kind"] == "room_submitted":
+                if event["data"].get("kind") != "Shop" or submitted is not None:
+                    return None
+                submitted = event.get("action")
+            if (event.get("segment") != current["segment"] or event.get("floor") != current["floor"]
+                    or event["kind"] in ("gap", "decision_gap", "observation_unavailable", "choice_reserved",
+                                         "observation_format", "execution_faulted", "cancelled")):
+                return None
+            if event["kind"] == "decision_frame":
+                d = event["data"]
+                if (submitted is None or submitted != event.get("action") or not cursor < confirmed_at < pos or d["kind"] != "Shop"
+                        or d["step"] != current["data"]["step"] + 1):
+                    return None
+                cursor = pos
+                return observation(d, fmt, model, {})
+        return None
+    return following
+
+
+def analyze(events, engine=None, *, shop_branches=False):
     header = events[0]["data"]
     closed, actions, choices = index_events(events)
     formats, steps = {}, []
@@ -147,9 +358,22 @@ def analyze(events, engine=None):
     windows = {(e.get("segment"), e["data"]["choice"]): e["data"] for e in events
                if e["kind"] == "visible_hand_options" and e["data"].get("choice") is not None}
     last_completed = max((pos for pos, e in enumerate(events) if e["kind"] in ENDINGS), default=-1)
+    pending_map = None
+    started_shops = set()
+    openings = {}
+    map_votes = defaultdict(int)
+    for e in events:
+        if e["kind"] == "room_submitted" and e["data"].get("kind") == "Map":
+            map_votes[e["segment"], e["floor"]] += 1
     for pos, event in enumerate(events):
         kind, segment = event["kind"], event.get("segment")
         key = (segment, event.get("combat"))
+        if pending_map and (segment != pending_map[0]["segment"] or kind in (
+            "gap", "decision_gap", "observation_unavailable", "segment_closed", "observation_format"
+        )):
+            pending_map = None
+        if kind == "shop_opened":
+            openings.setdefault((segment, event.get("floor")), event["data"])
         if kind == "observation_format":
             formats[segment] = event["data"]
         if kind in ("gap", "decision_gap", "observation_unavailable"):
@@ -160,10 +384,15 @@ def analyze(events, engine=None):
             group = None
         if kind != "decision_frame":
             continue
+        prior_map, pending_map = pending_map, None
         d = event["data"]
         step = {k: event.get(k) for k in ("segment", "seq", "floor", "combat", "turn", "action")}
         step.update(step=d["step"], kind=d["kind"], choice=d.get("choice"))
         steps.append(step)
+        shop_key = segment, event["floor"]
+        first_shop = d["kind"] == "Shop" and shop_key not in started_shops
+        if first_shop:
+            started_shops.add(shop_key)
         room = d.get("roomInput", False)
         if room and pos >= last_completed:
             step["status"] = "awaiting_combat_or_run_end"
@@ -172,10 +401,47 @@ def analyze(events, engine=None):
             step["status"] = "combat_unfinished"
             continue
         try:
-            raw = decode(d, formats.get(segment), engine.model if engine else None)
+            raw = observation(d, formats.get(segment), engine.model if engine else None, step)
+            if d["kind"] == "Shop":
+                opening = openings.pop((segment, event.get("floor")), None)
+                if opening is not None:
+                    step["shopOpening"] = opening
+                snapshot = shop_snapshot(raw)
+                if snapshot is not None:
+                    step["shopSnapshot"] = snapshot
             player, confirmed_at = actual(event, actions, choices)
             if confirmed_at is not None and confirmed_at <= pos:
                 player, confirmed_at = {"status": "result_precedes_decision"}, None
+            # Old recorders sometimes missed the visit callback. Verify arrival only
+            # once this next observation is available, before its own inference.
+            arrived = False
+            if prior_map or d["kind"] == "Map":
+                from spire.proto import parse_frame
+                frame = parse_frame(raw)
+                if d["kind"] == "Map":
+                    snapshot = map_snapshot(frame, d["rows"])
+                    if snapshot is not None:
+                        step["mapSnapshot"] = snapshot
+                act, floor, r, c = public_location(frame)
+                if prior_map:
+                    prior, prior_act, dest, row = prior_map
+                    arrived = (act == prior_act and floor == event["floor"] == prior["floor"] + 1
+                               and d["step"] == prior["step"] + 1 and dest == (r, c))
+                    if arrived:
+                        prior["actual"] = dict(status="confirmed", rows=[row], label=prior["rows"][row].get("label"),
+                                               evidence="next_public_map_location", evidenceSeq=event["seq"])
+                        if "recommendedRow" in prior:
+                            prior["agreesWithFirst"] = row == prior["recommendedRow"]
+                            prev, ready_at = row, pos
+                trace = actions.get((segment, event.get("action")), [])
+                if (d["kind"] == "Map" and player["status"] == "unconfirmed_execution" and
+                        floor == event["floor"] and map_votes[segment, floor] == 1 and
+                        not any(e["kind"] in ("room_confirmed", "room_faulted", "room_declined") for _, e in trace)):
+                    row = d["inputIndex"]
+                    submitted = next(e["data"] for _, e in trace if e["kind"] == "room_submitted")
+                    dest = map_destination(frame, row, submitted.get("ordinal"))
+                    if dest is not None:
+                        pending_map = step, act, dest, row
             step.update(actual=player, rows=d["rows"])
             if d.get("roomView"):
                 step["publicView"] = d["roomView"]
@@ -189,10 +455,14 @@ def analyze(events, engine=None):
                                for _, e in trace if e["kind"] not in ("decision_frame", "decision_gap")]
             if d["kind"] == "Combat":
                 trace = actions.get((segment, event.get("action")), [])
-                view = next((e["data"]["view"] for _, e in trace if e["kind"] in ("manual_attempt", "submitted")
-                             and e["data"].get("view")), None)
+                if d.get("capturePoint") in ("before_payment", "before_potion_use"):
+                    step["capturePoint"] = d["capturePoint"]
+                    view = d.get("executionView")
+                else:
+                    view = next((e["data"]["view"] for _, e in trace if e["kind"] in ("manual_attempt", "submitted")
+                                 and e["data"].get("view")), None)
                 if view:
-                    step["publicView"] = view
+                    step["publicView"] = combat_view(raw, view)
             window = windows.get((segment, d.get("choice")), {})
             if d.get("candidates") is not None:
                 step["minSelect"], step["maxSelect"] = window.get("min", d.get("minSelect")), window.get("max", d.get("maxSelect"))
@@ -201,7 +471,7 @@ def analyze(events, engine=None):
                 step["status"] = "validated"
                 continue
             history_group = segment if formats[segment].get("roomDecisions") else key
-            fresh = group != history_group or prev is None or ready_at is None or ready_at >= pos or d["step"] != last_step + 1
+            fresh = group != history_group or prev is None or ready_at is None or (ready_at >= pos and not arrived) or d["step"] != last_step + 1
             if fresh:
                 engine.reset_game(game)
             resp = engine.infer(req_id=pos, game=game, frame_bytes=raw, prev_action=-1 if fresh else prev)
@@ -216,6 +486,10 @@ def analyze(events, engine=None):
             step.update(status="analyzed", context="combat_partial_reset" if fresh or resp["trackers_reset"] else "recorded_sequence",
                         recommendedRow=chosen, ranking=ranking, estimatedPwin=resp["pwin"],
                         guardEvent=resp["ux_guard_event"], guardReason=resp["ux_guard_reason"])
+            if shop_branches and first_shop:
+                from shop_branch import simulate
+                following = shop_continuation(events, pos, formats[segment], engine.model, actions, choices)
+                step["shopBranch"] = simulate(engine, game, raw, display_vocab(), step.get("shopOpening"), following)
             if player["status"] == "confirmed":
                 step["agreesWithFirst"] = player["rows"] == [chosen]
             if d["kind"] == "CardSelect":
@@ -233,6 +507,12 @@ def analyze(events, engine=None):
             "steps": steps}
 
 
+def supports_model_run(header):
+    return (header.get("character") in SUPPORTED_CHARACTERS
+            and header.get("mode") == "Standard" and not header.get("modifiers")
+            and (not header.get("custom") or header.get("ascension") == 10))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("journal", type=Path)
@@ -246,9 +526,7 @@ def main():
     header = events[0]["data"]
     engine = metadata = None
     if args.model:
-        if header.get("character") != "NECROBINDER" or header.get("modifiers") or not (
-            header.get("mode") == "Standard" and (not header.get("custom") or header.get("ascension") == 10)
-        ):
+        if not supports_model_run(header):
             parser.error("Unsupported run for model analysis (see --help and README)")
         if not any(e["kind"] == "decision_frame" for e in events):
             parser.error("No observation frames in the committed journal.")
@@ -256,12 +534,12 @@ def main():
         model_hash = digest(args.model)
         model = load_model(args.model.resolve(), device=resolve_device(args.device), vocab_dir=VENDOR / "vocab")
         if model.effective_character != header["character"]:
-            parser.error("Checkpoint character is unknown or incompatible with this run.")
+            parser.error(f"Journal character={header['character']}; checkpoint character={model.effective_character}.")
         engine = AdvisorEngine.from_loaded_model(model, ux_guard=True, allow_auto_switch=False)
         metadata = {"sha256": model_hash, "file": args.model.name, "weights": model.weights,
                     "version": model.version, "resetFlags": model.reset_flags, "character": model.effective_character,
                     "uxGuard": "v6", "uxGuardSHA256": digest(VENDOR / "server" / "ux_guard.py")}
-    report = analyze(events, engine)
+    report = analyze(events, engine, shop_branches=engine is not None)
     report["model"] = metadata
     report["mode"] = "inference" if engine else "capture_validation"
     tag = metadata["sha256"] if metadata else "validation"
@@ -276,6 +554,12 @@ def main():
         os.replace(name, output)
     finally:
         Path(name).unlink(missing_ok=True)
+    if metadata:
+        from history_reports import register
+        try:
+            register(args.journal, report["runId"], metadata["sha256"], output)
+        except OSError as exc:
+            print(f"Report saved; history index unavailable: {exc}", file=sys.stderr)
     print(f"{output} ({report['decisionCount']} decision frames)")
     counts = {}
     for step in report["steps"]:
@@ -283,6 +567,12 @@ def main():
         counts[status] = counts.get(status, 0) + 1
     if counts:
         print(json.dumps(counts, ensure_ascii=False))
+    reasons = defaultdict(int)
+    for step in report["steps"]:
+        if step.get("status") == "unavailable":
+            reasons[step["reason"]] += 1
+    for reason, count in reasons.items():
+        print(f"{count} unavailable: {reason}")
     if not report["decisionCount"]:
         print("No committed observation frames. Older recordings support timeline review only.")
 

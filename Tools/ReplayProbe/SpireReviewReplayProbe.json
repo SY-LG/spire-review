@@ -1,0 +1,11 @@
+{
+  "id": "SpireReviewReplayProbe",
+  "name": "Spire Review Replay Probe",
+  "author": "SYLG",
+  "version": "0.1.0",
+  "description": "Isolated v114 post-game replay test driver.",
+  "has_dll": true,
+  "has_pck": false,
+  "affects_gameplay": false,
+  "dependencies": []
+}

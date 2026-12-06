@@ -1,5 +1,11 @@
 bin/
 obj/
+NuGet/
 __pycache__/
+.ruff_cache/
 dist/
 *.pt
+reviews-v22/
+profile*-*.json
+sample-review.json
+

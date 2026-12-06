@@ -12,6 +12,7 @@ if ($LASTEXITCODE) { throw 'v114 hook validation failed' }
 if ($LASTEXITCODE) { throw 'Timeline validation failed' }
 $dist = Join-Path $PSScriptRoot 'dist/SpireReviewRecorder'
 New-Item -ItemType Directory -Force $dist | Out-Null
+@{ python = (Get-Command python).Source; resolver = (Join-Path $PSScriptRoot 'Analyzer/history_reports.py'); models = (Join-Path $workspace 'pts/v22') } | ConvertTo-Json | Set-Content -Encoding utf8 "$dist/history-local.json"
 Copy-Item "$PSScriptRoot/Recorder/bin/Release/net9.0/SpireReviewRecorder.dll","$PSScriptRoot/Recorder/SpireReviewRecorder.json" -Destination $dist
 
 New-Item -ItemType Directory -Force "$dist/vocab" | Out-Null

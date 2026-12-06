@@ -45,6 +45,7 @@ public static partial class Recorder
 
     private static string? RoomLabel(LegalAction row) => row.Source.Object switch
     {
+        RelicModel relic => relic.Id.Entry,
         CardModel c => c.Id.Entry,
         MerchantCardEntry e => e.CreationResult?.Card.Id.Entry,
         MerchantRelicEntry e => e.Model?.Id.Entry,
@@ -83,7 +84,7 @@ public static partial class Recorder
 
     private static readonly Dictionary<(ulong, uint), Dictionary<uint, CardModel>> deckWindows = new();
     private static readonly Dictionary<object, Ticket> roomOptions = new(ReferenceEqualityComparer.Instance);
-    private static readonly List<(MapCoord Destination, Ticket Ticket)> votes = new();
+    private static readonly List<(RunState Run, int Act, int Visits, MapCoord Destination, Ticket Ticket)> votes = new();
     private static void ClearRoomInputs() { votes.Clear(); roomOptions.Clear(); deckWindows.Clear(); }
 
     [HarmonyPatch(typeof(MapSelectionSynchronizer), nameof(MapSelectionSynchronizer.OnLocalPlayerVotedFor))]
@@ -91,17 +92,25 @@ public static partial class Recorder
     {
         static void Prefix(MapCoord coord)
         {
-            if (StartRoom(DecisionKind.Map, Verb.Travel, ordinal: coord.row * 64 + coord.col) is Ticket t)
-                votes.Add((coord, t));
+            var run = RunManager.Instance.DebugOnlyGetState();
+            if (run != null && StartRoom(DecisionKind.Map, Verb.Travel, ordinal: coord.row * 64 + coord.col) is Ticket t)
+                votes.Add((run, run.CurrentActIndex, run.VisitedMapCoords.Count, coord, t));
         }
     }
 
-    [HarmonyPatch(typeof(RunState), nameof(RunState.AddVisitedMapCoord))]
-    private static class Visited
+    [HarmonyPatch(typeof(RunManager), nameof(RunManager.EnterMapPointInternal))]
+    private static class MapArrival
     {
-        static void Postfix(MapCoord coord, bool __result)
+        static void Prefix(RunManager __instance, bool saveGame)
         {
-            if (__result && votes.Count == 1 && votes[0].Destination == coord) FinishRoom(votes[0].Ticket, true);
+            if (votes.Count == 1 && saveGame)
+            {
+                var vote = votes[0];
+                var run = __instance.DebugOnlyGetState();
+                if (run == vote.Run && run.CurrentActIndex == vote.Act &&
+                    run.VisitedMapCoords.Count == vote.Visits + 1 && run.CurrentMapCoord == vote.Destination)
+                    FinishRoom(vote.Ticket, true);
+            }
             votes.Clear();
         }
     }
@@ -154,6 +163,66 @@ public static partial class Recorder
             if ((uint)index < options.Count) roomOptions.Remove(options[index], out __state);
         }
         static void Postfix(Task<bool> __result, Ticket? __state) => _ = ObserveRoom(__result, __state);
+    }
+
+    [HarmonyPatch(typeof(MegaCrit.Sts2.Core.Nodes.Screens.Shops.NMerchantInventory), "Open")]
+    private static class OpenShop
+    {
+        static void Postfix(MegaCrit.Sts2.Core.Nodes.Screens.Shops.NMerchantInventory __instance) => Safe(() => {
+            var run = RunManager.Instance.DebugOnlyGetState();
+            if (writer == null || run?.CurrentRoom is not MegaCrit.Sts2.Core.Rooms.MerchantRoom ||
+                __instance.Inventory is not { } inventory) return;
+            var player = run.Players[0];
+            var entries = inventory.AllEntries.Select((entry,slot) => new {
+                slot, stocked = entry.IsStocked, price = entry.IsStocked ? entry.Cost : -1,
+                section = entry switch {
+                    MerchantCardEntry card when inventory.ColorlessCardEntries.Contains(card) => "COLORLESS_CARD",
+                    MerchantCardEntry => "CHARACTER_CARD", MerchantRelicEntry => "RELIC",
+                    MerchantPotionEntry => "POTION", MerchantCardRemovalEntry => "CARD_REMOVAL", _ => "OTHER"
+                },
+                item = entry switch { MerchantCardEntry c => c.CreationResult?.Card.Id.Entry,
+                    MerchantRelicEntry r => r.Model?.Id.Entry, MerchantPotionEntry p => p.Model?.Id.Entry, _ => null },
+                upgrade = (entry as MerchantCardEntry)?.CreationResult?.Card.CurrentUpgradeLevel ?? 0,
+                onSale = entry is MerchantCardEntry { IsOnSale:true }, affordable = entry.EnoughGold
+            }).ToArray();
+            var belt = player.PotionSlots.Select((p,i)=>(p,i)).Where(x=>x.p!=null)
+                .ToDictionary(x=>x.i.ToString(),x=>x.p!.Id.Entry);
+            Write("shop_opened",data:new { entries, belt, capacity=player.PotionSlots.Count, gold=player.Gold });
+        });
+    }
+
+    [HarmonyPatch(typeof(MegaCrit.Sts2.Core.GameActions.DiscardPotionGameAction), "ExecuteAction")]
+    private static class DiscardInShop
+    {
+        private sealed record Attempt(Ticket Ticket, PotionModel Potion, MegaCrit.Sts2.Core.Entities.Players.Player Player, int Slot);
+
+        static void Prefix(MegaCrit.Sts2.Core.Entities.Players.Player ____player, uint ____potionSlotIndex, out Attempt? __state)
+        {
+            Attempt? attempt = null;
+            Safe(() => {
+                if (writer == null || ____player.RunState.CurrentRoom is not MegaCrit.Sts2.Core.Rooms.MerchantRoom ||
+                    ____potionSlotIndex >= ____player.PotionSlots.Count) return;
+                int slot = (int)____potionSlotIndex;
+                if (____player.PotionSlots[slot] is { } potion &&
+                    StartRoom(DecisionKind.Shop, Verb.DiscardPotion, ordinal: slot) is { } ticket)
+                    attempt = new(ticket, potion, ____player, slot);
+            });
+            __state = attempt;
+        }
+
+        static void Postfix(Task __result, Attempt? __state)
+        {
+            if (__state != null) _ = Observe(__result, __state);
+        }
+
+        private static async Task Observe(Task result, Attempt attempt)
+        {
+            try {
+                await result;
+                FinishRoom(attempt.Ticket, !attempt.Player.PotionSlots.Contains(attempt.Potion));
+            }
+            catch (Exception e) { Safe(() => Write("room_faulted", attempt.Ticket, new { reason = e.GetType().Name })); }
+        }
     }
 
     [HarmonyPatch(typeof(MerchantSynchronizer), nameof(MerchantSynchronizer.PurchaseLocalEntry))]
@@ -260,7 +329,7 @@ public static partial class Recorder
     [HarmonyPatch(typeof(RunManager), nameof(RunManager.ProceedFromTerminalRewardsScreenAsync))]
     private static class TerminalRewardProceed
     {
-        static void Prefix(out Ticket? __state) => __state = StartRoom(DecisionKind.Reward, Verb.Proceed);
+        static void Prefix(out Ticket? __state) => __state = treasureExitDepth == 0 ? StartRoom(DecisionKind.Reward, Verb.Proceed) : null;
         static void Postfix(Task __result, Ticket? __state) => _ = Observe(__result, __state);
 
         private static async Task Observe(Task task, Ticket? ticket)

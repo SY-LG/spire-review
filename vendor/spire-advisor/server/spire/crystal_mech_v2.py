@@ -707,24 +707,27 @@ class CrystalMechV2Module(nn.Module):
 
             # Map Verb.CRYSTAL_CLICK action rows -> (b, cy, cx, tool_idx)
             tok_cell_dst = torch.where(cell_active, dest, BT + 1 + sink_off_m)
-            cell_active_l = cell_active.long()
-            tok_cell_vals = torch.stack([cell_active_l, cy_safe * cell_active_l, cx_safe * cell_active_l], dim=1)
-            tok_cell_info = torch.zeros((BT + 1 + sink, 3), device=dev, dtype=torch.long).index_add(
+            cell_active_i32 = cell_active.to(torch.int32)
+            tok_cell_vals = torch.stack(
+                [cell_active_i32, cy_safe.to(torch.int32) * cell_active_i32, cx_safe.to(torch.int32) * cell_active_i32],
+                dim=1,
+            )
+            tok_cell_info = torch.zeros((BT + 1 + sink, 3), device=dev, dtype=torch.int32).index_add(
                 0, tok_cell_dst, tok_cell_vals
-            )[: BT + 1]
+            )[: BT + 1].long()
 
             is_act = (types == int(Ent.ACTION)) & (dest >= a0) & (dest < N)
-            is_act_l = is_act.long()
+            is_act_i32 = is_act.to(torch.int32)
             pa_dst = torch.where(is_act, dest - a0, BA + sink_off_m)
             pa_vals = torch.stack(
                 [
-                    raw[:, self._a_verb].long() * is_act_l,
-                    raw[:, self._a_aux].long() * is_act_l,
-                    rel[:, 0].long() * is_act_l,
+                    raw[:, self._a_verb].to(torch.int32) * is_act_i32,
+                    raw[:, self._a_aux].to(torch.int32) * is_act_i32,
+                    rel[:, 0].to(torch.int32) * is_act_i32,
                 ],
                 dim=1,
             )
-            pa_info = torch.zeros((BA + sink, 3), device=dev, dtype=torch.long).index_add(0, pa_dst, pa_vals)[:BA]
+            pa_info = torch.zeros((BA + sink, 3), device=dev, dtype=torch.int32).index_add(0, pa_dst, pa_vals)[:BA].long()
             pa_verb = pa_info[:, 0]
             pa_aux = pa_info[:, 1]
             pa_src = pa_info[:, 2]
@@ -742,12 +745,13 @@ class CrystalMechV2Module(nn.Module):
             else:
                 sink_ba_off = torch.arange(BA, device=dev, dtype=torch.long) & (sink - 1)
                 cc_b_dst = torch.where(is_cclick, b_pa, B + sink_ba_off)
-                aux_min = torch.full((B + sink,), 1 << 20, device=dev, dtype=torch.long).scatter_reduce(
-                    0, cc_b_dst, torch.where(is_cclick, pa_aux, 1 << 20), reduce="amin", include_self=True
-                )[:B]
-                aux_max = torch.full((B + sink,), -1, device=dev, dtype=torch.long).scatter_reduce(
-                    0, cc_b_dst, torch.where(is_cclick, pa_aux, -1), reduce="amax", include_self=True
-                )[:B]
+                pa_aux_i32 = pa_aux.to(torch.int32)
+                aux_min = torch.full((B + sink,), 1 << 20, device=dev, dtype=torch.int32).scatter_reduce(
+                    0, cc_b_dst, torch.where(is_cclick, pa_aux_i32, 1 << 20), reduce="amin", include_self=True
+                )[:B].long()
+                aux_max = torch.full((B + sink,), -1, device=dev, dtype=torch.int32).scatter_reduce(
+                    0, cc_b_dst, torch.where(is_cclick, pa_aux_i32, -1), reduce="amax", include_self=True
+                )[:B].long()
                 is_big = torch.where(aux_max[b_pa] > aux_min[b_pa], pa_aux == aux_max[b_pa], pa_aux >= 3)
 
             tool_idx = is_big.long()

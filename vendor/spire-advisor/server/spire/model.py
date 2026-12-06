@@ -54,13 +54,23 @@ from .class_mech import ClassMech
 from .combat_tactical_v2 import CombatTacticalV2Module
 from .crystal_mech import CrystalMechModule
 from .crystal_mech_v2 import CrystalMechV2Module
+from .defect_detail_v1 import DefectDetailV1Module
+from .fool_control_v1 import FoolControlV1Module
 from .fool_mech import FoolMechModule
+from .ironclad_control_v1 import IroncladControlV1Module
+from .ironclad_control_v2 import IroncladControlV2Module
 from .macro_obs_v1 import MAP_DP_STEPS as _MACRO_MAP_DP_STEPS, MacroObsV1Module, _macro_map_dp_step
+from .necro_control_v1 import NecroControlV1Module
+from .necro_control_v2 import NecroControlV2Module
 from .orb_control_v1 import OrbControlV1Module
 from .pile_forecast_v1 import PileForecastV1Module
 from .public_inputs_v2 import PublicInputsV2Module
+from .regent_control_v1 import RegentControlV1Module
+from .regent_control_v2 import RegentControlV2Module
 from .relic_mech import MechSlots, RelicMech, build_mech_shared, build_orb_type_table, pack_mech_shared, unpack_mech_shared
 from .rules import removal_terms
+from .silent_control_v1 import SilentControlV1Module
+from .silent_control_v2 import SilentControlV2Module
 from .structured_obs import StructuredObsModule
 from .tactical_mech import MAP_DP_STEPS as _TACTICAL_MAP_DP_STEPS, TacticalMech, _tactical_map_dp_step
 from .vocab import Catalog
@@ -293,6 +303,26 @@ def fill_skipped_zero_grads(model: nn.Module) -> None:
         skipped.append(net.macro_obs_v1.map_node_out.weight)
     if net.orb_control_v1 is not None:
         skipped.extend(net.orb_control_v1.parameters())
+    if net.fool_control_v1 is not None:
+        skipped.extend(net.fool_control_v1.parameters())
+    if net.defect_detail_v1 is not None:
+        skipped.extend(net.defect_detail_v1.parameters())
+    if net.ironclad_control_v1 is not None:
+        skipped.extend(net.ironclad_control_v1.parameters())
+    if net.ironclad_control_v2 is not None:
+        skipped.extend(net.ironclad_control_v2.parameters())
+    if net.silent_control_v1 is not None:
+        skipped.extend(net.silent_control_v1.parameters())
+    if net.silent_control_v2 is not None:
+        skipped.extend(net.silent_control_v2.parameters())
+    if net.regent_control_v1 is not None:
+        skipped.extend(net.regent_control_v1.parameters())
+    if net.regent_control_v2 is not None:
+        skipped.extend(net.regent_control_v2.parameters())
+    if net.necro_control_v1 is not None:
+        skipped.extend(net.necro_control_v1.parameters())
+    if net.necro_control_v2 is not None:
+        skipped.extend(net.necro_control_v2.parameters())
     for p in skipped:
         if p.requires_grad and p.grad is None:
             p.grad = torch.zeros_like(p)
@@ -451,6 +481,26 @@ class ModelConfig:
     """Zero-init pure-Python Crystal Sphere v2 exact rectangular placement & Relic gate module (False = off)."""
     orb_control_v1: bool = False
     """Zero-init Defect Orb-Control v1 reader for Calc6r3 CARDS.HAND_FLAGS bits 4..7 + continuous orb context."""
+    fool_control_v1: bool = False
+    """Zero-init pure-Python Fool Control v1 sequencing, choice, boss-hazard & omitted-power specialist."""
+    defect_detail_v1: bool = False
+    """Zero-init pure-Python Defect Detail v1 tactical module (Hand/Potion/Creature MLPs, False = off)."""
+    ironclad_control_v1: bool = False
+    """Zero-init Ironclad Control v1 per-card HAND/CHOICE/POTION tactical residual module (False = off)."""
+    ironclad_control_v2: bool = False
+    """Zero-init Ironclad Control v2 HAND/CREATURE/POTION/OPTION-CHOICE residual module stacked on V1 (False = off)."""
+    silent_control_v1: bool = False
+    """Zero-init pure-Python Silent Control v1 3-branch tactical module (HAND + CHOICE + CREATURE)."""
+    silent_control_v2: bool = False
+    """Zero-init pure-Python Silent Control v2 2-branch residual module stacked on Silent Control v1."""
+    regent_control_v1: bool = False
+    """Zero-init pure-Python Regent Control v1 3-branch causal tactical module (Stars/Forge/SB/Boss guards)."""
+    regent_control_v2: bool = False
+    """Zero-init pure-Python Regent Control v2 4-branch causal tactical module (Tainted/Bound/WP1/Boss/Pot/Rest/KD)."""
+    necro_control_v1: bool = False
+    """Zero-init pure-Python Necrobinder Control v1 module (Osty/Wither/Doom/Soul/Boss on HAND/CREATURE/CHOICE)."""
+    necro_control_v2: bool = False
+    """Zero-init pure-Python Necrobinder Control v2 module (Lethality/Slippery/Sandpit/Unpowered/Bounce/Enfeebling)."""
 
     def __post_init__(self) -> None:
         if isinstance(self.critic, Mapping):  # ModelConfig(**asdict(...)) round trip (checkpoints, kickstart)
@@ -481,6 +531,16 @@ class ModelConfig:
         assert isinstance(self.macro_obs_v1, bool), f"macro_obs_v1 {self.macro_obs_v1!r}: bool"
         assert isinstance(self.crystal_mech_v2, bool), f"crystal_mech_v2 {self.crystal_mech_v2!r}: bool"
         assert isinstance(self.orb_control_v1, bool), f"orb_control_v1 {self.orb_control_v1!r}: bool"
+        assert isinstance(self.fool_control_v1, bool), f"fool_control_v1 {self.fool_control_v1!r}: bool"
+        assert isinstance(self.defect_detail_v1, bool), f"defect_detail_v1 {self.defect_detail_v1!r}: bool"
+        assert isinstance(self.ironclad_control_v1, bool), f"ironclad_control_v1 {self.ironclad_control_v1!r}: bool"
+        assert isinstance(self.ironclad_control_v2, bool), f"ironclad_control_v2 {self.ironclad_control_v2!r}: bool"
+        assert isinstance(self.silent_control_v1, bool), f"silent_control_v1 {self.silent_control_v1!r}: bool"
+        assert isinstance(self.silent_control_v2, bool), f"silent_control_v2 {self.silent_control_v2!r}: bool"
+        assert isinstance(self.regent_control_v1, bool), f"regent_control_v1 {self.regent_control_v1!r}: bool"
+        assert isinstance(self.regent_control_v2, bool), f"regent_control_v2 {self.regent_control_v2!r}: bool"
+        assert isinstance(self.necro_control_v1, bool), f"necro_control_v1 {self.necro_control_v1!r}: bool"
+        assert isinstance(self.necro_control_v2, bool), f"necro_control_v2 {self.necro_control_v2!r}: bool"
 
     def to_dict(self) -> dict[str, Any]:
         return model_config_dict(self)
@@ -535,6 +595,26 @@ def model_config_dict(config: ModelConfig) -> dict[str, Any]:
         del d["crystal_mech_v2"]
     if not config.orb_control_v1:
         del d["orb_control_v1"]
+    if not config.fool_control_v1:
+        del d["fool_control_v1"]
+    if not config.defect_detail_v1:
+        del d["defect_detail_v1"]
+    if not config.ironclad_control_v1:
+        del d["ironclad_control_v1"]
+    if not config.ironclad_control_v2:
+        del d["ironclad_control_v2"]
+    if not config.silent_control_v1:
+        del d["silent_control_v1"]
+    if not config.silent_control_v2:
+        del d["silent_control_v2"]
+    if not config.regent_control_v1:
+        del d["regent_control_v1"]
+    if not config.regent_control_v2:
+        del d["regent_control_v2"]
+    if not config.necro_control_v1:
+        del d["necro_control_v1"]
+    if not config.necro_control_v2:
+        del d["necro_control_v2"]
     return d
 
 
@@ -787,6 +867,16 @@ class SpireNet(nn.Module):
         self.macro_obs_v1: MacroObsV1Module | None = None
         self.crystal_mech_v2: CrystalMechV2Module | None = None
         self.orb_control_v1: OrbControlV1Module | None = None
+        self.fool_control_v1: FoolControlV1Module | None = None
+        self.defect_detail_v1: DefectDetailV1Module | None = None
+        self.ironclad_control_v1: IroncladControlV1Module | None = None
+        self.ironclad_control_v2: IroncladControlV2Module | None = None
+        self.silent_control_v1: SilentControlV1Module | None = None
+        self.silent_control_v2: SilentControlV2Module | None = None
+        self.regent_control_v1: RegentControlV1Module | None = None
+        self.regent_control_v2: RegentControlV2Module | None = None
+        self.necro_control_v1: NecroControlV1Module | None = None
+        self.necro_control_v2: NecroControlV2Module | None = None
         self._ban_card_off, self._ban_card_rows = layout.regions["card"]
         if "card" in layout.static:
             self._ban_card_static_off, _, self._ban_card_levels = layout.static["card"]
@@ -984,6 +1074,36 @@ class SpireNet(nn.Module):
         if config.orb_control_v1:
             with torch.random.fork_rng(devices=[]):
                 self.orb_control_v1 = OrbControlV1Module(layout, d, catalog, config.init_std)
+        if config.fool_control_v1:
+            with torch.random.fork_rng(devices=[]):
+                self.fool_control_v1 = FoolControlV1Module(layout, d, catalog, config.init_std)
+        if config.defect_detail_v1:
+            with torch.random.fork_rng(devices=[]):
+                self.defect_detail_v1 = DefectDetailV1Module(layout, d, catalog, config.init_std)
+        if config.ironclad_control_v1:
+            with torch.random.fork_rng(devices=[]):
+                self.ironclad_control_v1 = IroncladControlV1Module(layout, d, catalog, config.init_std)
+        if config.ironclad_control_v2:
+            with torch.random.fork_rng(devices=[]):
+                self.ironclad_control_v2 = IroncladControlV2Module(layout, d, catalog, config.init_std)
+        if config.silent_control_v1:
+            with torch.random.fork_rng(devices=[]):
+                self.silent_control_v1 = SilentControlV1Module(layout, d, catalog, config.init_std)
+        if config.silent_control_v2:
+            with torch.random.fork_rng(devices=[]):
+                self.silent_control_v2 = SilentControlV2Module(layout, d, catalog, config.init_std)
+        if config.regent_control_v1:
+            with torch.random.fork_rng(devices=[]):
+                self.regent_control_v1 = RegentControlV1Module(layout, d, catalog, config.init_std)
+        if config.regent_control_v2:
+            with torch.random.fork_rng(devices=[]):
+                self.regent_control_v2 = RegentControlV2Module(layout, d, catalog, config.init_std)
+        if config.necro_control_v1:
+            with torch.random.fork_rng(devices=[]):
+                self.necro_control_v1 = NecroControlV1Module(layout, d, catalog, config.init_std)
+        if config.necro_control_v2:
+            with torch.random.fork_rng(devices=[]):
+                self.necro_control_v2 = NecroControlV2Module(layout, d, catalog, config.init_std)
         # Dense character-vocab-id -> expert-slot mapping so REGENT (8) and SILENT (10) never collide on expert 7.
         n_char_rows = max(layout.regions["character"][1], max(1, config.char_experts))
         c2e = torch.arange(n_char_rows, dtype=torch.long).clamp(0, max(0, config.char_experts - 1))
@@ -1056,6 +1176,26 @@ class SpireNet(nn.Module):
             self.crystal_mech_v2.reset_deterministic(self.config.init_std)
         if self.orb_control_v1 is not None:
             self.orb_control_v1.reset_deterministic(self.config.init_std)
+        if self.fool_control_v1 is not None:
+            self.fool_control_v1.reset_deterministic(self.config.init_std)
+        if self.defect_detail_v1 is not None:
+            self.defect_detail_v1.reset_deterministic(self.config.init_std)
+        if self.ironclad_control_v1 is not None:
+            self.ironclad_control_v1.reset_deterministic(self.config.init_std)
+        if self.ironclad_control_v2 is not None:
+            self.ironclad_control_v2.reset_deterministic(self.config.init_std)
+        if self.silent_control_v1 is not None:
+            self.silent_control_v1.reset_deterministic(self.config.init_std)
+        if self.silent_control_v2 is not None:
+            self.silent_control_v2.reset_deterministic(self.config.init_std)
+        if self.regent_control_v1 is not None:
+            self.regent_control_v1.reset_deterministic(self.config.init_std)
+        if self.regent_control_v2 is not None:
+            self.regent_control_v2.reset_deterministic(self.config.init_std)
+        if self.necro_control_v1 is not None:
+            self.necro_control_v1.reset_deterministic(self.config.init_std)
+        if self.necro_control_v2 is not None:
+            self.necro_control_v2.reset_deterministic(self.config.init_std)
 
     @property
     def n_params(self) -> int:
@@ -1437,6 +1577,68 @@ class SpireNet(nn.Module):
                 T, BT, B, N, tok_types=tok_types, tok_raw=tok_raw, tok_owner=R[:BT, 0],
                 pre_feats=None if _pre is None else _pre.get("oc1"),
             )
+        fc1_post_tok: Tensor | None = None
+        if self.fool_control_v1 is not None:
+            P_tok, fc1_post_tok = self.fool_control_v1.apply_post_kid_tok(
+                P_tok, types, batch["raw"], batch["rel"], dest, B, T,
+                pre_feats=None if _pre is None else _pre.get("fc1"),
+            )
+        if self.defect_detail_v1 is not None:
+            P_tok = self.defect_detail_v1.apply_post_kid_tok(
+                P_tok, types, batch["raw"], batch["rel"], dest, T, BT, B,
+                pre_feats=None if _pre is None else _pre.get("dd1"),
+            )
+        if self.ironclad_control_v1 is not None:
+            P_tok = self.ironclad_control_v1.apply_post_kid_tok(
+                P_tok, types, batch["raw"], dest, kid_type_only, kid_raw, R[k0:v0, 0],
+                T, BT, B, N, tok_types=tok_types, tok_raw=tok_raw, tok_owner=R[:BT, 0],
+                var_owner=R[v0:a0, 0],
+                pre_feats=None if _pre is None else _pre.get("ic1"),
+            )
+        if self.ironclad_control_v2 is not None:
+            P_tok = self.ironclad_control_v2.apply_post_kid_tok(
+                P_tok, types, batch["raw"], dest, kid_type_only, kid_raw, R[k0:v0, 0],
+                T, BT, B, N, tok_types=tok_types, tok_raw=tok_raw, tok_owner=R[:BT, 0],
+                var_owner=R[v0:a0, 0],
+                pre_feats=None if _pre is None else _pre.get("ic2"),
+            )
+        if self.silent_control_v1 is not None:
+            P_tok = self.silent_control_v1.apply_post_kid_tok(
+                P_tok, types, batch["raw"], dest, kid_type_only, kid_raw, R[k0:v0, 0],
+                T, BT, B, N, tok_types=tok_types, tok_raw=tok_raw, tok_owner=R[:BT, 0],
+                pre_feats=None if _pre is None else _pre.get("sc1"),
+            )
+        if self.silent_control_v2 is not None:
+            P_tok = self.silent_control_v2.apply_post_kid_tok(
+                P_tok, types, batch["raw"], dest, kid_type_only, kid_raw, R[k0:v0, 0],
+                T, BT, B, N, tok_types=tok_types, tok_raw=tok_raw, tok_owner=R[:BT, 0],
+                all_rel0=batch["rel"][:, 0],
+                pre_feats=None if _pre is None else _pre.get("sc2"),
+            )
+        if self.regent_control_v1 is not None:
+            P_tok = self.regent_control_v1.apply_post_kid_tok(
+                P_tok, types, batch["raw"], batch["rel"], dest, B, T,
+                pre_feats=None if _pre is None else _pre.get("rc1"),
+            )
+        if self.regent_control_v2 is not None:
+            P_tok = self.regent_control_v2.apply_post_kid_tok(
+                P_tok, types, batch["raw"], batch["rel"], dest, B, T,
+                pre_feats=None if _pre is None else _pre.get("rc2"),
+            )
+        if self.necro_control_v1 is not None:
+            P_tok = self.necro_control_v1.apply_post_kid_tok(
+                P_tok, types, batch["raw"], dest, kid_type_only, kid_raw, R[k0:v0, 0],
+                None, None, R[v0:a0, 0],
+                T, BT, B, N, tok_types=tok_types, tok_raw=tok_raw, tok_owner=R[:BT, 0],
+                pre_feats=None if _pre is None else _pre.get("nc1"),
+            )
+        if self.necro_control_v2 is not None:
+            P_tok = self.necro_control_v2.apply_post_kid_tok(
+                P_tok, types, batch["raw"], dest, kid_type_only, kid_raw, R[k0:v0, 0],
+                None, None, R[v0:a0, 0],
+                T, BT, B, N, tok_types=tok_types, tok_raw=tok_raw, tok_owner=R[:BT, 0],
+                pre_feats=None if _pre is None else _pre.get("nc2"),
+            )
 
         # 4. transformer over tokens
         cond = batch["cond"]
@@ -1542,6 +1744,8 @@ class SpireNet(nn.Module):
         elif mech_post_delta is not None:
             assert glob_tok_idx is not None
             h = h.reshape(BT, d).index_add(0, glob_tok_idx, mech_post_delta.to(h.dtype)).view(B, T, d)
+        if fc1_post_tok is not None:
+            h = (h.reshape(BT, d) + fc1_post_tok.to(h.dtype)).view(B, T, d)
 
         # 5. policy over action rows
         ra = R[a0:N].reshape(-1)
@@ -2380,6 +2584,244 @@ class CompiledSpireNet(nn.Module):
 
             self._c_orb_ctrl = _tc(_run_orb_ctrl)
 
+        self._c_fool_ctrl: Any = None
+        if net.fool_control_v1 is not None:
+            fc1m = net.fool_control_v1
+            fc1_dtype = fc1m.hand_in.weight.dtype
+
+            def _run_fool_ctrl(
+                tok_mask: Tensor, types: Tensor, raw: Tensor, rel: Tensor, dest: Tensor,
+            ) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor]:
+                B, T = tok_mask.shape
+                return fc1m.extract_features(types, raw, rel, dest, B, T, fc1_dtype)
+
+            self._c_fool_ctrl = _tc(_run_fool_ctrl)
+
+        self._c_dd_ctx: Any = None
+        self._c_dd_feats: Any = None
+        if net.defect_detail_v1 is not None:
+            ddm = net.defect_detail_v1
+            dd_dtype = ddm.hand_in.weight.dtype
+
+            def _run_dd_ctx(
+                tok_mask: Tensor, types: Tensor, raw: Tensor, rel: Tensor, dest: Tensor,
+            ) -> tuple[Tensor, Tensor]:
+                B, T = tok_mask.shape
+                return ddm.extract_context(types, raw, rel, dest, B, T)
+
+            def _run_dd_feats(
+                tok_mask: Tensor, types: Tensor, raw: Tensor, dest: Tensor,
+                ctx_b: Tensor, tok_aux: Tensor,
+            ) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor]:
+                B, T = tok_mask.shape
+                return ddm.extract_branch_features(types, raw, dest, ctx_b, tok_aux, B, T, dd_dtype)
+
+            self._c_dd_ctx = _tc(_run_dd_ctx)
+            self._c_dd_feats = _tc(_run_dd_feats)
+
+        self._c_ic_ctx: Any = None
+        self._c_ic_feats: Any = None
+        if net.ironclad_control_v1 is not None:
+            ic1m = net.ironclad_control_v1
+            ic1_dtype = ic1m.hand_in.weight.dtype
+
+            def _run_ic_ctx(
+                tok_mask: Tensor, act_mask: Tensor, kid_mask: Tensor, var_mask: Tensor,
+                types: Tensor, raw: Tensor, rel: Tensor, dest: Tensor,
+            ) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor]:
+                B, T = tok_mask.shape
+                A = act_mask.shape[1]
+                Nk, Nv = kid_mask.shape[0], var_mask.shape[0]
+                BT = B * T
+                k0, v0, a0 = BT, BT + Nk, BT + Nk + Nv
+                N = a0 + B * A
+                full_types = types.new_zeros(N + 2).index_copy(0, dest, types)
+                full_raw = raw.new_zeros(N + 2, raw.shape[1]).index_copy(0, dest, raw)
+                tok_types, kid_type_only = full_types[:BT], full_types[k0:v0]
+                tok_raw, kid_raw, var_raw = full_raw[:BT], full_raw[k0:v0], full_raw[v0:a0]
+                R_all = torch.full((N + 2, 3), N, dtype=torch.long, device=types.device).index_copy(0, dest, rel)
+                tok_vars, b_ctx, bt_ctx, wp_min_b, enrage_max_b = ic1m.extract_context(
+                    tok_types, tok_raw, kid_type_only, kid_raw, R_all[k0:v0, 0],
+                    T, BT, B, var_raw=var_raw, var_owner=R_all[v0:a0, 0], tok_owner=R_all[:BT, 0],
+                )
+                return tok_types, tok_raw, tok_vars, b_ctx, bt_ctx, wp_min_b, enrage_max_b
+
+            def _run_ic_feats(
+                tok_mask: Tensor, tok_types: Tensor, tok_raw: Tensor,
+                tok_vars: Tensor, b_ctx: Tensor, bt_ctx: Tensor, wp_min_b: Tensor, enrage_max_b: Tensor,
+            ) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor]:
+                B, T = tok_mask.shape
+                return ic1m.extract_from_context(
+                    tok_types, tok_raw, tok_vars, b_ctx, bt_ctx, wp_min_b, enrage_max_b, T, B * T, B, ic1_dtype
+                )
+
+            self._c_ic_ctx = _tc(_run_ic_ctx)
+            self._c_ic_feats = _tc(_run_ic_feats)
+
+        self._c_ironclad_ctrl2: Any = None
+        if net.ironclad_control_v2 is not None:
+            ic2m = net.ironclad_control_v2
+            ic2_dtype = ic2m.hand_in.weight.dtype
+
+            def _run_ironclad_ctrl2(
+                tok_mask: Tensor, act_mask: Tensor, kid_mask: Tensor, var_mask: Tensor,
+                types: Tensor, raw: Tensor, rel: Tensor, dest: Tensor,
+            ) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor]:
+                B, T = tok_mask.shape
+                A = act_mask.shape[1]
+                Nk, Nv = kid_mask.shape[0], var_mask.shape[0]
+                BT = B * T
+                k0, v0, a0 = BT, BT + Nk, BT + Nk + Nv
+                N = a0 + B * A
+                full_types = types.new_zeros(N + 2).index_copy(0, dest, types)
+                full_raw = raw.new_zeros(N + 2, raw.shape[1]).index_copy(0, dest, raw)
+                tok_types, kid_type_only = full_types[:BT], full_types[k0:v0]
+                tok_raw, kid_raw, var_raw = full_raw[:BT], full_raw[k0:v0], full_raw[v0:a0]
+                R_all = torch.full((N + 2, 3), N, dtype=torch.long, device=types.device).index_copy(0, dest, rel)
+                return ic2m.extract_features(
+                    tok_types, tok_raw, kid_type_only, kid_raw, R_all[k0:v0, 0],
+                    T, BT, B, ic2_dtype, var_raw=var_raw, var_owner=R_all[v0:a0, 0], tok_owner=R_all[:BT, 0],
+                )
+
+            self._c_ironclad_ctrl2 = _run_ironclad_ctrl2
+
+        self._c_silent_ctrl: Any = None
+        if net.silent_control_v1 is not None:
+            sc1m = net.silent_control_v1
+            sc1_dtype = sc1m.hand_in.weight.dtype
+
+            def _run_silent_ctrl(
+                tok_mask: Tensor, act_mask: Tensor, kid_mask: Tensor, var_mask: Tensor,
+                types: Tensor, raw: Tensor, rel: Tensor, dest: Tensor,
+            ) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor]:
+                B, T = tok_mask.shape
+                A = act_mask.shape[1]
+                Nk, Nv = kid_mask.shape[0], var_mask.shape[0]
+                BT = B * T
+                k0, v0 = BT, BT + Nk
+                N = BT + Nk + Nv + B * A
+                full_types = types.new_zeros(N + 2).index_copy(0, dest, types)
+                full_raw = raw.new_zeros(N + 2, raw.shape[1]).index_copy(0, dest, raw)
+                tok_types, kid_type_only = full_types[:BT], full_types[k0:v0]
+                tok_raw, kid_raw = full_raw[:BT], full_raw[k0:v0]
+                R_all = torch.full((N + 2, 3), N, dtype=torch.long, device=types.device).index_copy(0, dest, rel)
+                return sc1m.extract_features(
+                    tok_types, tok_raw, kid_type_only, kid_raw, R_all[k0:v0, 0],
+                    T, BT, B, sc1_dtype, tok_owner=R_all[:BT, 0],
+                )
+
+            self._c_silent_ctrl = _tc(_run_silent_ctrl)
+
+        self._c_silent_ctrl2: Any = None
+        if net.silent_control_v2 is not None:
+            sc2m = net.silent_control_v2
+            sc2_dtype = sc2m.hand_in.weight.dtype
+
+            def _run_silent_ctrl2(
+                tok_mask: Tensor, act_mask: Tensor, kid_mask: Tensor, var_mask: Tensor,
+                types: Tensor, raw: Tensor, rel: Tensor, dest: Tensor,
+            ) -> tuple[Tensor, Tensor, Tensor, Tensor]:
+                B, T = tok_mask.shape
+                A = act_mask.shape[1]
+                Nk, Nv = kid_mask.shape[0], var_mask.shape[0]
+                BT = B * T
+                k0, v0 = BT, BT + Nk
+                N = BT + Nk + Nv + B * A
+                full_types = types.new_zeros(N + 2).index_copy(0, dest, types)
+                full_raw = raw.new_zeros(N + 2, raw.shape[1]).index_copy(0, dest, raw)
+                tok_types, kid_type_only = full_types[:BT], full_types[k0:v0]
+                tok_raw, kid_raw = full_raw[:BT], full_raw[k0:v0]
+                R_all = torch.full((N + 2, 3), N, dtype=torch.long, device=types.device).index_copy(0, dest, rel)
+                return sc2m.extract_features(
+                    tok_types, tok_raw, kid_type_only, kid_raw, R_all[k0:v0, 0],
+                    T, BT, B, sc2_dtype, tok_owner=R_all[:BT, 0],
+                    all_types=types, all_raw=raw, all_rel0=rel[:, 0],
+                )
+
+            self._c_silent_ctrl2 = _tc(_run_silent_ctrl2)
+
+        self._c_regent_ctrl: Any = None
+        if net.regent_control_v1 is not None:
+            rc1m = net.regent_control_v1
+            rc1_dtype = rc1m.hand_in.weight.dtype
+
+            def _run_regent_ctrl(
+                tok_mask: Tensor, types: Tensor, raw: Tensor, rel: Tensor, dest: Tensor,
+            ) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor]:
+                B, T = tok_mask.shape
+                return rc1m.extract_features(types, raw, rel, dest, B, T, rc1_dtype)
+
+            self._c_regent_ctrl = _tc(_run_regent_ctrl)
+
+        self._c_regent_ctrl2: Any = None
+        if net.regent_control_v2 is not None:
+            rc2m = net.regent_control_v2
+            rc2_dtype = rc2m.hand_in.weight.dtype
+
+            def _run_regent_ctrl2(
+                tok_mask: Tensor, types: Tensor, raw: Tensor, rel: Tensor, dest: Tensor,
+            ) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor]:
+                B, T = tok_mask.shape
+                return rc2m.extract_features(types, raw, rel, dest, B, T, rc2_dtype)
+
+            self._c_regent_ctrl2 = _run_regent_ctrl2
+
+        self._c_necro_ctrl: Any = None
+        if net.necro_control_v1 is not None:
+            nc1m = net.necro_control_v1
+            nc1_dtype = nc1m.hand_in.weight.dtype
+
+            def _run_necro_ctrl(
+                tok_mask: Tensor, act_mask: Tensor, kid_mask: Tensor, var_mask: Tensor,
+                types: Tensor, raw: Tensor, rel: Tensor, dest: Tensor,
+            ) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor]:
+                B, T = tok_mask.shape
+                A = act_mask.shape[1]
+                Nk, Nv = kid_mask.shape[0], var_mask.shape[0]
+                BT = B * T
+                k0, v0, a0 = BT, BT + Nk, BT + Nk + Nv
+                N = a0 + B * A
+                full_types = types.new_zeros(N + 2).index_copy(0, dest, types)
+                full_raw = raw.new_zeros(N + 2, raw.shape[1]).index_copy(0, dest, raw)
+                tok_types, kid_type_only, var_type_only = full_types[:BT], full_types[k0:v0], full_types[v0:a0]
+                tok_raw, kid_raw, var_raw = full_raw[:BT], full_raw[k0:v0], full_raw[v0:a0]
+                R_all = torch.full((N + 2, 3), N, dtype=torch.long, device=types.device).index_copy(0, dest, rel)
+                return nc1m.extract_features(
+                    tok_types, tok_raw, kid_type_only, kid_raw, R_all[k0:v0, 0],
+                    var_type_only, var_raw, R_all[v0:a0, 0],
+                    T, BT, B, nc1_dtype, tok_owner=R_all[:BT, 0],
+                )
+
+            self._c_necro_ctrl = _tc(_run_necro_ctrl)
+
+        self._c_necro_ctrl2: Any = None
+        if net.necro_control_v2 is not None:
+            nc2m = net.necro_control_v2
+            nc2_dtype = nc2m.hand_in.weight.dtype
+
+            def _run_necro_ctrl2(
+                tok_mask: Tensor, act_mask: Tensor, kid_mask: Tensor, var_mask: Tensor,
+                types: Tensor, raw: Tensor, rel: Tensor, dest: Tensor,
+            ) -> tuple[Tensor, Tensor, Tensor, Tensor]:
+                B, T = tok_mask.shape
+                A = act_mask.shape[1]
+                Nk, Nv = kid_mask.shape[0], var_mask.shape[0]
+                BT = B * T
+                k0, v0, a0 = BT, BT + Nk, BT + Nk + Nv
+                N = a0 + B * A
+                full_types = types.new_zeros(N + 2).index_copy(0, dest, types)
+                full_raw = raw.new_zeros(N + 2, raw.shape[1]).index_copy(0, dest, raw)
+                tok_types, kid_type_only, var_type_only = full_types[:BT], full_types[k0:v0], full_types[v0:a0]
+                tok_raw, kid_raw, var_raw = full_raw[:BT], full_raw[k0:v0], full_raw[v0:a0]
+                R_all = torch.full((N + 2, 3), N, dtype=torch.long, device=types.device).index_copy(0, dest, rel)
+                return nc2m.extract_features(
+                    tok_types, tok_raw, kid_type_only, kid_raw, R_all[k0:v0, 0],
+                    var_type_only, var_raw, R_all[v0:a0, 0],
+                    T, BT, B, nc2_dtype, tok_owner=R_all[:BT, 0],
+                )
+
+            self._c_necro_ctrl2 = _tc(_run_necro_ctrl2)
+
         self._core_mod = _CoreForward(net, critic=critic)
         self._c_core: Any = torch.compile(self._core_mod, dynamic=True, backend=backend)
 
@@ -2498,6 +2940,28 @@ class CompiledSpireNet(nn.Module):
                     pre["oc1"] = oc1_out
             elif self._c_orb_ctrl is not None:
                 pre["oc1"] = self._c_orb_ctrl(tok_mask, act_mask, kid_mask, var_mask, types, raw, rel, dest)
+            if self._c_fool_ctrl is not None:
+                pre["fc1"] = self._c_fool_ctrl(tok_mask, types, raw, rel, dest)
+            if self._c_dd_ctx is not None and self._c_dd_feats is not None:
+                dd_ctx, dd_aux = self._c_dd_ctx(tok_mask, types, raw, rel, dest)
+                pre["dd1"] = self._c_dd_feats(tok_mask, types, raw, dest, dd_ctx, dd_aux)
+            if self._c_ic_ctx is not None:
+                ic_ctx = self._c_ic_ctx(tok_mask, act_mask, kid_mask, var_mask, types, raw, rel, dest)
+                pre["ic1"] = self._c_ic_feats(tok_mask, *ic_ctx)
+            if self._c_ironclad_ctrl2 is not None:
+                pre["ic2"] = self._c_ironclad_ctrl2(tok_mask, act_mask, kid_mask, var_mask, types, raw, rel, dest)
+            if self._c_silent_ctrl is not None:
+                pre["sc1"] = self._c_silent_ctrl(tok_mask, act_mask, kid_mask, var_mask, types, raw, rel, dest)
+            if self._c_silent_ctrl2 is not None:
+                pre["sc2"] = self._c_silent_ctrl2(tok_mask, act_mask, kid_mask, var_mask, types, raw, rel, dest)
+            if self._c_regent_ctrl is not None:
+                pre["rc1"] = self._c_regent_ctrl(tok_mask, types, raw, rel, dest)
+            if self._c_regent_ctrl2 is not None:
+                pre["rc2"] = self._c_regent_ctrl2(tok_mask, types, raw, rel, dest)
+            if self._c_necro_ctrl is not None:
+                pre["nc1"] = self._c_necro_ctrl(tok_mask, act_mask, kid_mask, var_mask, types, raw, rel, dest)
+            if self._c_necro_ctrl2 is not None:
+                pre["nc2"] = self._c_necro_ctrl2(tok_mask, act_mask, kid_mask, var_mask, types, raw, rel, dest)
         return pre
 
     def forward(
@@ -2525,6 +2989,16 @@ def compile_spire_net(net: nn.Module, *, critic: bool = False, backend: str = "i
         or net.calc5_inputs is not None
         or net.calc6_inputs is not None
         or net.orb_control_v1 is not None
+        or net.fool_control_v1 is not None
+        or net.defect_detail_v1 is not None
+        or net.ironclad_control_v1 is not None
+        or net.ironclad_control_v2 is not None
+        or net.silent_control_v1 is not None
+        or net.silent_control_v2 is not None
+        or net.regent_control_v1 is not None
+        or net.regent_control_v2 is not None
+        or net.necro_control_v1 is not None
+        or net.necro_control_v2 is not None
     ):
         return CompiledSpireNet(net, critic=critic, backend=backend)
     target = net.forward_critic if critic else net  # type: ignore[attr-defined]

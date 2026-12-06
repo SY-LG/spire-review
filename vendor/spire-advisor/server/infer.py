@@ -461,6 +461,19 @@ def hex32(x: int) -> str:
     return f"0x{int(x) & 0xFFFFFFFF:08X}"
 
 
+def _clear_accelerator_cache(device: torch.device) -> None:
+    if device.type == "cuda":
+        try:
+            torch.cuda.empty_cache()
+        except Exception:
+            pass
+    elif device.type == "mps":
+        try:
+            torch.mps.empty_cache()
+        except Exception:
+            pass
+
+
 def resolve_device(spec: str) -> torch.device:
     """Resolve 'auto' | 'cuda' | 'mps' | 'cpu' (or 'cuda:N') without silent fallbacks on explicit choices."""
     if spec == "auto":
@@ -1044,30 +1057,9 @@ class AdvisorEngine:
         self._failed_ckpts: dict[Path, float] = {}
         self._failed_ckpt_sigs: dict[Path, tuple[int, int] | None] = {}
         self.last_auto_switch_error: str | None = None
-        try:
-            self.model = load_model(
-                ckpt, device=self.device, weights=weights, rules_mode=rules_mode, vocab_dir=vocab_dir
-            )
-        except Exception as e:
-            if device == "auto" and self.device.type != "cpu" and not isinstance(e, FileNotFoundError):
-                log.warning(
-                    "failed to load/warmup %s on %s (%s: %s); retrying cleanly on cpu",
-                    ckpt,
-                    self.device,
-                    type(e).__name__,
-                    e,
-                )
-                if self.device.type == "cuda":
-                    try:
-                        torch.cuda.empty_cache()
-                    except Exception:
-                        pass
-                self.device = torch.device("cpu")
-                self.model = load_model(
-                    ckpt, device=self.device, weights=weights, rules_mode=rules_mode, vocab_dir=vocab_dir
-                )
-            else:
-                raise
+        self.model = self._load_model_with_auto_fallback(
+            ckpt, weights=weights, rules_mode=rules_mode
+        )
         self.selected_model: str = "auto" if self.selection_mode == "auto" else self.model.ckpt_path.name
         init_parent = self.model.ckpt_path.resolve().parent
         search_resolved = [d.resolve() for d in self._search_dirs()]
@@ -1459,7 +1451,7 @@ class AdvisorEngine:
             return {
                 "ok": True,
                 "server": "advisor/1",
-                "server_version": "1.7.0",
+                "server_version": "1.7.3",
                 "reset_flags": int(m.reset_flags),
                 "model": m.summary(),
                 "model_file": m.ckpt_path.name,
@@ -1489,6 +1481,40 @@ class AdvisorEngine:
             self.ux_guard.reset_env(game)
             return {"ok": True, "game": game, "cleared": existed}
 
+    def _load_model_with_auto_fallback(
+        self,
+        ckpt: str | Path,
+        *,
+        weights: Literal["ema", "online"],
+        rules_mode: str,
+    ) -> LoadedModel:
+        """Load and warm up ``ckpt`` on ``self.device``, cleanly falling back to CPU under ``device='auto'``."""
+        try:
+            return load_model(
+                ckpt, device=self.device, weights=weights, rules_mode=rules_mode, vocab_dir=self.vocab_dir
+            )
+        except Exception as e:
+            if (
+                self.device_spec == "auto"
+                and self.device.type != "cpu"
+                and not isinstance(e, (FileNotFoundError, PermissionError, ValueError))
+            ):
+                log.warning(
+                    "failed to load/warmup %s on %s (%s: %s); retrying cleanly on cpu",
+                    ckpt,
+                    self.device,
+                    type(e).__name__,
+                    e,
+                )
+                _clear_accelerator_cache(self.device)
+                cpu_dev = torch.device("cpu")
+                loaded = load_model(
+                    ckpt, device=cpu_dev, weights=weights, rules_mode=rules_mode, vocab_dir=self.vocab_dir
+                )
+                self.device = cpu_dev
+                return loaded
+            raise
+
     def reload_model(
         self,
         ckpt: str | Path,
@@ -1499,8 +1525,8 @@ class AdvisorEngine:
         with self.lock:
             target_res, matched_id = self._resolve_allowed_ckpt(ckpt, allow_stem=False, refresh=False)
             mode = self.model.requested_rules_mode if rules_mode is None else rules_mode
-            new_model = load_model(
-                target_res, device=self.device, weights=weights, rules_mode=mode, vocab_dir=self.vocab_dir
+            new_model = self._load_model_with_auto_fallback(
+                target_res, weights=weights, rules_mode=mode
             )
             self.model = new_model
             if self.selection_mode == "manual":
@@ -1741,12 +1767,33 @@ class AdvisorEngine:
 
                 t_inf0 = time.perf_counter_ns()
                 m.raw_score_box[0] = None
-                with torch.inference_mode(), torch.autocast(
-                    m.device.type, dtype=torch.bfloat16, enabled=_bf16_autocast_enabled(m.device)
-                ):
-                    dev_batch = batch_to(batch, m.device, non_blocking=False)
-                    out = m.net(dev_batch)
-                    raw_score_t = m.raw_score_box[0]
+                try:
+                    with torch.inference_mode(), torch.autocast(
+                        m.device.type, dtype=torch.bfloat16, enabled=_bf16_autocast_enabled(m.device)
+                    ):
+                        dev_batch = batch_to(batch, m.device, non_blocking=False)
+                        out = m.net(dev_batch)
+                        raw_score_t = m.raw_score_box[0]
+                except RuntimeError as e:
+                    m.raw_score_box[0] = None
+                    if self.device_spec == "auto" and m.device.type != "cpu":
+                        log.warning(
+                            "runtime forward failed on %s (%s: %s); falling back to cpu",
+                            m.device,
+                            type(e).__name__,
+                            e,
+                        )
+                        prev_dev = m.device
+                        cpu_dev = torch.device("cpu")
+                        m.net = m.net.to(cpu_dev).eval().requires_grad_(False)
+                        m.device = cpu_dev
+                        self.device = cpu_dev
+                        _clear_accelerator_cache(prev_dev)
+                        with torch.inference_mode():
+                            out = m.net(batch_to(batch, cpu_dev, non_blocking=False))
+                            raw_score_t = m.raw_score_box[0]
+                    else:
+                        raise
                 m.raw_score_box[0] = None
                 assert raw_score_t is not None, "act_score hook did not capture raw logits"
 

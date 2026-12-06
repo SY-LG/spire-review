@@ -1,5 +1,5 @@
 # SpireAdvisor 来源
-固定提交 [7987115759ca4101ef9a0427f32696be8fe89615](https://github.com/YuuLuo/spire-advisor/tree/7987115759ca4101ef9a0427f32696be8fe89615)。UPSTREAM.sha256 按上游原始字节列出复用文件，路径相对 spire-advisor/。HostSrc 自带上游源文件的 LF 校验清单。发行包包含 MIT 许可和版权声明。上游 Modelib 目录的独立第三方组件未引入。
+固定提交 [7dbeca68faed29c100c9895422b6f6b3d2c0b118](https://github.com/YuuLuo/spire-advisor/tree/7dbeca68faed29c100c9895422b6f6b3d2c0b118)。UPSTREAM.sha256 按上游原始字节列出复用文件，路径相对 spire-advisor/。HostSrc 自带上游源文件的 LF 校验清单。发行包包含 MIT 许可和版权声明。上游 Modelib 目录的独立第三方组件未引入。
 
 DrawKnowledgeTracker.cs 有两处适配：Harmony owner 使用记录器专用 ID，当前 RunContext 从记录器的 Scanner 获取。Recorder/EncoderBridge.cs 中的 FindAll 和 Rec 摘自同一提交 mod/src/Game/Assist.cs，其余适配在 Recorder/。原始 Assist.cs SHA-256 为 5240cab09bb020579bb20f5dc176bbaba1a47fe5cdc530d73e8704b7cfd04aea。只调用只读扫描、捕获和编码入口。游戏程序集仅作编译引用，由 Tools/PublicReference 在 obj 内生成可访问内部成员的本地副本。
 
@@ -9,3 +9,7 @@ DrawKnowledgeTracker.cs 有两处适配：Harmony owner 使用记录器专用 ID
 
 0.4.0 的 Scanner 在记录显式开窗事件时允许获取初始三选一帧；常规扫描仍保留上游的动画等待判断。
 通用牌组选牌用游戏已筛选和排序的开窗候选初始化 CardSelectBuilder，避免再次调用筛选回调。
+
+Rooms.cs 将战斗动作枚举主体提取为 EnumerateState，供回放在手动出牌扣费前复用。常规扫描仍检查引擎和座位就绪状态。
+
+0.8.1 在 Rooms.cs 枚举战斗药水时允许纳入当前正在消耗的药水，供移除前采集使用。

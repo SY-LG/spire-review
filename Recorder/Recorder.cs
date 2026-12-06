@@ -19,7 +19,7 @@ namespace SpireReviewRecorder;
 [ModInitializer(nameof(Initialize))]
 public static partial class Recorder
 {
-    private sealed record Ticket(long Number, string Segment) { public bool Accepted; }
+    private sealed record Ticket(long Number, string Segment) { public bool Accepted; public bool CapturedPrepayment; }
     private static readonly ConditionalWeakTable<GameAction, Ticket> tickets = new();
     private static readonly Dictionary<(ulong, uint), Ticket?> choices = new();
     private static RunJournal? writer;
@@ -94,13 +94,12 @@ public static partial class Recorder
             Directory.CreateDirectory(directory);
             var character = __result.Players[0].Character.Id.Entry;
             var profile = SaveManager.Instance.CurrentProfileId;
-            var identity = System.Text.Encoding.UTF8.GetBytes($"{____startTime}|{character}|{__result.Rng.StringSeed}");
-            string runId = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(identity));
+            string runId = RunIdentity(____startTime, character, __result.Rng.StringSeed);
             var header = new {
                 schema = 2, runId, historyStartTime = ____startTime, profile,
                 mode = __result.GameMode.ToString(), ascension = __result.AscensionLevel,
                 custom = __result.IsCustomGame, modifiers = __result.Modifiers.Select(m => m.Id.Entry).ToArray(),
-                character, recorder = "0.4.0", game = typeof(GameAction).Module.ModuleVersionId, modelComparable = false
+                character, recorder = "0.12.0", game = typeof(GameAction).Module.ModuleVersionId, modelComparable = false
             };
             string? diagnostic = null;
             if (File.Exists(System.IO.Path.Combine(directory, "diagnostics.enabled")))
@@ -116,7 +115,7 @@ public static partial class Recorder
                 writer.Commit(writer.Cursor, alias);
             sequence = nextTicket = combat = 0;
             Write("segment_started", data: new { segment });
-            BeginFrames();
+            BeginFrames(character);
             __instance.PlayerChoiceSynchronizer.PlayerChoiceReceived += OnChoice;
         });
     }
@@ -150,17 +149,19 @@ public static partial class Recorder
     {
         static void Prefix(GameAction action) => Safe(() =>
         {
-            if (writer == null || action is not (PlayCardAction or EndPlayerTurnAction)) return;
+            if (writer == null) return;
+            if (action is PickRelicAction pick) { RecordTreasureVote(pick); return; }
+            var potion = action as UsePotionAction;
+            if (action is not (PlayCardAction or EndPlayerTurnAction) && potion?.WasEnqueuedInCombat != true) return;
             var existing = Find(action);
             if (existing != null) { Write("request_reentered", existing); return; }
             var ticket = TicketForSubmission(action);
             tickets.Add(action, ticket);
             var play = action as PlayCardAction;
-            if (play == null) CaptureFrame(ticket, SpireHost.Driver.Verb.EndTurn);
-            else if (currentAttempt?.Ticket != ticket)
-                Write("decision_gap", ticket, new { reason = "missing_manual_attempt" });
+            if (action is EndPlayerTurnAction) CaptureFrame(ticket, SpireHost.Driver.Verb.EndTurn);
             Write("submitted", ticket, new { type = action.GetType().Name, card = play?.CardModelId.Entry,
-                instance = play?.NetCombatCard.CombatCardIndex, target = play?.TargetId, view = View() });
+                instance = play?.NetCombatCard.CombatCardIndex, target = potion?.TargetId ?? play?.TargetId, slot = potion?.PotionIndex,
+                potion = potion?.Player.GetPotionAtSlotIndex((int)potion.PotionIndex)?.Id.Entry, view = View() });
             void Mark(string kind, GameAction a) => Safe(() => Write(kind, ticket, new { queueId = a.Id }));
             action.BeforeExecuted += a => Safe(() => { Accept(a, ticket); Mark("execution_started", a); });
             action.BeforeCancelled += a => Mark("cancelled", a);
@@ -189,7 +190,11 @@ public static partial class Recorder
         {
             if (!isAutoPlay && choiceContext is GameActionPlayerChoiceContext { Action: PlayCardAction play }
                 && Find(play) is Ticket t && ReferenceEquals(play.NetCombatCard.ToCardModelOrNull(), __instance))
+            {
+                if (!t.CapturedPrepayment)
+                    Write("decision_gap", t, new { input = "PlayCard", reason = "missing_prepayment_frame" });
                 Write("play_committed", t);
+            }
         });
     }
 
@@ -204,6 +209,9 @@ public static partial class Recorder
             if (SpireAdvisor.Game.SelectionCapture.EnteringPrompt is { } prompt && ReferenceEquals(prompt.Player, player))
                 handChoices.AddOrUpdate(prompt, new Reservation(player.NetId, __result));
             Write("choice_reserved", parent, new { choice = __result, player = player.NetId });
+            if (CombatManager.Instance.IsInProgress && SpireAdvisor.Game.SelectionCapture.EnteringPrompt is
+                { Kind: SpireHost.Driver.CardSelectKind.ChooseACard, GivenCards: { } offered } pick)
+                CaptureFrame(parent, SpireHost.Driver.Verb.SelectCard, opening: pick, options: offered.ToArray(), selectionIds: "indexes");
         });
     }
 
