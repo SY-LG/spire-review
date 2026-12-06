@@ -370,9 +370,7 @@ def analyze(events, engine=None, *, shop_branches=False):
     for pos, event in enumerate(events):
         kind, segment = event["kind"], event.get("segment")
         key = (segment, event.get("combat"))
-        if pending_map and (segment != pending_map[0]["segment"] or kind in (
-            "gap", "decision_gap", "observation_unavailable", "segment_closed", "observation_format"
-        )):
+        if pending_map and kind in ("gap", "decision_gap", "observation_unavailable"):
             pending_map = None
         if kind == "shop_opened":
             openings.setdefault((segment, event.get("floor")), event["data"])
@@ -427,14 +425,20 @@ def analyze(events, engine=None, *, shop_branches=False):
                 act, floor, r, c = public_location(frame)
                 if prior_map:
                     prior, prior_act, dest, row = prior_map
+                    same_seg = segment == prior["segment"]
+                    step_ok = d["step"] == prior["step"] + 1 if same_seg else d["step"] >= 1
                     arrived = (act == prior_act and floor == event["floor"] == prior["floor"] + 1
-                               and d["step"] == prior["step"] + 1 and dest == (r, c))
+                               and step_ok and dest == (r, c))
                     if arrived:
-                        prior["actual"] = dict(status="confirmed", rows=[row], label=prior["rows"][row].get("label"),
-                                               evidence="next_public_map_location", evidenceSeq=event["seq"])
+                        prior["actual"] = dict(
+                            status="confirmed", rows=[row], label=prior["rows"][row].get("label"),
+                            evidence="next_public_map_location" if same_seg else "cross_reload_map_location",
+                            evidenceSeq=event["seq"],
+                        )
                         if "recommendedRow" in prior:
                             prior["agreesWithFirst"] = row == prior["recommendedRow"]
-                            prev, ready_at = row, pos
+                            if same_seg:
+                                prev, ready_at = row, pos
                 trace = actions.get((segment, event.get("action")), [])
                 if (d["kind"] == "Map" and player["status"] == "unconfirmed_execution" and
                         floor == event["floor"] and map_votes[segment, floor] == 1 and

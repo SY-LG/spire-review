@@ -24,8 +24,7 @@ internal static class FloorTrend
                 v.TryGetDouble(out var value) && value is >= 0 and <= 1)
             {
                 var actual = StepFormatter.Get(s, "actual", "status").ToString();
-                bool nextFloor = i + 1 < steps.Length && segment != null &&
-                    StepFormatter.Get(steps[i + 1], "segment").ToString() == segment &&
+                bool nextFloor = i + 1 < steps.Length &&
                     StepFormatter.Get(steps[i + 1], "floor").ToString() == (n + 1).ToString();
                 if (actual == "confirmed" || (actual == "unconfirmed_execution" && nextFloor))
                     estimate = value;
@@ -110,7 +109,7 @@ internal static class FloorTrend
             // Soft area fill under connected segments
             for (int i = 1; i < floors.Length; i++)
             {
-                if (floors[i].Estimate is double curr && floors[i - 1].Estimate is double prev && floors[i - 1].Segment == floors[i].Segment)
+                if (floors[i].Estimate is double curr && floors[i - 1].Estimate is double prev)
                 {
                     float x0 = X(i - 1), x1 = X(i);
                     var poly = new[] { new Vector2(x0, baseY), new Vector2(x0, Y(prev)), new Vector2(x1, Y(curr)), new Vector2(x1, baseY) };
@@ -129,7 +128,7 @@ internal static class FloorTrend
                 if (floors[i].Estimate is double v)
                 {
                     var pos = new Vector2(x, Y(v));
-                    if (i > 0 && floors[i - 1].Estimate is double prev && floors[i - 1].Segment == floors[i].Segment)
+                    if (i > 0 && floors[i - 1].Estimate is double prev)
                         plot.DrawLine(new Vector2(X(i - 1), Y(prev)), pos, ReviewTheme.Aqua, 2.2f, true);
                     if (i == focus)
                     {

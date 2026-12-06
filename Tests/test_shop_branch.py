@@ -130,3 +130,24 @@ class ShopBranchTest(unittest.TestCase):
         final = shop_snapshot(transition(after, purchase, display_vocab(), self.costs))
         self.assertEqual(final["belt"], {"0": "FYSH_OIL", "1": "COLORLESS_POTION"})
         self.assertEqual(final["gold"], 15)
+
+    def test_deck_mirror_and_enchant_mutations(self):
+        from shop_branch import apply_deck_mutation, deck_select_prompt
+        from spire.schema import CardCol
+        vocab = display_vocab()
+        frame = self.store[0]
+        deck_before = int(frame.tables[Table.SEATS][0, 18])  # DECK_COUNT
+        prompt_raw = deck_select_prompt(frame, prompt_key=4, sel_min=1, sel_max=1, sel_flags=2)
+        self.assertIsNotNone(prompt_raw)
+        duped = parse_frame(apply_deck_mutation(frame, vocab, duplicate_link=0))
+        self.assertEqual(int(duped.tables[Table.SEATS][0, 18]), deck_before + 1)
+
+        sharp_id = vocab.id("enchantment", "SHARP")
+        ench_prompt = deck_select_prompt(frame, prompt_key=9, sel_min=0, sel_max=3, sel_flags=6,
+                                         allowed_types={"Attack"}, require_unenchanted=True,
+                                         enchant_id=sharp_id, enchant_amount=3)
+        self.assertIsNotNone(ench_prompt)
+        ench_frame = parse_frame(apply_deck_mutation(frame, vocab, enchant_links=[0], enchant_id=sharp_id, enchant_amount=3))
+        enchanted_rows = [r for r in ench_frame.tables[Table.CARDS] if int(r[CardCol.ZONE]) == 6 and int(r[CardCol.ENCHANT_ID]) == sharp_id]
+        self.assertEqual(len(enchanted_rows), 1)
+        self.assertEqual(int(enchanted_rows[0][CardCol.ENCHANT_AMOUNT]), 3)

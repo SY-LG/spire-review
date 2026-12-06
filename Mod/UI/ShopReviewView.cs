@@ -180,6 +180,10 @@ internal static class ShopReviewView
                 if (Get(row, "cancelled").ValueKind == JsonValueKind.True) return "取消删牌";
                 if (Get(row, "removed").ValueKind == JsonValueKind.String)
                     name = "移除 " + ItemName(Get(row, "removed").ToString()) + (Get(row, "upgrade").ToString() == "0" ? "" : "+");
+                else if (Get(row, "duplicated").ValueKind == JsonValueKind.String)
+                    name += "（复制 " + ItemName(Get(row, "duplicated").ToString()) + "）";
+                else if (Get(row, "enchanted").ValueKind == JsonValueKind.Array && Get(row, "enchanted").GetArrayLength() > 0)
+                    name += "（附魔 " + string.Join("、", Items(Get(row, "enchanted")).Select(c => ItemName(c.ToString()))) + "）";
                 return $"{name}（{Get(row, "price")} 金）";
             }
 
