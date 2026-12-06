@@ -60,7 +60,8 @@ def resolve_report(journal, models):
     def matches(path):
         try:
             report = json.loads(path.read_bytes())
-            return (report.get("runId") == run_id and report.get("character") == character
+            return (report.get("reportSchema") == 2
+                    and report.get("runId") == run_id and report.get("character") == character
                     and report.get("mode") == "inference" and (report.get("model") or {}).get("sha256") == key
                     and isinstance(report.get("steps"), list))
         except (OSError, ValueError, AttributeError):
@@ -70,7 +71,9 @@ def resolve_report(journal, models):
             return path.resolve()
     env = {**os.environ, "OMP_NUM_THREADS": "2", "MKL_NUM_THREADS": "2"}
     subprocess.run([sys.executable, str(Path(__file__).with_name("review.py")), str(journal),
-                    "--model", str(model), "--output", str(default)], check=True, stdout=sys.stderr, env=env)
+                    "--model", str(model), "--output", str(default)],
+                   check=True, stdout=sys.stderr, env=env,
+                   creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     if not matches(default):
         raise ValueError("分析结果与本局或权重不匹配")
     return default.resolve()

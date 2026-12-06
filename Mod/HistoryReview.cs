@@ -87,6 +87,8 @@ internal sealed class HistoryReader(Node screen, NButton button, string journal,
     private Theme? theme;
     private JsonElement? cachedReport;
     private bool loading;
+    private bool showTrivialSteps;
+    private int diffScope; // 0 = all, 1 = combat, 2 = macro
 
     // Accessed on the Godot main thread. Reopening the history screen can reuse an active job.
     private static readonly Dictionary<string, Task<JsonElement>> active = new();
@@ -219,30 +221,84 @@ internal sealed class HistoryReader(Node screen, NButton button, string journal,
     {
         if (body == null) return;
         ClearChildren(body);
-        var steps = report.GetProperty("steps").EnumerateArray()
+        var rawSteps = report.GetProperty("steps").EnumerateArray()
             .Where(s => Get(s, "actual", "status").ToString() != "room_declined")
             .ToArray();
-        if (steps.Length == 0)
+        if (rawSteps.Length == 0)
         {
-            ShowStatus("没有可浏览的步骤。", ReviewTheme.Muted);
+            ShowStatus(ReviewI18n.T("没有可浏览的步骤。", "No steps available."), ReviewTheme.Muted);
             return;
         }
 
-        // Top summary strip
-        int agrees = steps.Count(IsAgreement);
-        int diffs = steps.Count(IsDisagreement);
+        var rawPhases = Phases(rawSteps);
+        var keptIndices = new List<int>(rawSteps.Length);
+        int hiddenTrivial = 0;
+        for (int idx = 0; idx < rawSteps.Length; idx++)
+        {
+            if (!showTrivialSteps && IsTrivialOutOfCombatStep(rawSteps[idx], rawPhases[idx]))
+                hiddenTrivial++;
+            else
+                keptIndices.Add(idx);
+        }
+        if (keptIndices.Count == 0)
+            keptIndices.AddRange(Enumerable.Range(0, rawSteps.Length));
+
+        var steps = keptIndices.Select(idx => rawSteps[idx]).ToArray();
+        var phases = keptIndices.Select(idx => rawPhases[idx]).ToArray();
+
+        // Top summary strip: split combat vs macro stats
+        int combatAgrees = 0, combatDiffs = 0, macroAgrees = 0, macroDiffs = 0;
+        for (int idx = 0; idx < steps.Length; idx++)
+        {
+            bool isCombat = IsCombatStep(steps[idx], phases[idx]);
+            if (IsAgreement(steps[idx]))
+            {
+                if (isCombat) combatAgrees++; else macroAgrees++;
+            }
+            else if (IsDisagreement(steps[idx]))
+            {
+                if (isCombat) combatDiffs++; else macroDiffs++;
+            }
+        }
+        int agrees = combatAgrees + macroAgrees;
+        int diffs = combatDiffs + macroDiffs;
         int compared = agrees + diffs;
+        int combatCompared = combatAgrees + combatDiffs;
+        int macroCompared = macroAgrees + macroDiffs;
         string modelFile = Get(report, "model", "file").ToString();
 
         var summaryRow = new HBoxContainer();
-        summaryRow.AddThemeConstantOverride("separation", 10);
+        summaryRow.AddThemeConstantOverride("separation", 8);
         body.AddChild(summaryRow);
-        summaryRow.AddChild(ReviewTheme.MakePill($"共 {steps.Length} 步", ReviewTheme.Cream, 12, ReviewTheme.CardInnerBg));
+        summaryRow.AddChild(ReviewTheme.MakePill(ReviewI18n.T($"共 {steps.Length} 步", $"{steps.Length} Steps"), ReviewTheme.Cream, 12, ReviewTheme.CardInnerBg));
         if (compared > 0)
+            summaryRow.AddChild(ReviewTheme.MakePill(ReviewI18n.T($"总一致 {(double)agrees / compared:P1}", $"Total {(double)agrees / compared:P1}"), ReviewTheme.AgreeGreen, 12));
+        if (combatCompared > 0)
+            summaryRow.AddChild(ReviewTheme.MakePill(
+                ReviewI18n.T($"局内分歧 {combatDiffs}（{(double)combatAgrees / combatCompared:P0}）", $"Combat Diff {combatDiffs} ({(double)combatAgrees / combatCompared:P0})"),
+                combatDiffs > 0 ? ReviewTheme.DisagreeRed : ReviewTheme.PlayerBlue, 12));
+        if (macroCompared > 0)
+            summaryRow.AddChild(ReviewTheme.MakePill(
+                ReviewI18n.T($"局外分歧 {macroDiffs}（{(double)macroAgrees / macroCompared:P0}）", $"Macro Diff {macroDiffs} ({(double)macroAgrees / macroCompared:P0})"),
+                macroDiffs > 0 ? ReviewTheme.EnergyOrange : ReviewTheme.Gold, 12));
+
+        if (hiddenTrivial > 0 || showTrivialSteps)
         {
-            summaryRow.AddChild(ReviewTheme.MakePill($"一致率 {(double)agrees / compared:P1} ({agrees}/{compared})", ReviewTheme.AgreeGreen, 12));
-            summaryRow.AddChild(ReviewTheme.MakePill($"分歧 {diffs} 处", diffs > 0 ? ReviewTheme.DisagreeRed : ReviewTheme.Muted, 12));
+            var trivialBtn = new Button
+            {
+                Text = showTrivialSteps
+                    ? ReviewI18n.T("隐藏常规步骤", "Hide Trivial")
+                    : ReviewI18n.T($"已隐藏 {hiddenTrivial} 步常规", $"Hidden {hiddenTrivial} Trivial")
+            };
+            trivialBtn.AddThemeFontSizeOverride("font_size", 12);
+            trivialBtn.Pressed += () =>
+            {
+                showTrivialSteps = !showTrivialSteps;
+                RenderReport(report);
+            };
+            summaryRow.AddChild(trivialBtn);
         }
+
         var modelLbl = ReviewTheme.MakeLabel(modelFile, 12, ReviewTheme.Subtle);
         modelLbl.SizeFlagsHorizontal = Control.SizeFlags.ExpandFill;
         modelLbl.HorizontalAlignment = HorizontalAlignment.Right;
@@ -256,21 +312,26 @@ internal sealed class HistoryReader(Node screen, NButton button, string journal,
         var navCard = ReviewTheme.MakeCard(padH: 12, padV: 8);
         body.AddChild(navCard);
         var nav = new HBoxContainer();
-        nav.AddThemeConstantOverride("separation", 8);
+        nav.AddThemeConstantOverride("separation", 6);
         navCard.AddChild(nav);
 
-        var floors = new OptionButton { CustomMinimumSize = new Vector2(104, 0) };
-        var phase = new OptionButton { CustomMinimumSize = new Vector2(106, 0) };
+        var floors = new OptionButton { CustomMinimumSize = new Vector2(96, 0) };
+        var phase = new OptionButton { CustomMinimumSize = new Vector2(96, 0) };
         var picker = new OptionButton { SizeFlagsHorizontal = Control.SizeFlags.ExpandFill, ClipText = true };
-        var previous = new Button { Text = "◀ 上一步" };
-        var next = new Button { Text = "下一步 ▶" };
-        var prevDiff = ReviewTheme.MakeAccentButton("◀ 上一分歧", ReviewTheme.DisagreeRed);
-        var nextDiff = ReviewTheme.MakeAccentButton("下一分歧 ▶", ReviewTheme.DisagreeRed);
+        var previous = new Button { Text = ReviewI18n.T("◀ 上步", "◀ Prev") };
+        var next = new Button { Text = ReviewI18n.T("下步 ▶", "Next ▶") };
+        var diffFilter = new OptionButton { CustomMinimumSize = new Vector2(118, 0) };
+        diffFilter.AddItem(ReviewI18n.T($"全部分歧 ({diffs})", $"All Diff ({diffs})"), 0);
+        diffFilter.AddItem(ReviewI18n.T($"局内分歧 ({combatDiffs})", $"Combat ({combatDiffs})"), 1);
+        diffFilter.AddItem(ReviewI18n.T($"局外分歧 ({macroDiffs})", $"Macro ({macroDiffs})"), 2);
+        diffFilter.Select(Math.Clamp(diffScope, 0, 2));
+        var prevDiff = ReviewTheme.MakeAccentButton(ReviewI18n.T("◀ 上分歧", "◀ Diff"), ReviewTheme.DisagreeRed);
+        var nextDiff = ReviewTheme.MakeAccentButton(ReviewI18n.T("下分歧 ▶", "Diff ▶"), ReviewTheme.DisagreeRed);
         var mapButton = ReviewTheme.MakeAccentButton(ReviewI18n.T("查看当时地图", "View Map"), ReviewTheme.Gold);
         var shopButton = ReviewTheme.MakeAccentButton(ReviewI18n.T("商店复盘", "Shop Review"), ReviewTheme.Aqua);
         var replayButton = ReviewTheme.MakeAccentButton(ReviewI18n.T("模型重打本场", "Model Replay"), ReviewTheme.ModelPurple);
 
-        foreach (var ctrl in new Control[] { floors, phase, picker, previous, next, prevDiff, nextDiff, mapButton, shopButton, replayButton })
+        foreach (var ctrl in new Control[] { floors, phase, picker, previous, next, diffFilter, prevDiff, nextDiff, mapButton, shopButton, replayButton })
             nav.AddChild(ctrl);
 
         // Main two-column detail area
@@ -298,14 +359,24 @@ internal sealed class HistoryReader(Node screen, NButton button, string journal,
         rightCol.AddThemeConstantOverride("separation", 10);
         rightScroll.AddChild(rightCol);
 
-        var phases = Phases(steps);
         var floorKeys = steps.Select(s => Get(s, "floor").ToString()).Distinct().ToList();
         foreach (var key in floorKeys)
-            floors.AddItem(key.Length == 0 ? "楼层未知" : $"第 {key} 层");
+            floors.AddItem(key.Length == 0 ? ReviewI18n.T("楼层未知", "Unknown") : ReviewI18n.T($"第 {key} 层", $"Floor {key}"));
 
-        int[] diffIndexes = Enumerable.Range(0, steps.Length).Where(i => IsDisagreement(steps[i])).ToArray();
+        int[] allDiffIndexes = Enumerable.Range(0, steps.Length).Where(i => IsDisagreement(steps[i])).ToArray();
+        int[] combatDiffIndexes = allDiffIndexes.Where(i => IsCombatStep(steps[i], phases[i])).ToArray();
+        int[] macroDiffIndexes = allDiffIndexes.Where(i => !IsCombatStep(steps[i], phases[i])).ToArray();
+        int[] CurrentDiffIndexes() => diffScope switch { 1 => combatDiffIndexes, 2 => macroDiffIndexes, _ => allDiffIndexes };
+
         int current = -1;
         Action<int>? focusFloor = null;
+
+        void RefreshDiffButtons()
+        {
+            var pool = CurrentDiffIndexes();
+            prevDiff.Disabled = current < 0 || !pool.Any(d => d < current);
+            nextDiff.Disabled = current < 0 || !pool.Any(d => d > current);
+        }
 
         void Select(int i)
         {
@@ -333,8 +404,10 @@ internal sealed class HistoryReader(Node screen, NButton button, string journal,
                     if (Get(e, "floor").ToString() != floor || phases[j] != phases[i]) continue;
                     var turn = Get(e, "turn").ToString();
                     var battle = Get(e, "combat").ToString();
-                    string location = phases[j] == "战斗过程" && turn.Length > 0 ? $" · 战{battle} 回合{turn}" : "";
-                    string mark = IsDisagreement(e) ? " [分歧]" : "";
+                    string location = phases[j] == ReviewI18n.T("战斗过程", "Combat") && turn.Length > 0 ? $" · 战{battle} 回合{turn}" : "";
+                    string mark = !IsDisagreement(e) ? ""
+                        : IsCombatStep(e, phases[j]) ? ReviewI18n.T(" [局内分歧]", " [Combat Diff]")
+                        : ReviewI18n.T(" [局外分歧]", " [Macro Diff]");
                     picker.AddItem($"#{j + 1} {Kind(e)}{location}{mark}", j);
                 }
             }
@@ -344,8 +417,7 @@ internal sealed class HistoryReader(Node screen, NButton button, string journal,
             picker.Select(picker.GetItemIndex(i));
             previous.Disabled = i == 0;
             next.Disabled = i + 1 == steps.Length;
-            prevDiff.Disabled = !diffIndexes.Any(d => d < i);
-            nextDiff.Disabled = !diffIndexes.Any(d => d > i);
+            RefreshDiffButtons();
 
             shopButton.Visible = phases[i] == ReviewI18n.T("商店", "Shop");
             bool isCombatPhase = phases[i] == ReviewI18n.T("战斗过程", "Combat");
@@ -368,11 +440,17 @@ internal sealed class HistoryReader(Node screen, NButton button, string journal,
             RenderStepDetail(steps, i, leftCol, rightCol);
         }
 
+        diffFilter.ItemSelected += idx =>
+        {
+            diffScope = (int)idx;
+            RefreshDiffButtons();
+        };
+
         shopButton.Pressed += () =>
         {
             if (current < 0) return;
-            var shopSteps = steps.Where((s, idx) =>
-                phases[idx] == "商店" &&
+            var shopSteps = rawSteps.Where((s, idx) =>
+                rawPhases[idx] == ReviewI18n.T("商店", "Shop") &&
                 Get(s, "floor").ToString() == Get(steps[current], "floor").ToString() &&
                 Get(s, "segment").ToString() == Get(steps[current], "segment").ToString()).ToArray();
             ShopReviewView.Open(screen, theme!, journal, id, character, shopSteps);
@@ -387,7 +465,7 @@ internal sealed class HistoryReader(Node screen, NButton button, string journal,
             int focusTurn = Get(cur, "turn").ValueKind == JsonValueKind.Number ? Get(cur, "turn").GetInt32() : 1;
             string? mcr = Recorder.FindArchivedReplay(journal, id, fl, cb);
             if (mcr == null) return;
-            var combatSteps = steps.Where(st =>
+            var combatSteps = rawSteps.Where(st =>
                 Get(st, "segment").ToString() == Get(cur, "segment").ToString() &&
                 Get(st, "floor").ToString() == Get(cur, "floor").ToString() &&
                 Get(st, "combat").ToString() == Get(cur, "combat").ToString() &&
@@ -413,19 +491,21 @@ internal sealed class HistoryReader(Node screen, NButton button, string journal,
         next.Pressed += () => Select(current + 1);
         prevDiff.Pressed += () =>
         {
-            int target = diffIndexes.LastOrDefault(d => d < current, -1);
+            var pool = CurrentDiffIndexes();
+            int target = pool.LastOrDefault(d => d < current, -1);
             if (target >= 0) Select(target);
         };
         nextDiff.Pressed += () =>
         {
-            int target = diffIndexes.FirstOrDefault(d => d > current, -1);
+            var pool = CurrentDiffIndexes();
+            int target = pool.FirstOrDefault(d => d > current, -1);
             if (target >= 0) Select(target);
         };
 
         Select(0);
     }
 
-    private static void RenderStepDetail(JsonElement[] allSteps, int stepIndex, VBoxContainer leftCol, VBoxContainer rightCol)
+    private void RenderStepDetail(JsonElement[] allSteps, int stepIndex, VBoxContainer leftCol, VBoxContainer rightCol)
     {
         var s = allSteps[stepIndex];
         ClearChildren(leftCol);
@@ -472,6 +552,94 @@ internal sealed class HistoryReader(Node screen, NButton button, string journal,
             statsFlow.AddChild(ReviewTheme.MakePill($"金币 {Get(view, "gold")}", ReviewTheme.Gold, 13));
         if (Get(view, "stars").ValueKind == JsonValueKind.Number && Get(view, "stars").GetInt32() > 0)
             statsFlow.AddChild(ReviewTheme.MakePill(ReviewI18n.T($"星辰 ★{Get(view, "stars")}", $"Stars ★{Get(view, "stars")}"), ReviewTheme.Gold, 13));
+
+        // Compact inspect bar: relics (with active/counter badges), potions, and deck/combat piles
+        var relics = Items(Get(view, "relics"));
+        var potions = Items(Get(view, "potions"));
+        var drawPile = Items(Get(view, "drawPile"));
+        var discardPile = Items(Get(view, "discardPile"));
+        var exhaustPile = Items(Get(view, "exhaustPile"));
+        var deck = Items(Get(view, "deck"));
+
+        if (relics.Length > 0 || potions.Length > 0 || drawPile.Length > 0 || discardPile.Length > 0 || exhaustPile.Length > 0 || deck.Length > 0)
+        {
+            var inspectFlow = new HFlowContainer();
+            inspectFlow.AddThemeConstantOverride("h_separation", 6);
+            inspectFlow.AddThemeConstantOverride("v_separation", 6);
+            leftCol.AddChild(inspectFlow);
+
+            if (relics.Length > 0)
+            {
+                var relicBtn = new Button { Text = ReviewI18n.T($"遗物 ({relics.Length})", $"Relics ({relics.Length})") };
+                relicBtn.AddThemeFontSizeOverride("font_size", 12);
+                relicBtn.Pressed += () => OpenRelicsOverlay(relics);
+                inspectFlow.AddChild(relicBtn);
+            }
+
+            static int PileCount(JsonElement[] items) => items.Sum(x => Get(x, "count").ValueKind == JsonValueKind.Number ? Get(x, "count").GetInt32() : 1);
+
+            if (drawPile.Length > 0)
+            {
+                int n = PileCount(drawPile);
+                var btn = new Button { Text = ReviewI18n.T($"抽牌堆 ({n})", $"Draw ({n})") };
+                btn.AddThemeFontSizeOverride("font_size", 12);
+                btn.Pressed += () => OpenPileOverlay(ReviewI18n.T($"抽牌堆（{n} 张）", $"Draw Pile ({n})"), drawPile);
+                inspectFlow.AddChild(btn);
+            }
+            if (discardPile.Length > 0)
+            {
+                int n = PileCount(discardPile);
+                var btn = new Button { Text = ReviewI18n.T($"弃牌堆 ({n})", $"Discard ({n})") };
+                btn.AddThemeFontSizeOverride("font_size", 12);
+                btn.Pressed += () => OpenPileOverlay(ReviewI18n.T($"弃牌堆（{n} 张）", $"Discard Pile ({n})"), discardPile);
+                inspectFlow.AddChild(btn);
+            }
+            if (exhaustPile.Length > 0)
+            {
+                int n = PileCount(exhaustPile);
+                var btn = new Button { Text = ReviewI18n.T($"消耗堆 ({n})", $"Exhaust ({n})") };
+                btn.AddThemeFontSizeOverride("font_size", 12);
+                btn.Pressed += () => OpenPileOverlay(ReviewI18n.T($"消耗堆（{n} 张）", $"Exhaust Pile ({n})"), exhaustPile);
+                inspectFlow.AddChild(btn);
+            }
+            if (deck.Length > 0)
+            {
+                int n = PileCount(deck);
+                var btn = new Button { Text = ReviewI18n.T($"牌组 ({n})", $"Deck ({n})") };
+                btn.AddThemeFontSizeOverride("font_size", 12);
+                btn.Pressed += () => OpenPileOverlay(ReviewI18n.T($"当前牌组（{n} 张）", $"Deck ({n})"), deck);
+                inspectFlow.AddChild(btn);
+            }
+
+            foreach (var p in potions)
+            {
+                string pid = p.ToString();
+                if (pid.Length > 0)
+                    inspectFlow.AddChild(ReviewTheme.MakePill(Loc("potions", pid + ".title", pid), ReviewTheme.Aqua, 12));
+            }
+
+            // Surface up to 4 active / counter-bearing relics directly so key timers (e.g. Pen Nib, Incense Burner) are visible at a glance
+            var notableRelics = relics.Where(r =>
+                Get(r, "counter").ValueKind == JsonValueKind.Number ||
+                Get(r, "armed").ValueKind == JsonValueKind.True ||
+                Get(r, "status").ToString() == "Active").Take(4).ToArray();
+            if (notableRelics.Length > 0)
+            {
+                var relFlow = new HFlowContainer();
+                relFlow.AddThemeConstantOverride("h_separation", 6);
+                relFlow.AddThemeConstantOverride("v_separation", 4);
+                leftCol.AddChild(relFlow);
+                foreach (var r in notableRelics)
+                {
+                    string rid = Get(r, "id").ToString();
+                    string title = RelicTitle(rid);
+                    bool armed = Get(r, "armed").ValueKind == JsonValueKind.True || Get(r, "status").ToString() == "Active";
+                    string suffix = Get(r, "counter").ValueKind == JsonValueKind.Number ? $" {Get(r, "counter")}" : "";
+                    if (armed) suffix += " ★";
+                    relFlow.AddChild(ReviewTheme.MakePill(title + suffix, armed ? ReviewTheme.Gold : ReviewTheme.Muted, 11, ReviewTheme.CardInnerBg));
+                }
+            }
+        }
 
         // Orbs (Defect)
         var orbs = Items(Get(view, "orbs"));
@@ -745,6 +913,80 @@ internal sealed class HistoryReader(Node screen, NButton button, string journal,
                         ActionText(s, Get(match, "row")), prob, isPlayer: true, isRecommended: pr == bestRow));
                 }
             }
+        }
+    }
+
+    private void OpenRelicsOverlay(JsonElement[] relics)
+    {
+        var (_, popupBody, _) = ReviewTheme.CreateOverlay(
+            screen,
+            ReviewI18n.T($"当前持有遗物（{relics.Length} 件）", $"Owned Relics ({relics.Length})"),
+            ReviewI18n.T("展示本步决策时的遗物计数与触发状态", "Relic counters and trigger states at this decision"),
+            new Vector2(760, 560),
+            theme!,
+            layerOrder: 108);
+
+        var scroll = new ScrollContainer { SizeFlagsVertical = Control.SizeFlags.ExpandFill };
+        popupBody.AddChild(scroll);
+        var list = new VBoxContainer { SizeFlagsHorizontal = Control.SizeFlags.ExpandFill };
+        list.AddThemeConstantOverride("separation", 8);
+        scroll.AddChild(list);
+
+        foreach (var r in relics)
+        {
+            string rid = Get(r, "id").ToString();
+            string title = RelicTitle(rid);
+            string desc = RelicDescription(rid);
+            bool armed = Get(r, "armed").ValueKind == JsonValueKind.True || Get(r, "status").ToString() == "Active";
+            bool usedUp = Get(r, "usedUp").ValueKind == JsonValueKind.True || Get(r, "status").ToString() == "Disabled";
+
+            Color border = armed ? ReviewTheme.Gold : usedUp ? ReviewTheme.CardBorder : ReviewTheme.GoldBorder;
+            var card = ReviewTheme.MakeCard(ReviewTheme.CardInnerBg, border, padH: 12, padV: 8);
+            var box = new VBoxContainer();
+            box.AddThemeConstantOverride("separation", 4);
+            card.AddChild(box);
+
+            var head = new HBoxContainer();
+            head.AddThemeConstantOverride("separation", 8);
+            head.AddChild(ReviewTheme.MakeLabel(title, 14, usedUp ? ReviewTheme.Subtle : ReviewTheme.Cream));
+            if (Get(r, "counter").ValueKind == JsonValueKind.Number)
+                head.AddChild(ReviewTheme.MakePill(ReviewI18n.T($"计数 {Get(r, "counter")}", $"Count {Get(r, "counter")}"), ReviewTheme.Aqua, 11));
+            if (armed)
+                head.AddChild(ReviewTheme.MakePill(ReviewI18n.T("已就绪 ★", "Armed ★"), ReviewTheme.Gold, 11));
+            if (usedUp)
+                head.AddChild(ReviewTheme.MakePill(ReviewI18n.T("已耗尽", "Used Up"), ReviewTheme.Subtle, 11, ReviewTheme.PanelBg));
+            box.AddChild(head);
+
+            if (desc.Length > 0)
+                box.AddChild(ReviewTheme.MakeLabel(desc, 12, ReviewTheme.Muted, wrap: true));
+            list.AddChild(card);
+        }
+    }
+
+    private void OpenPileOverlay(string title, JsonElement[] cards)
+    {
+        var (_, popupBody, _) = ReviewTheme.CreateOverlay(
+            screen,
+            title,
+            ReviewI18n.T("同名同升级卡牌已合并计数展示", "Identical cards are grouped by count"),
+            new Vector2(720, 520),
+            theme!,
+            layerOrder: 108);
+
+        var scroll = new ScrollContainer { SizeFlagsVertical = Control.SizeFlags.ExpandFill };
+        popupBody.AddChild(scroll);
+        var flow = new HFlowContainer { SizeFlagsHorizontal = Control.SizeFlags.ExpandFill };
+        flow.AddThemeConstantOverride("h_separation", 8);
+        flow.AddThemeConstantOverride("v_separation", 8);
+        scroll.AddChild(flow);
+
+        foreach (var c in cards)
+        {
+            string name = Card(c);
+            int cnt = Get(c, "count").ValueKind == JsonValueKind.Number ? Get(c, "count").GetInt32() : 1;
+            bool upgraded = Get(c, "level").ValueKind == JsonValueKind.Number && Get(c, "level").GetInt32() > 0;
+            string label = cnt > 1 ? $"{name} ×{cnt}" : name;
+            flow.AddChild(ReviewTheme.MakePill(label, upgraded ? ReviewTheme.AgreeGreen : ReviewTheme.Cream, 13, ReviewTheme.CardInnerBg));
         }
     }
 }

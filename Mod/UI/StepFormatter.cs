@@ -361,6 +361,70 @@ internal static class StepFormatter
         Get(s, "status").ToString() == "analyzed" &&
         (Get(s, "agreesWithFirst").ValueKind == JsonValueKind.True || IsIdenticalCardChoice(s));
 
+    internal static bool IsCombatStep(JsonElement s, string phase) =>
+        Get(s, "kind").ToString() == "Combat" || phase == T("战斗过程", "Combat");
+
+    internal static string RelicTitle(string id) =>
+        FormatLoc("relics", id + ".title", relic: FindRelic(id)) ?? Loc("relics", id + ".title", id);
+
+    internal static string RelicDescription(string id) =>
+        FormatLoc("relics", id + ".description", relic: FindRelic(id)) ?? "";
+
+    private static bool IsRelicRewardLabel(string label)
+    {
+        if (string.IsNullOrEmpty(label)) return false;
+        if (label == "RelicReward") return true;
+        return FindRelic(label) != null;
+    }
+
+    internal static bool IsTrivialOutOfCombatStep(JsonElement s, string phase)
+    {
+        // Never hide combat steps, disagreements, or recorded gaps
+        if (IsCombatStep(s, phase)) return false;
+        if (IsDisagreement(s)) return false;
+        if (Get(s, "step").ValueKind != JsonValueKind.Number) return false;
+
+        var rows = Items(Get(s, "rows"));
+        if (rows.Length == 0) return false;
+
+        var actualRows = Items(Get(s, "actual", "rows"));
+        int chosenIdx = actualRows.Length == 1 && actualRows[0].TryGetInt32(out int a) ? a : -1;
+        var chosenRow = (uint)chosenIdx < rows.Length ? rows[chosenIdx] : default;
+        string chosenVerb = chosenRow.ValueKind == JsonValueKind.Object ? Get(chosenRow, "verb").ToString() : "";
+        string chosenLabel = chosenRow.ValueKind == JsonValueKind.Object ? Get(chosenRow, "label").ToString() : "";
+
+        // Single-option forced action (e.g., lone Proceed / Open Chest / single confirmation)
+        if (rows.Length == 1)
+            return true;
+
+        string kind = Get(s, "kind").ToString();
+        if (kind == "Reward")
+        {
+            // Routine gold claim agreed by both player and model
+            if (chosenVerb == "12" && chosenLabel == "GoldReward")
+                return true;
+            // Routine Proceed after rewards when no unclaimed relic remains (keep if a relic was skipped!)
+            if (chosenVerb == "13")
+            {
+                bool hasUnclaimedRelic = rows.Any(r =>
+                    Get(r, "verb").ToString() == "12" &&
+                    IsRelicRewardLabel(Get(r, "label").ToString()));
+                if (!hasUnclaimedRelic)
+                    return true;
+            }
+        }
+
+        // Routine Proceed at the end of Event / Treasure / Rest when only Proceed and DiscardPotion exist
+        if (kind is "Event" or "Treasure" or "Rest" && chosenVerb == "13")
+        {
+            bool hasOtherDecision = rows.Any(r => Get(r, "verb").ToString() is not ("13" or "5"));
+            if (!hasOtherDecision)
+                return true;
+        }
+
+        return false;
+    }
+
     internal static (string EventTitle, string PageDesc, (int RowIndex, string Title, string Desc)[] Options)? ExtractEventInfo(JsonElement s)
     {
         if (Get(s, "kind").ToString() != "Event") return null;

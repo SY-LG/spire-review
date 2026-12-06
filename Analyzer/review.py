@@ -290,6 +290,75 @@ def shop_snapshot(raw):
     return dict(entries=entries, belt=belt, capacity=int(seat[SeatCol.POTION_SLOTS]), gold=int(seat[SeatCol.GOLD]))
 
 
+def frame_context(raw):
+    """Extract owned relics (with counter/status), potions, deck, and combat piles from a public observation frame."""
+    from spire.proto import parse_frame
+    from spire.schema import (CardCol as CC, G, ItemZone, PotionCol as PC,
+                              RelicCol as RC, RelicFlag, Table, Zone)
+    frame = parse_frame(raw)
+    vocab = display_vocab()
+    if frame.vocab_hash != vocab.hash:
+        return {}
+    out = {}
+
+    relics = []
+    for r in frame.tables[Table.RELICS]:
+        if int(r[RC.SEAT]) != 0 or r[RC.ZONE] != ItemZone.OWNED:
+            continue
+        rid = vocab.name("relic", int(r[RC.RELIC_ID]))
+        item = {"id": rid}
+        counter = int(r[RC.COUNTER])
+        if counter >= 0:
+            item["counter"] = counter
+        status = vocab.name("enum:RelicStatus", int(r[RC.STATUS]))
+        if status and status != "Normal":
+            item["status"] = status
+        flags = RelicFlag(int(r[RC.FLAGS]))
+        if flags & RelicFlag.TRIGGER_ARMED:
+            item["armed"] = True
+        if flags & RelicFlag.USED_UP:
+            item["usedUp"] = True
+        relics.append(item)
+    if relics:
+        out["relics"] = relics
+
+    potions = [vocab.name("potion", int(p[PC.POTION_ID]))
+               for p in frame.tables[Table.POTIONS]
+               if int(p[PC.SEAT]) == 0 and p[PC.ZONE] == ItemZone.OWNED]
+    if potions:
+        out["potions"] = potions
+
+    def collect_pile(target_zone):
+        counts = {}
+        order = []
+        for c in frame.tables[Table.CARDS]:
+            if int(c[CC.SEAT]) != 0 or c[CC.ZONE] != target_zone:
+                continue
+            cid = vocab.name("card", int(c[CC.CARD_ID]))
+            lvl = int(c[CC.UPGRADE_LEVEL])
+            cnt = max(1, int(c[CC.COUNT]))
+            key = (cid, lvl)
+            if key not in counts:
+                counts[key] = 0
+                order.append(key)
+            counts[key] += cnt
+        return [{"card": cid, "level": lvl, "count": counts[(cid, lvl)]} for cid, lvl in order]
+
+    in_combat = bool(frame.gvals[G.IN_COMBAT])
+    if in_combat:
+        draw = collect_pile(Zone.DRAW)
+        discard = collect_pile(Zone.DISCARD)
+        exhaust = collect_pile(Zone.EXHAUST)
+        out["drawPile"] = draw
+        out["discardPile"] = discard
+        if exhaust:
+            out["exhaustPile"] = exhaust
+    deck = collect_pile(Zone.DECK)
+    if deck:
+        out["deck"] = deck
+    return out
+
+
 def combat_view(raw, view):
     from spire.proto import parse_frame
     from spire.schema import (CreatureCol as C, CreatureKind, IntentCol as I,
@@ -497,6 +566,11 @@ def analyze(events, engine=None, *, shop_branches=False):
                                  and e["data"].get("view")), None)
                 if view:
                     step["publicView"] = combat_view(raw, view)
+            ctx = frame_context(raw)
+            if ctx:
+                pv = dict(step.get("publicView") or {})
+                pv.update(ctx)
+                step["publicView"] = pv
             window = windows.get((segment, d.get("choice")), {})
             if d.get("candidates") is not None:
                 step["minSelect"], step["maxSelect"] = window.get("min", d.get("minSelect")), window.get("max", d.get("maxSelect"))
@@ -537,7 +611,7 @@ def analyze(events, engine=None, *, shop_branches=False):
             group = None
     annotate_combat_equivalence(steps)
     outcome = next(((e.get("data") or {}).get("isVictory") for e in reversed(events) if e["kind"] == "run_ended"), None)
-    return {"outcome": outcome, "modeName": header.get("mode"), "ascension": header.get("ascension"), "analyzer": VERSION, "encoderBaseline": BASELINE, "runId": header.get("runId"), "character": header.get("character"),
+    return {"reportSchema": 2, "outcome": outcome, "modeName": header.get("mode"), "ascension": header.get("ascension"), "analyzer": VERSION, "encoderBaseline": BASELINE, "runId": header.get("runId"), "character": header.get("character"),
             "scope": "recorded_decisions", "decisionCount": sum(s.get("step") is not None for s in steps),
             "steps": steps}
 
