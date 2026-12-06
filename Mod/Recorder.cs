@@ -23,6 +23,8 @@ public static partial class Recorder
     private static readonly ConditionalWeakTable<GameAction, Ticket> tickets = new();
     private static readonly Dictionary<(ulong, uint), Ticket?> choices = new();
     private static RunJournal? writer;
+    private static string currentReviewDir = "";
+    private static string currentRunId = "";
     private static string segment = "";
     private static long sequence;
     private static long nextTicket;
@@ -118,6 +120,8 @@ public static partial class Recorder
             var character = __result.Players[0].Character.Id.Entry;
             var profile = SaveManager.Instance.CurrentProfileId;
             string runId = RunIdentity(____startTime, character, __result.Rng.StringSeed);
+            currentReviewDir = directory;
+            currentRunId = runId;
             var header = new {
                 schema = 2, runId, historyStartTime = ____startTime, profile,
                 mode = __result.GameMode.ToString(), ascension = __result.AscensionLevel,

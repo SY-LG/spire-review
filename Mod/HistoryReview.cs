@@ -260,10 +260,11 @@ internal sealed class HistoryReader(Node screen, NButton button, string journal,
         var next = new Button { Text = "下一步 ▶" };
         var prevDiff = ReviewTheme.MakeAccentButton("◀ 上一分歧", ReviewTheme.DisagreeRed);
         var nextDiff = ReviewTheme.MakeAccentButton("下一分歧 ▶", ReviewTheme.DisagreeRed);
-        var mapButton = ReviewTheme.MakeAccentButton("查看当时地图", ReviewTheme.Gold);
-        var shopButton = ReviewTheme.MakeAccentButton("商店复盘", ReviewTheme.Aqua);
+        var mapButton = ReviewTheme.MakeAccentButton(ReviewI18n.T("查看当时地图", "View Map"), ReviewTheme.Gold);
+        var shopButton = ReviewTheme.MakeAccentButton(ReviewI18n.T("商店复盘", "Shop Review"), ReviewTheme.Aqua);
+        var replayButton = ReviewTheme.MakeAccentButton(ReviewI18n.T("模型重打本场", "Model Replay"), ReviewTheme.ModelPurple);
 
-        foreach (var ctrl in new Control[] { floors, phase, picker, previous, next, prevDiff, nextDiff, mapButton, shopButton })
+        foreach (var ctrl in new Control[] { floors, phase, picker, previous, next, prevDiff, nextDiff, mapButton, shopButton, replayButton })
             nav.AddChild(ctrl);
 
         // Main two-column detail area
@@ -340,7 +341,19 @@ internal sealed class HistoryReader(Node screen, NButton button, string journal,
             prevDiff.Disabled = !diffIndexes.Any(d => d < i);
             nextDiff.Disabled = !diffIndexes.Any(d => d > i);
 
-            shopButton.Visible = phases[i] == "商店";
+            shopButton.Visible = phases[i] == ReviewI18n.T("商店", "Shop");
+            bool isCombatPhase = phases[i] == ReviewI18n.T("战斗过程", "Combat");
+            replayButton.Visible = isCombatPhase;
+            if (isCombatPhase)
+            {
+                int fl = int.TryParse(floor, out int fVal) ? fVal : 0;
+                int cb = Get(s, "combat").ValueKind == JsonValueKind.Number ? Get(s, "combat").GetInt32() : 0;
+                bool hasMcr = Recorder.FindArchivedReplay(journal, id, fl, cb) != null;
+                replayButton.Disabled = !hasMcr;
+                replayButton.Text = hasMcr
+                    ? ReviewI18n.T("模型重打本场", "Model Replay")
+                    : ReviewI18n.T("无本场录像", "No Replay");
+            }
             mapButton.Visible = Get(s, "kind").ToString() == "Map";
             var nodes = Get(s, "mapSnapshot", "nodes");
             mapButton.Disabled = nodes.ValueKind != JsonValueKind.Array || nodes.GetArrayLength() == 0;
@@ -357,6 +370,22 @@ internal sealed class HistoryReader(Node screen, NButton button, string journal,
                 Get(s, "floor").ToString() == Get(steps[current], "floor").ToString() &&
                 Get(s, "segment").ToString() == Get(steps[current], "segment").ToString()).ToArray();
             ShopReviewView.Open(screen, theme!, shopSteps);
+        };
+
+        replayButton.Pressed += () =>
+        {
+            if (current < 0) return;
+            var cur = steps[current];
+            int fl = Get(cur, "floor").ValueKind == JsonValueKind.Number ? Get(cur, "floor").GetInt32() : 0;
+            int cb = Get(cur, "combat").ValueKind == JsonValueKind.Number ? Get(cur, "combat").GetInt32() : 0;
+            string? mcr = Recorder.FindArchivedReplay(journal, id, fl, cb);
+            if (mcr == null) return;
+            var combatSteps = steps.Where(st =>
+                Get(st, "segment").ToString() == Get(cur, "segment").ToString() &&
+                Get(st, "floor").ToString() == Get(cur, "floor").ToString() &&
+                Get(st, "combat").ToString() == Get(cur, "combat").ToString() &&
+                Get(st, "kind").ToString() is "Combat" or "CardSelect").ToArray();
+            CombatReplayView.Open(screen, theme!, journal, id, character, fl, cb, mcr, combatSteps);
         };
 
         mapButton.Pressed += () =>

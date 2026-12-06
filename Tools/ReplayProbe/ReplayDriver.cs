@@ -32,7 +32,10 @@ public static class ReplayDriver
         };
         var harmony = new Harmony("sylg.spirereview.replayprobe");
         harmony.CreateClassProcessor(typeof(ReplayDriver)).Patch();
-        ExecutionFrames.Install(harmony);
+        if (ModelTakeover.IsActive)
+            ModelTakeover.Install(harmony);
+        else
+            ExecutionFrames.Install(harmony);
     }
 
     // Let the native loader initialize the room, RNG, synchronizers and checksum tracker.
@@ -45,7 +48,9 @@ public static class ReplayDriver
     }
 
     static void Postfix(CombatReplay replay, SceneTree sceneTree, List<CombatReplayEvent> __state,
-        ref Task __result) => __result = Play(__result, replay, __state, sceneTree);
+        ref Task __result) => __result = ModelTakeover.IsActive
+            ? ModelTakeover.Run(__result, replay, sceneTree)
+            : Play(__result, replay, __state, sceneTree);
 
     static async Task Play(Task setup, CombatReplay replay, List<CombatReplayEvent> events, SceneTree tree)
     {

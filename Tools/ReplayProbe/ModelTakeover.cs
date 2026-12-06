@@ -1,0 +1,456 @@
+using System.Net.Sockets;
+using System.Text;
+using System.Text.Json;
+using Godot;
+using HarmonyLib;
+using MegaCrit.Sts2.Core.Combat;
+using MegaCrit.Sts2.Core.Entities.Multiplayer;
+using MegaCrit.Sts2.Core.Entities.Players;
+using MegaCrit.Sts2.Core.GameActions;
+using MegaCrit.Sts2.Core.GameActions.Multiplayer;
+using MegaCrit.Sts2.Core.Logging;
+using MegaCrit.Sts2.Core.Models;
+using MegaCrit.Sts2.Core.Multiplayer.Replay;
+using MegaCrit.Sts2.Core.Runs;
+using SpireAdvisor.Advisor;
+using SpireAdvisor.Decisions;
+using SpireAdvisor.Game;
+using SpireHost.Driver;
+using SpireHost.Driver.Combat;
+using SpireHost.Obs.Schema;
+
+namespace SpireReviewReplayProbe;
+
+internal static class ModelTakeover
+{
+    private static readonly Queue<(Player Player, uint ChoiceId)> pendingChoices = new();
+    private static bool installed;
+    private static bool combatWon;
+    private static bool combatEnded;
+
+    internal static bool IsActive =>
+        !string.IsNullOrEmpty(System.Environment.GetEnvironmentVariable("SPIRE_REVIEW_MODEL_SERVER"));
+
+    internal static void Install(Harmony harmony)
+    {
+        if (installed) return;
+        installed = true;
+        DrawKnowledgeTracker.Install(harmony);
+        IntentTracker.Install(harmony);
+        SelectionCapture.Install(harmony);
+        harmony.CreateClassProcessor(typeof(ChoiceWaitHook)).Patch();
+        harmony.CreateClassProcessor(typeof(AutoHookAction)).Patch();
+        harmony.CreateClassProcessor(typeof(AutoResumeAction)).Patch();
+        CombatManager.Instance.CombatWon += _ => { combatWon = true; };
+        CombatManager.Instance.CombatEnded += _ => { combatEnded = true; };
+    }
+
+    [HarmonyPatch(typeof(PlayerChoiceSynchronizer), nameof(PlayerChoiceSynchronizer.WaitForRemoteChoice))]
+    private static class ChoiceWaitHook
+    {
+        static void Prefix(Player player, uint choiceId)
+        {
+            pendingChoices.Enqueue((player, choiceId));
+        }
+    }
+
+    [HarmonyPatch(typeof(ActionQueueSynchronizer), nameof(ActionQueueSynchronizer.RequestEnqueueHookAction))]
+    private static class AutoHookAction
+    {
+        static void Postfix(GenericHookGameAction action)
+        {
+            if (RunManager.Instance.NetService.Type == MegaCrit.Sts2.Core.Multiplayer.Game.NetGameType.Replay)
+                RunManager.Instance.ActionQueueSet.EnqueueWithoutSynchronizing(action);
+        }
+    }
+
+    [HarmonyPatch(typeof(ActionQueueSynchronizer), nameof(ActionQueueSynchronizer.RequestResumeActionAfterPlayerChoice))]
+    private static class AutoResumeAction
+    {
+        static void Postfix(GameAction action)
+        {
+            if (RunManager.Instance.NetService.Type == MegaCrit.Sts2.Core.Multiplayer.Game.NetGameType.Replay && action.Id.HasValue)
+                RunManager.Instance.ActionQueueSet.ResumeActionWithoutSynchronizing(action.Id.Value);
+        }
+    }
+
+    private sealed class TurnLog
+    {
+        public int Turn { get; init; }
+        public List<object> Actions { get; } = new();
+        public object? EndState { get; set; }
+    }
+
+    private static object SnapshotState(Player player, CombatState? state) => new
+    {
+        hp = player.Creature.CurrentHp,
+        maxHp = player.Creature.MaxHp,
+        block = player.Creature.Block,
+        energy = player.PlayerCombatState?.Energy ?? 0,
+        enemies = (state?.Enemies ?? []).Select(e => new
+        {
+            target = e.CombatId,
+            model = e.ModelId.Entry,
+            hp = e.CurrentHp,
+            maxHp = e.MaxHp,
+            block = e.Block,
+            alive = e.IsAlive
+        }).ToArray()
+    };
+
+    private static (int Row, double Pwin, double Prob, int[] Ranking) QueryModel(
+        StreamWriter writer, StreamReader reader, byte[] frame, int? prevAction, int step)
+    {
+        var req = JsonSerializer.Serialize(new
+        {
+            frame = Convert.ToBase64String(frame),
+            prevAction,
+            step
+        });
+        writer.WriteLine(req);
+        writer.Flush();
+        string line = reader.ReadLine() ?? throw new IOException("Model server closed connection");
+        using var doc = JsonDocument.Parse(line);
+        var root = doc.RootElement;
+        if (root.TryGetProperty("error", out var err) && err.ValueKind == JsonValueKind.String)
+            throw new InvalidOperationException("Model server error: " + err.GetString());
+        int row = root.GetProperty("row").GetInt32();
+        double pwin = root.TryGetProperty("pwin", out var pw) && pw.ValueKind == JsonValueKind.Number ? pw.GetDouble() : 0.0;
+        double prob = root.TryGetProperty("prob", out var pr) && pr.ValueKind == JsonValueKind.Number ? pr.GetDouble() : 0.0;
+        int[] ranking = root.TryGetProperty("ranking", out var rk) && rk.ValueKind == JsonValueKind.Array
+            ? rk.EnumerateArray().Select(x => x.GetInt32()).ToArray()
+            : [row];
+        return (row, pwin, prob, ranking);
+    }
+
+    internal static async Task Run(Task setup, CombatReplay replay, SceneTree tree)
+    {
+        try
+        {
+            await RunCore(setup, replay, tree);
+        }
+        catch (Exception ex)
+        {
+            Log.Error("ModelTakeover fatal error: " + ex);
+            tree.Quit(1);
+        }
+    }
+
+    private static async Task RunCore(Task setup, CombatReplay replay, SceneTree tree)
+    {
+        combatWon = false;
+        combatEnded = false;
+        pendingChoices.Clear();
+
+        await setup;
+
+        string serverAddr = System.Environment.GetEnvironmentVariable("SPIRE_REVIEW_MODEL_SERVER")!;
+        string outputPath = System.Environment.GetEnvironmentVariable("SPIRE_REVIEW_MODEL_OUTPUT")!;
+        int resetFlags = int.TryParse(System.Environment.GetEnvironmentVariable("SPIRE_REVIEW_RESET_FLAGS"), out int rf)
+            ? rf : 134216475;
+
+        var parts = serverAddr.Split(':');
+        using var client = new TcpClient(parts[0], int.Parse(parts[1]));
+        using var stream = client.GetStream();
+        using var writer = new StreamWriter(stream, new UTF8Encoding(false)) { AutoFlush = true };
+        using var reader = new StreamReader(stream, Encoding.UTF8);
+
+        var vocab = Path.Combine(Path.GetDirectoryName(typeof(ReplayDriver).Assembly.Location)!, "vocab");
+        var source = new FrameSource(vocab, "v0.114.0");
+        source.SetResetFlags(resetFlags);
+        var scanner = new Scanner(source);
+        SpireAdvisor.Entry.Loop = scanner;
+        scanner.EnsureRunContext();
+
+        var run = RunManager.Instance;
+        var player = run.DebugOnlyGetState()!.Players.Single();
+
+        // Wait until first play phase starts so initial hand/hp are ready
+        ulong waitStart = Time.GetTicksMsec();
+        while (!combatEnded && CombatManager.Instance.IsInProgress &&
+               run.ActionQueueSynchronizer.CombatState != ActionSynchronizerCombatState.PlayPhase)
+        {
+            if (Time.GetTicksMsec() - waitStart > 30000)
+                throw new TimeoutException("Timed out waiting for initial PlayPhase");
+            await tree.ToSignal(tree, SceneTree.SignalName.ProcessFrame);
+        }
+
+        int startHp = player.Creature.CurrentHp;
+        int maxHp = player.Creature.MaxHp;
+        var startPotions = player.PotionSlots.Where(p => p != null).Select(p => p!.Id.Entry).ToList();
+        var potionsUsed = new List<string>();
+        var turns = new Dictionary<int, TurnLog>();
+        TurnLog GetTurn(int t) => turns.TryGetValue(t, out var log) ? log : turns[t] = new TurnLog { Turn = t };
+
+        int step = 0;
+        int? prevAction = null;
+        int safetyMaxSteps = 250;
+        ulong overallStart = Time.GetTicksMsec();
+        int consecutiveIdleFrames = 0;
+
+        async Task<bool> TryHandlePendingChoice()
+        {
+            if (pendingChoices.Count == 0 || SelectionCapture.Top() is not { IsOpen: true } prompt)
+                return false;
+
+            var (choicePlayer, choiceId) = pendingChoices.Dequeue();
+            var ep = scanner.EnsureRunContext() ?? throw new InvalidDataException("missing_run_context");
+            var builder = new CardSelectBuilder(prompt, scanner.Context!, source.ClassProvider, 0, null);
+            var selDecision = new Decision();
+            builder.Build(selDecision, Array.Empty<CardModel>(), 0);
+            selDecision.Episode = ep;
+            selDecision.Seal(allowAbandon: false);
+
+            if (selDecision.Actions.Count == 0)
+            {
+                pendingChoices.Enqueue((choicePlayer, choiceId));
+                return false;
+            }
+
+            byte[] frame = source.Encode(selDecision, scanner.Episode, ++step, 0);
+            var (row, pwin, prob, ranking) = QueryModel(writer, reader, frame, prevAction, step);
+            prevAction = row;
+
+            var chosenCards = new List<CardModel>();
+            int needMin = Math.Max(prompt.ExpectMin, 1);
+            bool canCancel = selDecision.Actions.Any(a => a.Verb == Verb.Cancel);
+            int chosenIndex = -1;
+
+            if ((uint)row < selDecision.Actions.Count && selDecision.Actions[row].Verb == Verb.Cancel && canCancel && prompt.ExpectMin == 0)
+            {
+                // Empty selection / skip
+            }
+            else
+            {
+                foreach (int r in ranking)
+                {
+                    if ((uint)r >= selDecision.Actions.Count) continue;
+                    var a = selDecision.Actions[r];
+                    if (a.Verb == Verb.SelectCard && a.Source.Kind == RefKind.Card && a.Source.Card != null)
+                    {
+                        if (!chosenCards.Contains(a.Source.Card))
+                        {
+                            chosenCards.Add(a.Source.Card);
+                            if (chosenIndex < 0) chosenIndex = a.Source.Index;
+                        }
+                        if (chosenCards.Count >= needMin) break;
+                    }
+                }
+            }
+
+            NetPlayerChoiceResult netChoice;
+            if (prompt.Entry.ToString().Contains("ChooseACard", StringComparison.OrdinalIgnoreCase))
+                netChoice = PlayerChoiceResult.FromIndex(chosenIndex >= 0 ? chosenIndex : null).ToNetData();
+            else
+                netChoice = PlayerChoiceResult.FromMutableCombatCards(chosenCards).ToNetData();
+
+            int turnNum = player.PlayerCombatState?.TurnNumber ?? 1;
+            GetTurn(turnNum).Actions.Add(new
+            {
+                verb = (int)Verb.SelectCard,
+                kind = "CardSelect",
+                cards = chosenCards.Select(c => new { card = c.Id.Entry, level = c.CurrentUpgradeLevel }).ToArray(),
+                pwin,
+                prob
+            });
+
+            run.PlayerChoiceSynchronizer.ReceiveReplayChoice(choicePlayer, choiceId, netChoice);
+            if (run.ActionExecutor.CurrentlyRunningAction is { Id: uint pausedId })
+            {
+                await tree.ToSignal(tree, SceneTree.SignalName.ProcessFrame);
+                if (run.ActionExecutor.CurrentlyRunningAction?.State.ToString() == "GatheringPlayerChoice")
+                    run.ActionQueueSet.ResumeActionWithoutSynchronizing(pausedId);
+            }
+            await tree.ToSignal(tree, SceneTree.SignalName.ProcessFrame);
+            return true;
+        }
+
+        while (!combatEnded && CombatManager.Instance.IsInProgress && step < safetyMaxSteps)
+        {
+            if (Time.GetTicksMsec() - overallStart > 90000)
+                throw new TimeoutException("Model takeover timed out after 90s");
+
+            // 1. Handle paused player choice (CardSelect inside PlayCard / UsePotion / Enemy Move)
+            if (await TryHandlePendingChoice())
+            {
+                consecutiveIdleFrames = 0;
+                continue;
+            }
+
+            // 2. Wait for PlayPhase & idle action executor
+            if (run.ActionQueueSynchronizer.CombatState != ActionSynchronizerCombatState.PlayPhase ||
+                run.ActionExecutor.CurrentlyRunningAction != null ||
+                !run.ActionQueueSet.IsEmpty)
+            {
+                await tree.ToSignal(tree, SceneTree.SignalName.ProcessFrame);
+                continue;
+            }
+
+            // Give 2 frames for state settling after previous action completes
+            if (++consecutiveIdleFrames < 2)
+            {
+                await tree.ToSignal(tree, SceneTree.SignalName.ProcessFrame);
+                continue;
+            }
+            consecutiveIdleFrames = 0;
+
+            var cstateNow = CombatManager.Instance.DebugOnlyGetState();
+            if (cstateNow == null || player.Creature.CombatState != cstateNow)
+            {
+                await tree.ToSignal(tree, SceneTree.SignalName.ProcessFrame);
+                continue;
+            }
+            var info = new CombatContext();
+            var decision = new Decision().Reset(DecisionKind.Combat, null, context: info);
+            CombatDecision.EnumerateState(run, player, info, decision, cstateNow, NotReady.Ready, null);
+            decision.Episode = scanner.EnsureRunContext() ?? throw new InvalidDataException("missing_run_context");
+            decision.Seal(allowAbandon: false);
+            if (decision.Actions.Count == 0)
+            {
+                await tree.ToSignal(tree, SceneTree.SignalName.ProcessFrame);
+                continue;
+            }
+
+            byte[] combatFrame = source.Encode(decision, scanner.Episode, ++step, 0);
+            var (bestRow, bestPwin, bestProb, _) = QueryModel(writer, reader, combatFrame, prevAction, step);
+            prevAction = bestRow;
+
+            if ((uint)bestRow >= decision.Actions.Count)
+                bestRow = decision.Actions.FindIndex(a => a.Verb == Verb.EndTurn);
+            if (bestRow < 0) bestRow = 0;
+
+            var act = decision.Actions[bestRow];
+            var pcs = player.PlayerCombatState!;
+            int currentTurn = pcs.TurnNumber;
+            var tlog = GetTurn(currentTurn);
+            var cstate = CombatManager.Instance.DebugOnlyGetState();
+
+            if (act.Verb == Verb.PlayCard && act.Source.Kind == RefKind.Card && act.Source.Card != null)
+            {
+                var card = act.Source.Card;
+                var target = act.Target.Kind == RefKind.Creature ? act.Target.Creature : null;
+                tlog.Actions.Add(new
+                {
+                    verb = (int)Verb.PlayCard,
+                    card = card.Id.Entry,
+                    level = card.CurrentUpgradeLevel,
+                    target = target?.CombatId,
+                    targetModel = target?.ModelId.Entry,
+                    energyBefore = pcs.Energy,
+                    pwin = bestPwin,
+                    prob = bestProb
+                });
+                run.ActionQueueSet.EnqueueWithoutSynchronizing(new PlayCardAction(card, target));
+            }
+            else if (act.Verb == Verb.UsePotion && act.Source.Kind == RefKind.PotionSlot &&
+                     player.GetPotionAtSlotIndex(act.Source.Index) is { } potion)
+            {
+                var target = act.Target.Kind == RefKind.Creature ? act.Target.Creature : null;
+                potionsUsed.Add(potion.Id.Entry);
+                tlog.Actions.Add(new
+                {
+                    verb = (int)Verb.UsePotion,
+                    potion = potion.Id.Entry,
+                    target = target?.CombatId,
+                    targetModel = target?.ModelId.Entry,
+                    pwin = bestPwin,
+                    prob = bestProb
+                });
+                run.ActionQueueSet.EnqueueWithoutSynchronizing(new UsePotionAction(potion, target, true));
+            }
+            else if (act.Verb == Verb.DiscardPotion && act.Source.Kind == RefKind.PotionSlot)
+            {
+                var discarded = player.GetPotionAtSlotIndex(act.Source.Index);
+                tlog.Actions.Add(new
+                {
+                    verb = (int)Verb.DiscardPotion,
+                    potion = discarded?.Id.Entry,
+                    slot = act.Source.Index,
+                    pwin = bestPwin,
+                    prob = bestProb
+                });
+                run.ActionQueueSet.EnqueueWithoutSynchronizing(new DiscardPotionGameAction(player, (uint)act.Source.Index, true));
+            }
+            else
+            {
+                // EndTurn
+                tlog.EndState = SnapshotState(player, cstate);
+                tlog.Actions.Add(new
+                {
+                    verb = (int)Verb.EndTurn,
+                    pwin = bestPwin,
+                    prob = bestProb
+                });
+                run.ActionQueueSet.EnqueueWithoutSynchronizing(new EndPlayerTurnAction(player, currentTurn));
+
+                // Wait until turn advances or combat ends; in Replay mode also enqueue ReadyToBeginEnemyTurnAction once PhaseOne settles
+                ulong turnWait = Time.GetTicksMsec();
+                bool sentReady = false;
+                int phaseOneIdle = 0;
+                while (!combatEnded && CombatManager.Instance.IsInProgress &&
+                       player.PlayerCombatState?.TurnNumber == currentTurn &&
+                       Time.GetTicksMsec() - turnWait < 30000)
+                {
+                    if (await TryHandlePendingChoice())
+                        continue;
+                    if (!sentReady &&
+                        run.ActionQueueSynchronizer.CombatState == ActionSynchronizerCombatState.EndTurnPhaseOne &&
+                        run.ActionExecutor.CurrentlyRunningAction == null &&
+                        run.ActionQueueSet.IsEmpty)
+                    {
+                        if (++phaseOneIdle >= 5)
+                        {
+                            sentReady = true;
+                            run.ActionQueueSet.EnqueueWithoutSynchronizing(new ReadyToBeginEnemyTurnAction(player, null));
+                        }
+                    }
+                    else
+                    {
+                        phaseOneIdle = 0;
+                    }
+                    await tree.ToSignal(tree, SceneTree.SignalName.ProcessFrame);
+                }
+            }
+
+            await tree.ToSignal(tree, SceneTree.SignalName.ProcessFrame);
+        }
+
+        // Wait briefly for CombatEnded callback if combat just finished
+        ulong endWait = Time.GetTicksMsec();
+        while (!combatEnded && Time.GetTicksMsec() - endWait < 3000)
+            await tree.ToSignal(tree, SceneTree.SignalName.ProcessFrame);
+
+        int finalHp = player.Creature.CurrentHp;
+        var finalState = CombatManager.Instance.DebugOnlyGetState();
+        if (turns.Count > 0)
+        {
+            var lastTurn = turns[turns.Keys.Max()];
+            lastTurn.EndState ??= SnapshotState(player, finalState);
+        }
+
+        var result = new
+        {
+            status = combatEnded ? "completed" : "aborted",
+            victory = combatWon || (finalHp > 0 && combatEnded),
+            startHp,
+            maxHp,
+            finalHp,
+            hpLost = startHp - finalHp,
+            turnsCount = turns.Count,
+            stepsCount = step,
+            startPotions,
+            potionsUsed,
+            turns = turns.OrderBy(kv => kv.Key).Select(kv => new
+            {
+                turn = kv.Value.Turn,
+                actions = kv.Value.Actions,
+                endState = kv.Value.EndState
+            }).ToArray()
+        };
+
+        Directory.CreateDirectory(Path.GetDirectoryName(outputPath)!);
+        File.WriteAllText(outputPath, JsonSerializer.Serialize(result, new JsonSerializerOptions { WriteIndented = true }), new UTF8Encoding(false));
+        Log.Info($"ModelTakeover completed victory={result.victory} hp={finalHp} turns={result.turnsCount} steps={step}");
+        tree.Quit(0);
+    }
+}

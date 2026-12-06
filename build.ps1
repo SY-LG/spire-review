@@ -25,9 +25,11 @@ if (Test-Path $dist) { Remove-Item -Recurse -Force $dist }
 New-Item -ItemType Directory -Force $dist | Out-Null
 
 @{
-    python   = (Get-Command python).Source
-    resolver = (Join-Path $PSScriptRoot 'Analyzer/history_reports.py')
-    models   = (Join-Path $workspace 'pts/v22')
+    python       = (Get-Command python).Source
+    resolver     = (Join-Path $PSScriptRoot 'Analyzer/history_reports.py')
+    combatReplay = (Join-Path $PSScriptRoot 'Analyzer/combat_replay.py')
+    models       = (Join-Path $workspace 'pts/v22')
+    gameDir      = $GameDir
 } | ConvertTo-Json | Set-Content -Encoding utf8 "$dist/history-local.json"
 
 Copy-Item "$PSScriptRoot/Mod/bin/Release/net9.0/SpireReview.dll", "$PSScriptRoot/Mod/SpireReview.json" -Destination $dist
