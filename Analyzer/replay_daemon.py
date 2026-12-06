@@ -102,14 +102,16 @@ def ensure_probe_built(game_dir: Path, dotnet: str):
     ref_dll = PROBE_DIR / "obj" / "ref-game" / "sts2.dll"
     if not ref_dll.is_file():
         subprocess.run(
-            [dotnet, "run", "--project", str(REPO / "Tools" / "PublicReference"), "-c", "Release",
+            [dotnet, "run", "--disable-build-servers", "-p:UseSharedCompilation=false",
+             "--project", str(REPO / "Tools" / "PublicReference"), "-c", "Release",
              "--", str(game_dir / "data_sts2_windows_x86_64" / "sts2.dll"), str(ref_dll)],
             check=True, env=env, stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
             creationflags=_NO_WINDOW, startupinfo=_hidden_startupinfo(),
         )
     subprocess.run(
-        [dotnet, "build", str(PROBE_DIR / f"{PROBE_NAME}.csproj"), "-c", "Release",
+        [dotnet, "build", "--disable-build-servers", "-p:UseSharedCompilation=false",
+         str(PROBE_DIR / f"{PROBE_NAME}.csproj"), "-c", "Release",
          f"-p:GameDir={game_dir}"],
         check=True, env=env, stdin=subprocess.DEVNULL,
         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
