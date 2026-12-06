@@ -12,6 +12,12 @@ internal static class CombatReplayView
     private static readonly Dictionary<string, Task<JsonElement>> activeRuns = new();
     private static readonly HashSet<string> warmedCharacters = new();
 
+    private static string IdleTimeoutSeconds()
+    {
+        int mins = ReviewConfig.Current.WorkerIdleMinutes;
+        return (mins <= 0 ? 86400 : mins * 60).ToString();
+    }
+
     internal static void Warmup(string character)
     {
         if (!warmedCharacters.Add(character)) return;
@@ -19,12 +25,12 @@ internal static class CombatReplayView
         {
             try
             {
-                var configPath = Path.Combine(Path.GetDirectoryName(typeof(Recorder).Assembly.Location)!, "history-local.json");
-                if (!File.Exists(configPath)) return;
-                using var config = JsonDocument.Parse(File.ReadAllText(configPath));
-                string Setting(string key) => config.RootElement.GetProperty(key).GetString()!;
-                string? modelFile = Directory.EnumerateFiles(Setting("models"), $"{character}-*.pt").FirstOrDefault();
-                var info = new ProcessStartInfo(Setting("python"))
+                var env = EnvironmentResolver.Resolve();
+                if (string.IsNullOrEmpty(env.PythonPath) || string.IsNullOrEmpty(env.CombatReplayScript)) return;
+                string? modelFile = !string.IsNullOrEmpty(env.ModelsDir) && Directory.Exists(env.ModelsDir)
+                    ? Directory.EnumerateFiles(env.ModelsDir, $"{character}-*.pt").FirstOrDefault()
+                    : null;
+                var info = new ProcessStartInfo(env.PythonPath)
                 {
                     UseShellExecute = false,
                     CreateNoWindow = true,
@@ -32,7 +38,7 @@ internal static class CombatReplayView
                     RedirectStandardError = true
                 };
                 info.Environment["PYTHONUTF8"] = "1";
-                info.ArgumentList.Add(Setting("combatReplay"));
+                info.ArgumentList.Add(env.CombatReplayScript);
                 info.ArgumentList.Add("--warmup");
                 if (modelFile != null)
                 {
@@ -40,9 +46,11 @@ internal static class CombatReplayView
                     info.ArgumentList.Add(modelFile);
                 }
                 info.ArgumentList.Add("--game");
-                info.ArgumentList.Add(Setting("gameDir"));
+                info.ArgumentList.Add(env.GameDir);
                 info.ArgumentList.Add("--parent-pid");
                 info.ArgumentList.Add(System.Environment.ProcessId.ToString());
+                info.ArgumentList.Add("--idle-timeout");
+                info.ArgumentList.Add(IdleTimeoutSeconds());
                 using var proc = Process.Start(info);
                 proc?.WaitForExit(15000);
             }
@@ -52,16 +60,14 @@ internal static class CombatReplayView
 
     internal static JsonElement ExecuteShopReplay(string savePath, string character, string cachePath)
     {
-        var configPath = Path.Combine(Path.GetDirectoryName(typeof(Recorder).Assembly.Location)!, "history-local.json");
-        using var config = JsonDocument.Parse(File.ReadAllText(configPath));
-        string Setting(string key) => config.RootElement.GetProperty(key).GetString()!;
-
-        string modelsDir = Setting("models");
-        string? modelFile = Directory.EnumerateFiles(modelsDir, $"{character}-*.pt").FirstOrDefault();
+        var env = EnvironmentResolver.Resolve();
+        if (string.IsNullOrEmpty(env.PythonPath) || string.IsNullOrEmpty(env.ModelsDir))
+            throw new InvalidDataException(T("未找到推理环境或模型权重，请在 Mod 设置中检查。", "Inference environment or models not found."));
+        string? modelFile = Directory.EnumerateFiles(env.ModelsDir, $"{character}-*.pt").FirstOrDefault();
         if (modelFile == null)
             throw new FileNotFoundException(T($"未找到 {character} 的默认权重", $"Missing checkpoint for {character}"));
 
-        var info = new ProcessStartInfo(Setting("python"))
+        var info = new ProcessStartInfo(env.PythonPath)
         {
             UseShellExecute = false,
             CreateNoWindow = true,
@@ -71,17 +77,19 @@ internal static class CombatReplayView
             StandardErrorEncoding = Encoding.UTF8
         };
         info.Environment["PYTHONUTF8"] = "1";
-        info.ArgumentList.Add(Setting("combatReplay"));
+        info.ArgumentList.Add(env.CombatReplayScript);
         info.ArgumentList.Add("--shop-save");
         info.ArgumentList.Add(savePath);
         info.ArgumentList.Add("--model");
         info.ArgumentList.Add(modelFile);
         info.ArgumentList.Add("--game");
-        info.ArgumentList.Add(Setting("gameDir"));
+        info.ArgumentList.Add(env.GameDir);
         info.ArgumentList.Add("--output");
         info.ArgumentList.Add(cachePath);
         info.ArgumentList.Add("--parent-pid");
         info.ArgumentList.Add(System.Environment.ProcessId.ToString());
+        info.ArgumentList.Add("--idle-timeout");
+        info.ArgumentList.Add(IdleTimeoutSeconds());
 
         using var proc = Process.Start(info) ?? throw new IOException("Failed to launch combat_replay.py --shop-save");
         string err = proc.StandardError.ReadToEnd();
@@ -163,16 +171,14 @@ internal static class CombatReplayView
 
     private static JsonElement ExecuteReplay(string mcrPath, string character, string cachePath)
     {
-        var configPath = Path.Combine(Path.GetDirectoryName(typeof(Recorder).Assembly.Location)!, "history-local.json");
-        using var config = JsonDocument.Parse(File.ReadAllText(configPath));
-        string Setting(string key) => config.RootElement.GetProperty(key).GetString()!;
-
-        string modelsDir = Setting("models");
-        string? modelFile = Directory.EnumerateFiles(modelsDir, $"{character}-*.pt").FirstOrDefault();
+        var env = EnvironmentResolver.Resolve();
+        if (string.IsNullOrEmpty(env.PythonPath) || string.IsNullOrEmpty(env.ModelsDir))
+            throw new InvalidDataException(T("未找到推理环境或模型权重，请在 Mod 设置中检查。", "Inference environment or models not found."));
+        string? modelFile = Directory.EnumerateFiles(env.ModelsDir, $"{character}-*.pt").FirstOrDefault();
         if (modelFile == null)
             throw new FileNotFoundException(T($"未找到 {character} 的默认权重", $"Missing checkpoint for {character}"));
 
-        var info = new ProcessStartInfo(Setting("python"))
+        var info = new ProcessStartInfo(env.PythonPath)
         {
             UseShellExecute = false,
             CreateNoWindow = true,
@@ -182,16 +188,18 @@ internal static class CombatReplayView
             StandardErrorEncoding = Encoding.UTF8
         };
         info.Environment["PYTHONUTF8"] = "1";
-        info.ArgumentList.Add(Setting("combatReplay"));
+        info.ArgumentList.Add(env.CombatReplayScript);
         info.ArgumentList.Add(mcrPath);
         info.ArgumentList.Add("--model");
         info.ArgumentList.Add(modelFile);
         info.ArgumentList.Add("--game");
-        info.ArgumentList.Add(Setting("gameDir"));
+        info.ArgumentList.Add(env.GameDir);
         info.ArgumentList.Add("--output");
         info.ArgumentList.Add(cachePath);
         info.ArgumentList.Add("--parent-pid");
         info.ArgumentList.Add(System.Environment.ProcessId.ToString());
+        info.ArgumentList.Add("--idle-timeout");
+        info.ArgumentList.Add(IdleTimeoutSeconds());
 
         using var proc = Process.Start(info) ?? throw new IOException("Failed to launch combat_replay.py");
         string err = proc.StandardError.ReadToEnd();

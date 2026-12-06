@@ -35,6 +35,8 @@ public static partial class Recorder
         var harmony = new Harmony("sylg.spirereview.core");
         try
         {
+            try { RitsuSettings.Register(); }
+            catch (Exception regErr) { Log.Warn("SpireReview RitsuLib settings registration skipped: " + regErr.Message); }
             harmony.PatchAll(typeof(Recorder).Assembly);
             InstallFrameHooks();
             CombatManager.Instance.CombatBegan += _ => Safe(() => { combat++; Write("combat_began"); });
@@ -112,7 +114,7 @@ public static partial class Recorder
             writer = null;
             choices.Clear();
             ClearRoomInputs();
-            if (__instance.NetService.Type != NetGameType.Singleplayer) return;
+            if (__instance.NetService.Type != NetGameType.Singleplayer || !ReviewConfig.Current.RecordingEnabled) return;
             segment = Guid.NewGuid().ToString("N");
             string directory = System.IO.Path.Combine(ProjectSettings.GlobalizePath(
                 UserDataPathProvider.GetProfileScopedBasePath(SaveManager.Instance.CurrentProfileId)), "spire-review");

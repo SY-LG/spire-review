@@ -97,7 +97,8 @@ internal sealed class HistoryReader(Node screen, NButton button, string journal,
             return;
 
         theme ??= ReviewTheme.Create(ReviewTheme.FindGameFont(screen));
-        CombatReplayView.Warmup(character);
+        if (ReviewConfig.Current.WarmupMode == WorkerWarmupMode.OnReviewOpen)
+            CombatReplayView.Warmup(character);
         var (layer, container, _) = ReviewTheme.CreateOverlay(
             screen,
             ReviewI18n.T($"赛后复盘 · {CharacterName(character)}", $"Post-Game Review · {CharacterName(character)}"),
@@ -163,10 +164,12 @@ internal sealed class HistoryReader(Node screen, NButton button, string journal,
 
     private async Task<JsonElement> ResolveReport()
     {
-        var configPath = Path.Combine(Path.GetDirectoryName(typeof(Recorder).Assembly.Location)!, "history-local.json");
-        using var config = JsonDocument.Parse(File.ReadAllText(configPath));
-        string Setting(string key) => config.RootElement.GetProperty(key).GetString()!;
-        var info = new ProcessStartInfo(Setting("python"))
+        var env = EnvironmentResolver.Resolve();
+        if (string.IsNullOrEmpty(env.PythonPath))
+            throw new InvalidDataException(ReviewI18n.T("未找到 Python 环境，请在 Mod 设置中配置路径或安装 SpireAdvisor。", "Python not found. Configure path in Mod Settings or install SpireAdvisor."));
+        if (string.IsNullOrEmpty(env.ModelsDir))
+            throw new InvalidDataException(ReviewI18n.T("未找到模型权重目录，请在 Mod 设置中配置或安装 SpireAdvisor。", "Checkpoints folder not found. Configure in Mod Settings or install SpireAdvisor."));
+        var info = new ProcessStartInfo(env.PythonPath)
         {
             UseShellExecute = false,
             CreateNoWindow = true,
@@ -176,9 +179,9 @@ internal sealed class HistoryReader(Node screen, NButton button, string journal,
             StandardErrorEncoding = Encoding.UTF8
         };
         info.Environment["PYTHONUTF8"] = "1";
-        info.ArgumentList.Add(Setting("resolver"));
+        info.ArgumentList.Add(env.ResolverScript);
         info.ArgumentList.Add(journal);
-        info.ArgumentList.Add(Setting("models"));
+        info.ArgumentList.Add(env.ModelsDir);
         using var process = Process.Start(info) ?? throw new IOException("无法启动本地分析器");
         var output = process.StandardOutput.ReadToEndAsync();
         var errors = process.StandardError.ReadToEndAsync();

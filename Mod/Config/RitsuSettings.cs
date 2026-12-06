@@ -1,0 +1,105 @@
+using STS2RitsuLib;
+using STS2RitsuLib.Data;
+using STS2RitsuLib.Settings;
+using STS2RitsuLib.Utils.Persistence;
+using static SpireReview.ReviewI18n;
+
+namespace SpireReview;
+
+internal static class RitsuSettings
+{
+    private const string ModId = "SpireReview";
+    private const string Key = "preferences";
+
+    private static ModSettingsText Txt(string zh, string en) => ModSettingsText.Dynamic(() => T(zh, en));
+
+    internal static void Register()
+    {
+        using (RitsuLibFramework.BeginModDataRegistration(ModId))
+        {
+            ModDataStore.For(ModId).Register(Key, "preferences.json", SaveScope.Global,
+                () => new ReviewPreferences(), autoCreateIfMissing: true);
+        }
+
+        ReviewConfig.Attach(() => ModDataStore.For(ModId).Get<ReviewPreferences>(Key));
+
+        var recEnabled = ModSettingsBindings.WithDefault(
+            ModSettingsBindings.Global<ReviewPreferences, bool>(ModId, Key, p => p.RecordingEnabled, (p, v) => p.RecordingEnabled = v), () => true);
+        var archiveMcr = ModSettingsBindings.WithDefault(
+            ModSettingsBindings.Global<ReviewPreferences, bool>(ModId, Key, p => p.ArchiveCombatReplays, (p, v) => p.ArchiveCombatReplays = v), () => true);
+        var archiveShop = ModSettingsBindings.WithDefault(
+            ModSettingsBindings.Global<ReviewPreferences, bool>(ModId, Key, p => p.ArchiveShopSnapshots, (p, v) => p.ArchiveShopSnapshots = v), () => true);
+
+        var warmupBinding = ModSettingsBindings.WithDefault(
+            ModSettingsBindings.Global<ReviewPreferences, WorkerWarmupMode>(ModId, Key, p => p.WarmupMode, (p, v) => p.WarmupMode = v), () => WorkerWarmupMode.OnReviewOpen);
+        var idleBinding = ModSettingsBindings.WithDefault(
+            ModSettingsBindings.Global<ReviewPreferences, int>(ModId, Key, p => p.WorkerIdleMinutes, (p, v) => p.WorkerIdleMinutes = v), () => 10);
+
+        var preferAdvisor = ModSettingsBindings.WithDefault(
+            ModSettingsBindings.Global<ReviewPreferences, bool>(ModId, Key, p => p.PreferSpireAdvisor, (p, v) => p.PreferSpireAdvisor = v), () => true);
+        var customPy = ModSettingsBindings.WithDefault(
+            ModSettingsBindings.Global<ReviewPreferences, string>(ModId, Key, p => p.CustomPythonPath, (p, v) => p.CustomPythonPath = v ?? ""), () => "");
+        var customModels = ModSettingsBindings.WithDefault(
+            ModSettingsBindings.Global<ReviewPreferences, string>(ModId, Key, p => p.CustomModelsDir, (p, v) => p.CustomModelsDir = v ?? ""), () => "");
+
+        var idleChoices = new[]
+        {
+            new ModSettingsChoiceOption<int>(5, Txt("5 分钟", "5 min")),
+            new ModSettingsChoiceOption<int>(10, Txt("10 分钟（默认）", "10 min (Default)")),
+            new ModSettingsChoiceOption<int>(30, Txt("30 分钟", "30 min")),
+            new ModSettingsChoiceOption<int>(0, Txt("仅随游戏关闭退出", "Exit with game only")),
+        };
+
+        RitsuLibFramework.RegisterModSettings(ModId, page => page
+            .WithModDisplayName(Txt("SpireReview 赛后复盘", "SpireReview"))
+            .WithTitle(Txt("SpireReview 设置", "SpireReview Settings"))
+            .AddSection("recording", section => section
+                .WithTitle(Txt("录制与归档", "Recording & Archiving"))
+                .AddToggle("recording_enabled", Txt("启用对局录制", "Enable Run Recording"), recEnabled,
+                    Txt("单人对局中记录公开局面与玩家操作，供赛后复盘分析。", "Record public observations and actions in single-player runs for post-game review."))
+                .AddToggle("archive_mcr", Txt("自动归档战斗录像 (.mcr)", "Archive Combat Replays (.mcr)"), archiveMcr,
+                    Txt("每场战斗结束时留存起点录像，供「模型重打本场」使用。", "Save each combat's .mcr replay so the model can replay it from the start."))
+                .AddToggle("archive_shop", Txt("自动归档商店进店快照", "Archive Shop Entry Snapshots"), archiveShop,
+                    Txt("进店时留存商店起点快照，供送货员/大锅等随机商店用原生引擎推演。", "Save shop-entry state for native-engine simulation of Courier/Cauldron shops.")))
+            .AddSection("worker", section => section
+                .WithTitle(Txt("后台重打引擎 (Warm Worker)", "Background Replay Worker"))
+                .AddEnumChoice("warmup_mode", Txt("后台引擎预热时机", "Worker Warmup Timing"), warmupBinding,
+                    mode => mode switch
+                    {
+                        WorkerWarmupMode.OnReviewOpen => Txt("打开赛后复盘时预热（推荐）", "On Opening Review (Recommended)"),
+                        WorkerWarmupMode.OnFirstClick => Txt("首次点击重打时启动", "On First Replay Click"),
+                        _ => Txt("关闭预热", "Disabled")
+                    },
+                    Txt("提前在后台启动静音无窗口引擎并缓存模型，可将后续单场重打压至 5~8 秒。", "Pre-warm the muted headless engine and model cache for ~5-8s replays."))
+                .AddChoice("idle_minutes", Txt("空闲自动退出时间", "Idle Auto-Shutdown"), idleBinding, idleChoices,
+                    Txt("后台引擎长时间无任务时自动关闭释放内存；关闭游戏时也会自动退出。", "Automatically stop the worker after inactivity (also exits when the game closes).")))
+            .AddSection("environment", section => section
+                .WithTitle(Txt("推理环境与自动探测", "Inference Environment"))
+                .AddInfoCard("env_status", Txt("当前检测状态", "Detected Environment"),
+                    ModSettingsText.Dynamic(EnvironmentResolver.DescribeStatus))
+                .AddToggle("prefer_advisor", Txt("优先自动复用 SpireAdvisor 环境", "Auto-Reuse SpireAdvisor Environment"), preferAdvisor,
+                    Txt("若已安装并配置 SpireAdvisor，自动复用其 Python 环境与模型权重目录。", "Automatically reuse SpireAdvisor's Python environment and checkpoints when installed."))
+                .AddString("custom_python", Txt("自定义 Python 路径（留空自动探测）", "Custom Python Path (Optional)"), customPy,
+                    Txt("例如 D:\\Programs\\Python\\Python310\\python.exe", "e.g. C:\\Python310\\python.exe"))
+                .AddString("custom_models", Txt("自定义权重目录（留空自动探测）", "Custom Checkpoints Folder (Optional)"), customModels,
+                    Txt("包含各角色 .pt 权重文件的目录路径。", "Folder containing character .pt checkpoint files."))
+                .AddButton("refresh_env", Txt("刷新环境检测", "Refresh Detection"), Txt("重新检测", "Refresh"),
+                    host => host.RequestRefresh(), ModSettingsButtonTone.Normal))
+            .AddSection("storage", section => section
+                .WithTitle(Txt("本地存储空间与清理", "Storage Usage & Cleanup"))
+                .AddInfoCard("storage_usage", Txt("当前存档占用明细", "Current Profile Disk Usage"),
+                    ModSettingsText.Dynamic(StorageManager.DescribeUsage))
+                .AddButton("clear_mcr", Txt("清理战斗录像 (.mcr)", "Clear Combat Replays (.mcr)"), Txt("清理录像", "Clear"),
+                    host => { StorageManager.ClearCombatReplays(); host.RequestRefresh(); }, ModSettingsButtonTone.Danger,
+                    Txt("删除已归档的战斗 .mcr（不影响已生成的复盘报告与原始对局日志）。", "Delete archived .mcr files (journals and existing reports are kept)."))
+                .AddButton("clear_shops", Txt("清理商店进店快照", "Clear Shop Snapshots"), Txt("清理快照", "Clear"),
+                    host => { StorageManager.ClearShopSnapshots(); host.RequestRefresh(); }, ModSettingsButtonTone.Danger,
+                    Txt("删除已归档的商店 .run.json 快照。", "Delete archived shop .run.json snapshots."))
+                .AddButton("clear_reports", Txt("清理复盘与重打报告缓存", "Clear Report & Replay Caches"), Txt("清理缓存", "Clear"),
+                    host => { StorageManager.ClearReportCache(); host.RequestRefresh(); }, ModSettingsButtonTone.Danger,
+                    Txt("删除已生成的复盘 JSON 与模型重打缓存（原始日志保留，下次打开可重算）。", "Delete cached review & replay JSONs (recomputable from kept journals)."))
+                .AddButton("clear_legacy", Txt("清理早期旧版归档 (legacy)", "Clear Legacy Archive"), Txt("清理旧档", "Clear"),
+                    host => { StorageManager.ClearLegacyFiles(); host.RequestRefresh(); }, ModSettingsButtonTone.Normal,
+                    Txt("删除早期测试遗留在 legacy/ 目录的碎片文件。", "Delete old test files archived under legacy/."))));
+    }
+}

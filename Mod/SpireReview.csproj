@@ -17,5 +17,6 @@
     <Reference Include="0Harmony"><HintPath>$(GameData)\0Harmony.dll</HintPath><Private>false</Private></Reference>
     <Reference Include="GodotSharp"><HintPath>$(GameData)\GodotSharp.dll</HintPath><Private>false</Private></Reference>
   </ItemGroup>
+  <Import Project="$(GameDir)\mods\RitsuLib\RitsuLib.References.props" />
 </Project>
 

@@ -10,7 +10,18 @@ internal class Program
         var directory = Path.GetFullPath(args[0]);
         AssemblyLoadContext.Default.Resolving += (context, name) => {
             var file = Path.Combine(directory, name.Name + ".dll");
-            return File.Exists(file) ? context.LoadFromAssemblyPath(file) : null;
+            if (File.Exists(file)) return context.LoadFromAssemblyPath(file);
+            var gameRoot = Directory.GetParent(directory)?.FullName;
+            if (gameRoot != null)
+            {
+                var ritsuRoot = Path.Combine(gameRoot, "mods", "RitsuLib");
+                if (Directory.Exists(ritsuRoot))
+                {
+                    var match = Directory.EnumerateFiles(ritsuRoot, name.Name + ".dll", SearchOption.AllDirectories).FirstOrDefault();
+                    if (match != null) return context.LoadFromAssemblyPath(match);
+                }
+            }
+            return null;
         };
         JournalTest.Verify();
         VerifyHistoryMatch();

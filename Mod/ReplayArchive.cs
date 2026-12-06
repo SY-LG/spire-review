@@ -16,7 +16,7 @@ public static partial class Recorder
     {
         static void Postfix(string filePath, bool stopRecording)
         {
-            if (string.IsNullOrEmpty(currentRunId) || string.IsNullOrEmpty(currentReviewDir))
+            if (!ReviewConfig.Current.ArchiveCombatReplays || string.IsNullOrEmpty(currentRunId) || string.IsNullOrEmpty(currentReviewDir))
                 return;
             try
             {
@@ -41,7 +41,7 @@ public static partial class Recorder
     {
         static void Prefix()
         {
-            if (writer == null || string.IsNullOrEmpty(currentRunId) || string.IsNullOrEmpty(currentReviewDir))
+            if (!ReviewConfig.Current.ArchiveShopSnapshots || writer == null || string.IsNullOrEmpty(currentRunId) || string.IsNullOrEmpty(currentReviewDir))
                 return;
             try
             {
