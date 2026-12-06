@@ -1,10 +1,13 @@
 using System.Text.Json;
 using Godot;
+using MegaCrit.Sts2.Core.Helpers;
 using MegaCrit.Sts2.Core.Map;
 using MegaCrit.Sts2.Core.Models;
 using MegaCrit.Sts2.Core.Models.Acts;
+using MegaCrit.Sts2.Core.Models.Events;
 using MegaCrit.Sts2.Core.Nodes.Screens.Map;
 using MegaCrit.Sts2.Core.Rooms;
+using static SpireReview.ReviewI18n;
 using static SpireReview.StepFormatter;
 
 namespace SpireReview;
@@ -46,33 +49,66 @@ internal static class HistoryMap
         };
     }
 
-    private static Point ReadPoint(JsonElement node)
+    private static (Texture2D? Icon, Texture2D? Outline) ResolveAncientIcons(string? ancientEntry, int actIndex)
+    {
+        string entry = !string.IsNullOrEmpty(ancientEntry)
+            ? ancientEntry
+            : actIndex == 0 ? ModelDb.AncientEvent<Neow>().Id.Entry : "";
+        if (string.IsNullOrEmpty(entry)) return (null, null);
+        string slug = entry.ToLowerInvariant();
+        string iconPath = ImageHelper.GetImagePath($"packed/map/ancients/ancient_node_{slug}.png");
+        string outlinePath = ImageHelper.GetImagePath($"packed/map/ancients/ancient_node_{slug}_outline.png");
+        return (LoadTex(iconPath), LoadTex(outlinePath));
+    }
+
+    private static (Texture2D? Icon, Texture2D? Outline) ResolveBossIcons(string? bossEntry)
+    {
+        if (string.IsNullOrEmpty(bossEntry)) return (null, null);
+        try
+        {
+            var boss = ModelDb.AllEncounters.FirstOrDefault(e => e.Id.Entry == bossEntry);
+            if (boss != null && !string.IsNullOrEmpty(boss.BossNodePath))
+                return (LoadTex(boss.BossNodePath + ".png"), LoadTex(boss.BossNodePath + "_outline.png"));
+        }
+        catch { }
+        return (null, null);
+    }
+
+    private static Point ReadPoint(JsonElement node, (Texture2D? Icon, Texture2D? Outline) ancientArt, (Texture2D? Icon, Texture2D? Outline) bossArt)
     {
         string kind = Get(node, "type").ToString();
         string caption = kind switch
         {
-            "Monster" => "战斗",
-            "Elite" => "精英",
-            "Shop" => "商店",
-            "RestSite" => "火堆",
-            "Treasure" => "宝箱",
-            "Ancient" => "先古",
-            "Boss" => "首领",
+            "Monster" => T("战斗", "Monster"),
+            "Elite" => T("精英", "Elite"),
+            "Shop" => T("商店", "Shop"),
+            "RestSite" => T("火堆", "Rest"),
+            "Treasure" => T("宝箱", "Treasure"),
+            "Ancient" => T("先古", "Ancient"),
+            "Boss" => T("首领", "Boss"),
             _ => "?"
         };
-        string? iconPath = null;
-        string? outlinePath = null;
-        if (kind == "Unknown" && Enum.TryParse<RoomType>(Get(node, "resolvedRoom").ToString(), out var room))
+        Texture2D? icon = null;
+        Texture2D? outline = null;
+        if (kind == "Ancient")
         {
-            iconPath = NNormalMapPoint.UnknownIconPath(room);
-            outlinePath = NNormalMapPoint.UnknownOutlinePath(room);
+            (icon, outline) = ancientArt;
+        }
+        else if (kind == "Boss")
+        {
+            (icon, outline) = bossArt;
+        }
+        else if (kind == "Unknown" && Enum.TryParse<RoomType>(Get(node, "resolvedRoom").ToString(), out var room))
+        {
+            icon = LoadTex(NNormalMapPoint.UnknownIconPath(room));
+            outline = LoadTex(NNormalMapPoint.UnknownOutlinePath(room));
         }
         else if (kind is "Unknown" or "Monster" or "Elite" or "Shop" or "Treasure" or "RestSite" &&
                  Enum.TryParse<MapPointType>(kind, out var type))
         {
             string iconName = NNormalMapPoint.IconName(type);
-            iconPath = NNormalMapPoint.IconPath(iconName);
-            outlinePath = NNormalMapPoint.OutlinePath(iconName);
+            icon = LoadTex(NNormalMapPoint.IconPath(iconName));
+            outline = LoadTex(NNormalMapPoint.OutlinePath(iconName));
         }
         return new(
             Get(node, "row").GetInt32(),
@@ -80,11 +116,10 @@ internal static class HistoryMap
             Get(node, "state").ToString(),
             kind,
             caption,
-            LoadTex(iconPath),
-            LoadTex(outlinePath));
+            icon,
+            outline);
     }
 
-    // Deterministic pseudo-random in [-1, 1] so map jitter never flickers on redraw
     private static float HashFloat(int a, int b, int salt)
     {
         unchecked
@@ -96,14 +131,18 @@ internal static class HistoryMap
         }
     }
 
-    internal static void Open(Node host, Theme theme, JsonElement step, ModelId[] acts, string action, string recommendation)
+    internal static void Open(Node host, Theme theme, JsonElement step, ModelId[] acts,
+        string?[] actAncients, string?[] actBosses, string action, string recommendation)
     {
         var map = Get(step, "mapSnapshot");
-        var points = Get(map, "nodes").EnumerateArray().Select(ReadPoint).ToArray();
-        if (points.Length == 0) return;
-
         int actIndex = Get(map, "actIndex").GetInt32();
         var act = ResolveAct(acts, actIndex);
+        var ancientArt = ResolveAncientIcons((uint)actIndex < actAncients.Length ? actAncients[actIndex] : null, actIndex);
+        var bossArt = ResolveBossIcons((uint)actIndex < actBosses.Length ? actBosses[actIndex] : null);
+
+        var points = Get(map, "nodes").EnumerateArray().Select(n => ReadPoint(n, ancientArt, bossArt)).ToArray();
+        if (points.Length == 0) return;
+
         var topTex = LoadTex(act.MapTopBgPath);
         var midTex = LoadTex(act.MapMidBgPath);
         var botTex = LoadTex(act.MapBotBgPath);
@@ -121,11 +160,11 @@ internal static class HistoryMap
         int current = Array.FindIndex(points, n => n.State == "current");
         var edges = Get(map, "edges").EnumerateArray().Select(e => (From: e[0].GetInt32(), To: e[1].GetInt32())).ToArray();
 
-        string actTitle = Loc("acts", act.Id.Entry + ".title", $"第 {actIndex + 1} 幕");
+        string actTitle = Loc("acts", act.Id.Entry + ".title", T($"第 {actIndex + 1} 幕", $"Act {actIndex + 1}"));
         var (_, body, _) = ReviewTheme.CreateOverlay(
             host,
-            $"第 {Get(step, "floor")} 层 · {actTitle} 地图",
-            "选路时的公开路线快照",
+            T($"第 {Get(step, "floor")} 层 · {actTitle} 地图", $"Floor {Get(step, "floor")} · {actTitle} Map"),
+            T("选路时的公开路线快照", "Public map snapshot before route choice"),
             new Vector2(920, 740),
             theme,
             layerOrder: 105);
@@ -134,11 +173,11 @@ internal static class HistoryMap
         var legend = new HBoxContainer();
         legend.AddThemeConstantOverride("separation", 10);
         body.AddChild(legend);
-        legend.AddChild(ReviewTheme.MakePill($"我的选择：{action}", ReviewTheme.PlayerBlue, 13));
-        legend.AddChild(ReviewTheme.MakePill($"模型推荐：{recommendation}", ReviewTheme.ModelPurple, 13));
+        legend.AddChild(ReviewTheme.MakePill(T($"我的选择：{action}", $"Mine: {action}"), ReviewTheme.PlayerBlue, 13));
+        legend.AddChild(ReviewTheme.MakePill(T($"模型推荐：{recommendation}", $"Model: {recommendation}"), ReviewTheme.ModelPurple, 13));
         if (mine >= 0 && mine == model)
-            legend.AddChild(ReviewTheme.MakePill("选择一致", ReviewTheme.AgreeGreen, 13));
-        legend.AddChild(ReviewTheme.MakePill("已走路径", ReviewTheme.Gold, 12));
+            legend.AddChild(ReviewTheme.MakePill(T("选择一致", "Agreed"), ReviewTheme.AgreeGreen, 13));
+        legend.AddChild(ReviewTheme.MakePill(T("已走路径", "Traveled"), ReviewTheme.Gold, 12));
 
         // Scrollable native parchment map board
         var board = ReviewTheme.MakeCard(new Color("0D151B"), ReviewTheme.GoldBorder, padH: 6, padV: 6);
@@ -152,8 +191,8 @@ internal static class HistoryMap
         int left = points.Min(n => n.Col), right = points.Max(n => n.Col);
         const float colStep = 94f;
         const float rowStep = 74f;
-        const float padTop = 100f;
-        const float padBottom = 96f;
+        const float padTop = 108f;
+        const float padBottom = 104f;
 
         float minW = Math.Max(820f, 180f + (right - left) * colStep);
         float totalH = padTop + padBottom + (top - bottom) * rowStep;
@@ -195,17 +234,22 @@ internal static class HistoryMap
             float w = plot.Size.X;
             float h = plot.Size.Y;
 
-            // 1. Draw native 3-slice parchment scroll background (Top / Mid / Bot)
+            // 1. Draw native 3-slice parchment scroll centered with uniform scale so seams align cleanly
             if (topTex != null && midTex != null && botTex != null)
             {
-                float scale = w / Math.Max(1f, midTex.GetWidth());
+                float maxTexW = Math.Max(topTex.GetWidth(), Math.Max(midTex.GetWidth(), botTex.GetWidth()));
+                float scale = w / Math.Max(1f, maxTexW);
+                float topW = topTex.GetWidth() * scale;
                 float topH = topTex.GetHeight() * scale;
+                float midW = midTex.GetWidth() * scale;
+                float botW = botTex.GetWidth() * scale;
                 float botH = botTex.GetHeight() * scale;
                 float midH = Math.Max(0f, h - topH - botH);
-                plot.DrawTextureRect(topTex, new Rect2(0, 0, w, topH), false);
+
+                plot.DrawTextureRect(topTex, new Rect2((w - topW) * 0.5f, 0, topW, topH), false);
                 if (midH > 0)
-                    plot.DrawTextureRect(midTex, new Rect2(0, topH, w, midH), true);
-                plot.DrawTextureRect(botTex, new Rect2(0, topH + midH, w, botH), false);
+                    plot.DrawTextureRect(midTex, new Rect2((w - midW) * 0.5f, topH, midW, midH), true);
+                plot.DrawTextureRect(botTex, new Rect2((w - botW) * 0.5f, topH + midH, botW, botH), false);
             }
             else
             {
@@ -229,7 +273,7 @@ internal static class HistoryMap
                     : visited ? inkTraveled
                     : inkUntraveled;
 
-                float margin = 22f;
+                float margin = 24f;
                 float stepDist = isChoice ? 16f : 19f;
                 int count = Math.Max(1, (int)((dist - margin * 2) / stepDist));
                 for (int k = 0; k <= count; k++)
@@ -258,7 +302,7 @@ internal static class HistoryMap
                     plot.DrawSetTransform(Vector2.Zero, 0f, Vector2.One);
             }
 
-            // 3. Draw native map points (outline + icon + highlight rings)
+            // 3. Draw native map points (use White tint on Icon so internal details remain crisp)
             for (int i = 0; i < points.Length; i++)
             {
                 var n = points[i];
@@ -268,54 +312,53 @@ internal static class HistoryMap
                 bool traveled = Traveled(i);
                 bool isSpecial = n.Kind is "Boss" or "Ancient";
 
-                // Outer highlight halo for chosen / recommended / current
+                float ringRadius = isSpecial ? 32f : 22f;
                 if (picked)
                 {
                     var glow = ChoiceGlow(i);
                     var ring = ChoiceInk(i);
-                    plot.DrawCircle(pos, 27, new Color(glow.R, glow.G, glow.B, 0.34f));
-                    plot.DrawArc(pos, 23, 0, Mathf.Tau, 32, ring, 3.2f, true);
+                    plot.DrawCircle(pos, ringRadius + 5f, new Color(glow.R, glow.G, glow.B, 0.34f));
+                    plot.DrawArc(pos, ringRadius + 1f, 0, Mathf.Tau, 32, ring, 3.2f, true);
                 }
                 else if (isCurrent)
                 {
-                    plot.DrawCircle(pos, 27, new Color(ReviewTheme.Gold.R, ReviewTheme.Gold.G, ReviewTheme.Gold.B, 0.32f));
-                    plot.DrawArc(pos, 23, 0, Mathf.Tau, 32, new Color("8A2218"), 3.2f, true);
+                    plot.DrawCircle(pos, ringRadius + 5f, new Color(ReviewTheme.Gold.R, ReviewTheme.Gold.G, ReviewTheme.Gold.B, 0.32f));
+                    plot.DrawArc(pos, ringRadius + 1f, 0, Mathf.Tau, 32, new Color("8A2218"), 3.2f, true);
                 }
                 else if (traveled)
                 {
-                    // Hand-drawn style traveled ink ring
-                    plot.DrawArc(pos, 20, 0.15f, Mathf.Tau - 0.1f, 24, new Color(inkTraveled.R, inkTraveled.G, inkTraveled.B, 0.72f), 2.2f, true);
+                    plot.DrawArc(pos, ringRadius - 1f, 0.15f, Mathf.Tau - 0.1f, 24, new Color(inkTraveled.R, inkTraveled.G, inkTraveled.B, 0.72f), 2.2f, true);
                 }
 
                 if (n.Icon != null)
                 {
-                    float iconSize = isSpecial ? 46f : 34f;
+                    float iconSize = isSpecial ? 56f : 36f;
                     var rect = new Rect2(pos - new Vector2(iconSize * 0.5f, iconSize * 0.5f), new Vector2(iconSize, iconSize));
                     if (n.Outline != null)
                         plot.DrawTextureRect(n.Outline, rect, false, bgParchment);
-                    Color tint = picked || isCurrent || traveled
-                        ? new Color(inkTraveled.R, inkTraveled.G, inkTraveled.B, 1f)
-                        : new Color(inkTraveled.R, inkTraveled.G, inkTraveled.B, 0.62f);
-                    plot.DrawTextureRect(n.Icon, rect, false, tint);
+                    // Native NNormalMapPoint uses Colors.White for traveled/active icons and half-transparent white for untraveled
+                    Color iconTint = picked || isCurrent || traveled
+                        ? Colors.White
+                        : new Color(1f, 1f, 1f, 0.72f);
+                    plot.DrawTextureRect(n.Icon, rect, false, iconTint);
                 }
                 else
                 {
-                    // Boss / Ancient fallback badge styled in parchment ink
-                    float r = isSpecial ? 24f : 17f;
+                    float r = isSpecial ? 25f : 17f;
                     plot.DrawCircle(pos, r, new Color(bgParchment.R, bgParchment.G, bgParchment.B, 0.92f));
                     plot.DrawArc(pos, r, 0, Mathf.Tau, 28, inkTraveled, isSpecial ? 2.8f : 1.8f, true);
                     plot.DrawString(font, pos + new Vector2(-28, 5), n.Caption, HorizontalAlignment.Center, 56, isSpecial ? 15 : 13, inkTraveled);
                 }
 
-                string tag = isCurrent ? "当前位置"
-                    : picked ? (i == mine && i == model ? "选择一致" : i == mine ? "我的选择" : "模型推荐")
+                string tag = isCurrent ? T("当前位置", "Current")
+                    : picked ? (i == mine && i == model ? T("选择一致", "Agreed") : i == mine ? T("我的选择", "Mine") : T("模型推荐", "Model"))
                     : "";
                 if (tag.Length > 0)
                 {
                     var tagColor = isCurrent ? ReviewTheme.Gold : ChoiceGlow(i);
-                    var at = pos + new Vector2(-44, isSpecial ? 42 : 36);
-                    plot.DrawStringOutline(font, at, tag, HorizontalAlignment.Center, 88, 14, 5, new Color("10161B"));
-                    plot.DrawString(font, at, tag, HorizontalAlignment.Center, 88, 14, tagColor);
+                    var at = pos + new Vector2(-46, isSpecial ? 46 : 36);
+                    plot.DrawStringOutline(font, at, tag, HorizontalAlignment.Center, 92, 14, 5, new Color("10161B"));
+                    plot.DrawString(font, at, tag, HorizontalAlignment.Center, 92, 14, tagColor);
                 }
             }
         };

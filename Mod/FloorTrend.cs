@@ -51,19 +51,19 @@ internal static class FloorTrend
         header.AddThemeConstantOverride("separation", 10);
         box.AddChild(header);
 
-        header.AddChild(ReviewTheme.MakeLabel("逐层胜率走势", 14, ReviewTheme.Gold));
-        var hint = ReviewTheme.MakeLabel("点击任意楼层跳转", 13, ReviewTheme.Muted);
+        header.AddChild(ReviewTheme.MakeLabel(ReviewI18n.T("逐层胜率走势", "Floor Win-Rate Trend"), 14, ReviewTheme.Gold));
+        var hint = ReviewTheme.MakeLabel(ReviewI18n.T("点击任意楼层跳转", "Click any floor to jump"), 13, ReviewTheme.Muted);
         hint.SizeFlagsHorizontal = Control.SizeFlags.ExpandFill;
         header.AddChild(hint);
 
-        Color outcomeColor = outcome == "胜利" ? ReviewTheme.AgreeGreen
-            : outcome == "落败" ? ReviewTheme.DisagreeRed
+        Color outcomeColor = outcome is "胜利" or "Victory" ? ReviewTheme.AgreeGreen
+            : outcome is "落败" or "Defeat" ? ReviewTheme.DisagreeRed
             : ReviewTheme.Muted;
-        header.AddChild(ReviewTheme.MakePill($"末层 {floors.Length} · {outcome}", outcomeColor, 12));
+        header.AddChild(ReviewTheme.MakePill(ReviewI18n.T($"末层 {floors.Length} · {outcome}", $"Floor {floors.Length} · {outcome}"), outcomeColor, 12));
 
         if (floors.Length == 0 || floors.All(f => f.Estimate == null))
         {
-            box.AddChild(ReviewTheme.MakeLabel("这份报告没有可确认的层末胜率估值。", 13, ReviewTheme.Subtle));
+            box.AddChild(ReviewTheme.MakeLabel(ReviewI18n.T("这份报告没有可确认的层末胜率估值。", "No confirmed floor-end win-rate estimates in this report."), 13, ReviewTheme.Subtle));
             return _ => { };
         }
 
@@ -82,13 +82,13 @@ internal static class FloorTrend
             int i = hover >= 0 ? hover : selected;
             if (i < 0)
             {
-                hint.Text = "悬停查看估值 · 点击楼层跳转";
+                hint.Text = ReviewI18n.T("悬停查看估值 · 点击楼层跳转", "Hover for estimate · Click floor to jump");
             }
             else
             {
-                string value = floors[i].Estimate is double v ? $"P(win) {v:P1}" : "无层末估值";
-                string suffix = floors[i].FirstStep < 0 ? " · 无步骤记录" : " · 点击查看本层";
-                hint.Text = $"第 {i + 1} 层 · {value}" + (i == floors.Length - 1 ? $" · {outcome}" : "") + suffix;
+                string value = floors[i].Estimate is double v ? $"P(win) {v:P1}" : ReviewI18n.T("无层末估值", "No estimate");
+                string suffix = floors[i].FirstStep < 0 ? ReviewI18n.T(" · 无步骤记录", " · No steps") : ReviewI18n.T(" · 点击查看本层", " · Click to view");
+                hint.Text = ReviewI18n.T($"第 {i + 1} 层", $"Floor {i + 1}") + $" · {value}" + (i == floors.Length - 1 ? $" · {outcome}" : "") + suffix;
             }
             plot.QueueRedraw();
         }

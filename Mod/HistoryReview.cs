@@ -49,23 +49,37 @@ public static partial class Recorder
             button.OffsetTop = share.OffsetTop;
             button.OffsetBottom = share.OffsetBottom;
             button.GetNode<Control>("LabelContainer/HBoxContainer/Icon").Hide();
-            button.GetNode<MegaLabel>("%Label").SetTextAutoSize("赛后复盘");
-            button.GetNode<Control>("LabelContainer").Modulate = Colors.White;
-            button.GetNode<Control>("ButtonImage").Modulate = Colors.White;
+            button.GetNode<MegaLabel>("%Label").SetTextAutoSize(ReviewI18n.T("赛后复盘", "Review"));
+            var btnImg = button.GetNode<Control>("ButtonImage");
+            var lblBox = button.GetNode<Control>("LabelContainer");
+            var idleBg = new Color("000000C0");
+            var hoverBg = new Color("7B1B15");
+            var idleLbl = new Color("FFF6E2D8");
+            btnImg.Modulate = idleBg;
+            lblBox.Modulate = idleLbl;
+            button.Connect(Control.SignalName.MouseEntered, Callable.From(() => { btnImg.Modulate = hoverBg; lblBox.Modulate = Colors.White; }));
+            button.Connect(Control.SignalName.MouseExited, Callable.From(() => { btnImg.Modulate = idleBg; lblBox.Modulate = idleLbl; }));
             button.Enable();
             var character = history.Players[0].Character.Entry;
             var folder = Path.Combine(ProjectSettings.GlobalizePath(UserDataPathProvider.GetProfileScopedBasePath(
                 SaveManager.Instance.CurrentProfileId)), "spire-review");
             string id = RunIdentity(history.StartTime, character, history.Seed);
+            var actAncients = history.MapPointHistory.Select(actPoints =>
+                actPoints.FirstOrDefault(p => p.MapPointType == MegaCrit.Sts2.Core.Map.MapPointType.Ancient)
+                    ?.Rooms.FirstOrDefault()?.ModelId?.Entry).ToArray();
+            var actBosses = history.MapPointHistory.Select(actPoints =>
+                actPoints.FirstOrDefault(p => p.MapPointType == MegaCrit.Sts2.Core.Map.MapPointType.Boss)
+                    ?.Rooms.FirstOrDefault()?.ModelId?.Entry).ToArray();
             var reader = new HistoryReader(__instance, button, Path.Combine(folder, $"{history.StartTime}-{id}.review.jsonl"), id, character,
-                history.MapPointHistory.Sum(act => act.Count), history.WasAbandoned ? "放弃" : history.Win ? "胜利" : "落败",
-                history.Acts.ToArray());
+                history.MapPointHistory.Sum(act => act.Count),
+                history.WasAbandoned ? ReviewI18n.T("放弃", "Abandoned") : history.Win ? ReviewI18n.T("胜利", "Victory") : ReviewI18n.T("落败", "Defeat"),
+                history.Acts.ToArray(), actAncients, actBosses);
             button.Connect(NClickableControl.SignalName.Released, Callable.From<NButton>(_ => reader.Open()));
         }
     }
 }
 
-internal sealed class HistoryReader(Node screen, NButton button, string journal, string id, string character, int finalFloor, string outcome, MegaCrit.Sts2.Core.Models.ModelId[] acts)
+internal sealed class HistoryReader(Node screen, NButton button, string journal, string id, string character, int finalFloor, string outcome, MegaCrit.Sts2.Core.Models.ModelId[] acts, string?[] actAncients, string?[] actBosses)
 {
     private CanvasLayer? overlay;
     private VBoxContainer? body;
@@ -85,8 +99,8 @@ internal sealed class HistoryReader(Node screen, NButton button, string journal,
         theme ??= ReviewTheme.Create(ReviewTheme.FindGameFont(screen));
         var (layer, container, _) = ReviewTheme.CreateOverlay(
             screen,
-            $"赛后复盘 · {CharacterName(character)}",
-            $"末层 {finalFloor} · {outcome}",
+            ReviewI18n.T($"赛后复盘 · {CharacterName(character)}", $"Post-Game Review · {CharacterName(character)}"),
+            ReviewI18n.T($"末层 {finalFloor} · {outcome}", $"Floor {finalFloor} · {outcome}"),
             new Vector2(1160, 740),
             theme,
             layerOrder: 100,
@@ -350,8 +364,8 @@ internal sealed class HistoryReader(Node screen, NButton button, string journal,
             if (current < 0) return;
             var step = steps[current];
             var actual = Items(Get(step, "actual", "rows"));
-            HistoryMap.Open(screen, theme!, step, acts,
-                actual.Length == 1 ? ActionText(step, actual[0]) : "未确认",
+            HistoryMap.Open(screen, theme!, step, acts, actAncients, actBosses,
+                actual.Length == 1 ? ActionText(step, actual[0]) : ReviewI18n.T("未确认", "Unconfirmed"),
                 ActionText(step, Get(step, "recommendedRow")));
         };
 

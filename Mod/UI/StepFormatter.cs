@@ -1,10 +1,15 @@
 using System.Text.Json;
+using System.Text.RegularExpressions;
 using MegaCrit.Sts2.Core.Localization;
+using MegaCrit.Sts2.Core.Models;
+using static SpireReview.ReviewI18n;
 
 namespace SpireReview;
 
 internal static class StepFormatter
 {
+    private static readonly Regex MarkupRegex = new(@"\[/?[a-zA-Z0-9_=#]+\]", RegexOptions.Compiled);
+
     internal static JsonElement Get(JsonElement value, params string[] keys)
     {
         foreach (string key in keys)
@@ -15,33 +20,73 @@ internal static class StepFormatter
     internal static JsonElement[] Items(JsonElement value) =>
         value.ValueKind == JsonValueKind.Array ? value.EnumerateArray().ToArray() : [];
 
-    internal static string Loc(string table, string key, string fallback) =>
-        LocString.GetIfExists(table, key)?.GetRawText() ?? fallback;
+    internal static string StripMarkup(string text) =>
+        string.IsNullOrEmpty(text) ? "" : MarkupRegex.Replace(text, "").Trim();
+
+    internal static string Loc(string table, string key, string fallback)
+    {
+        var loc = LocString.GetIfExists(table, key);
+        if (loc == null) return fallback;
+        try { return StripMarkup(loc.GetFormattedText()); }
+        catch { return StripMarkup(loc.GetRawText()); }
+    }
+
+    private static string? FormatLoc(string table, string key, EventModel? ev = null, RelicModel? relic = null)
+    {
+        var loc = LocString.GetIfExists(table, key);
+        if (loc == null) return null;
+        try
+        {
+            ev?.DynamicVars.AddTo(loc);
+            relic?.DynamicVars.AddTo(loc);
+            return StripMarkup(loc.GetFormattedText());
+        }
+        catch
+        {
+            return StripMarkup(loc.GetRawText());
+        }
+    }
+
+    private static EventModel? FindEvent(string eventId)
+    {
+        try
+        {
+            return ModelDb.AllEvents.FirstOrDefault(e => e.Id.Entry == eventId)
+                ?? ModelDb.AllAncients.FirstOrDefault(e => e.Id.Entry == eventId);
+        }
+        catch { return null; }
+    }
+
+    private static RelicModel? FindRelic(string relicId)
+    {
+        try { return ModelDb.AllRelics.FirstOrDefault(r => r.Id.Entry == relicId); }
+        catch { return null; }
+    }
 
     internal static string CharacterName(string id) =>
         Loc("characters", id + ".title", id switch
         {
-            "IRONCLAD" => "铁甲战士",
-            "SILENT" => "静默猎手",
-            "DEFECT" => "故障机器人",
-            "REGENT" => "储君",
-            "NECROBINDER" => "亡灵契师",
-            "FOOL" => "愚者",
+            "IRONCLAD" => T("铁甲战士", "Ironclad"),
+            "SILENT" => T("静默猎手", "Silent"),
+            "DEFECT" => T("故障机器人", "Defect"),
+            "REGENT" => T("储君", "Regent"),
+            "NECROBINDER" => T("亡灵契师", "Necrobinder"),
+            "FOOL" => T("愚者", "Fool"),
             _ => id
         });
 
     internal static string Kind(JsonElement s) => Get(s, "kind").ToString() switch
     {
-        "Combat" => "战斗",
-        "Rest" => "火堆",
-        "CardSelect" => "选牌",
-        "Map" => "路线",
-        "Event" => "事件",
-        "Treasure" => "宝箱房",
-        "Shop" => "商店",
-        "Reward" => "奖励",
-        "CardReward" => "选卡奖励",
-        _ => "记录缺口"
+        "Combat" => T("战斗", "Combat"),
+        "Rest" => T("火堆", "Rest"),
+        "CardSelect" => T("选牌", "Card Select"),
+        "Map" => T("路线", "Map"),
+        "Event" => T("事件", "Event"),
+        "Treasure" => T("宝箱房", "Treasure"),
+        "Shop" => T("商店", "Shop"),
+        "Reward" => T("奖励", "Reward"),
+        "CardReward" => T("选卡奖励", "Card Reward"),
+        _ => T("记录缺口", "Gap")
     };
 
     internal static string Card(JsonElement card)
@@ -51,28 +96,74 @@ internal static class StepFormatter
         return Loc("cards", key + ".title", key) + (level.Length > 0 && level != "0" ? "+" + level : "");
     }
 
+    private static (string Title, string Desc) ResolveEventOption(string label)
+    {
+        int pageIdx = label.IndexOf(".pages.", StringComparison.Ordinal);
+        int optIdx = label.IndexOf(".options.", StringComparison.Ordinal);
+        string? eventId = pageIdx > 0 ? label[..pageIdx] : null;
+        string? optId = optIdx > 0 ? label[(optIdx + ".options.".Length)..] : null;
+        var ev = eventId != null ? FindEvent(eventId) : null;
+
+        // 1. Try events / ancients localization tables directly with EventModel DynamicVars
+        foreach (string table in new[] { "events", "ancients" })
+        {
+            var title = FormatLoc(table, label + ".title", ev);
+            if (!string.IsNullOrEmpty(title))
+            {
+                var desc = FormatLoc(table, label + ".description", ev) ?? "";
+                return (title, desc);
+            }
+        }
+
+        // 2. Ancient blessings (e.g. NEOW.pages.INITIAL.options.CURSED_PEARL) often reference a relic/card/potion ID
+        if (!string.IsNullOrEmpty(optId))
+        {
+            var relic = FindRelic(optId);
+            if (relic != null)
+            {
+                var title = FormatLoc("relics", optId + ".title", ev, relic) ?? optId;
+                var desc = FormatLoc("relics", optId + ".description", ev, relic) ?? "";
+                return (title, desc);
+            }
+            foreach (string table in new[] { "relics", "cards", "potions", "events", "ancients" })
+            {
+                var title = FormatLoc(table, optId + ".title", ev);
+                if (!string.IsNullOrEmpty(title))
+                {
+                    var desc = FormatLoc(table, optId + ".description", ev) ?? "";
+                    return (title, desc);
+                }
+            }
+        }
+
+        return (label, "");
+    }
+
     internal static string ItemName(string id)
     {
         if (string.IsNullOrEmpty(id)) return "";
+        if (id.Contains(".options.", StringComparison.Ordinal))
+            return ResolveEventOption(id).Title;
+
         string mapped = id switch
         {
-            "MerchantCardRemovalEntry" => "删牌",
-            "GoldReward" => "金币奖励",
-            "CardReward" => "卡牌奖励",
-            "PotionReward" => "药水奖励",
-            "RelicReward" => "遗物奖励",
-            "SpecialCardReward" => "特殊卡牌奖励",
-            "HEAL" => "休息回复",
-            "SMITH" => "锻造升级",
-            "DIG" => "挖掘遗物",
-            "LIFT" => "举重",
-            "TOKE" => "移除卡牌",
-            "RECALL" => "回忆",
+            "MerchantCardRemovalEntry" => T("删牌", "Remove Card"),
+            "GoldReward" => T("金币奖励", "Gold Reward"),
+            "CardReward" => T("卡牌奖励", "Card Reward"),
+            "PotionReward" => T("药水奖励", "Potion Reward"),
+            "RelicReward" => T("遗物奖励", "Relic Reward"),
+            "SpecialCardReward" => T("特殊卡牌奖励", "Special Card Reward"),
+            "HEAL" => T("休息回复", "Rest"),
+            "SMITH" => T("锻造升级", "Smith"),
+            "DIG" => T("挖掘遗物", "Dig"),
+            "LIFT" => T("举重", "Lift"),
+            "TOKE" => T("移除卡牌", "Toke"),
+            "RECALL" => T("回忆", "Recall"),
             _ => ""
         };
         if (mapped.Length > 0) return mapped;
-        foreach (string table in new[] { "cards", "relics", "potions", "events" })
-            if (LocString.GetIfExists(table, id + ".title") is { } loc) return loc.GetRawText();
+        foreach (string table in new[] { "cards", "relics", "potions", "events", "ancients" })
+            if (FormatLoc(table, id + ".title") is { Length: > 0 } text) return text;
         return id;
     }
 
@@ -80,26 +171,26 @@ internal static class StepFormatter
     {
         var rows = Items(Get(s, "rows"));
         if (index.ValueKind != JsonValueKind.Number || !index.TryGetInt32(out var n) || (uint)n >= rows.Length)
-            return "缺少对照";
+            return T("缺少对照", "N/A");
         var row = rows[n];
         string verb = Get(row, "verb").ToString() switch
         {
-            "1" => "结束回合",
-            "3" => "出牌",
-            "4" => "使用药水",
-            "5" => "丢弃药水",
-            "6" => "前往",
-            "7" => "选牌",
-            "10" => "跳过",
-            "11" => "选择",
-            "12" => "领取",
-            "13" => "继续",
-            "14" => "开箱",
-            _ => "操作"
+            "1" => T("结束回合", "End Turn"),
+            "3" => T("出牌", "Play"),
+            "4" => T("使用药水", "Use Potion"),
+            "5" => T("丢弃药水", "Discard Potion"),
+            "6" => T("前往", "Go to"),
+            "7" => T("选牌", "Select"),
+            "10" => T("跳过", "Skip"),
+            "11" => T("选择", "Choose"),
+            "12" => T("领取", "Claim"),
+            "13" => T("继续", "Proceed"),
+            "14" => T("开箱", "Open Chest"),
+            _ => T("操作", "Action")
         };
         string name = Get(row, "label").ToString();
         if (Get(row, "verb").ToString() == "13")
-            return Get(s, "kind").ToString() == "Shop" ? "离开商店" : "继续";
+            return Get(s, "kind").ToString() == "Shop" ? T("离开商店", "Leave Shop") : T("继续", "Proceed");
         if (Get(row, "kind").ToString() == "PotionSlot")
         {
             if (Get(s, "shopSnapshot", "belt", Get(row, "source").ToString()) is { ValueKind: JsonValueKind.String } potionName)
@@ -112,19 +203,19 @@ internal static class StepFormatter
         int slot = Array.FindIndex(hand, c => Get(row, "instance").ValueKind == JsonValueKind.Number &&
             Get(row, "instance").ToString() == Get(c, "instance").ToString());
         if (slot >= 0)
-            name = Card(hand[slot]) + $"（手牌 {slot + 1}）";
+            name = Card(hand[slot]) + T($"（手牌 {slot + 1}）", $" (Hand {slot + 1})");
         else
         {
             if (name.Length == 0)
                 name = Get(Items(Get(s, "candidates")).FirstOrDefault(c => Get(c, "row").ToString() == n.ToString()), "card").ToString();
             if (name.Length == 0 && Get(row, "kind").ToString() == "PotionSlot" && Get(row, "source").TryGetInt32(out int potion))
-                name = $"药水槽 {potion + 1}";
+                name = T($"药水槽 {potion + 1}", $"Potion Slot {potion + 1}");
             else if (name.Length > 0)
                 name = ItemName(name);
         }
 
         if (Get(s, "kind").ToString() == "Shop" && Get(row, "price").ValueKind == JsonValueKind.Number)
-            return $"购买 {name}（{Get(row, "price")} 金）";
+            return T($"购买 {name}（{Get(row, "price")} 金）", $"Buy {name} ({Get(row, "price")}g)");
 
         string target = Get(row, "targetId").ToString();
         if (target.Length > 0)
@@ -145,20 +236,20 @@ internal static class StepFormatter
             var hits = Get(intent, "hits");
             string d = dmg.ValueKind == JsonValueKind.Number ? dmg.ToString() : "?";
             int h = hits.ValueKind == JsonValueKind.Number && hits.TryGetInt32(out int v) ? v : 1;
-            return h > 1 ? $"攻击 {d}×{h}" : $"攻击 {d}";
+            return h > 1 ? T($"攻击 {d}×{h}", $"Attack {d}×{h}") : T($"攻击 {d}", $"Attack {d}");
         }
         return kind switch
         {
-            "Defend" => "格挡",
-            "Buff" => "增益",
-            "Debuff" => "减益",
-            "Status" => "塞入状态牌",
-            "Sleep" or "Stun" => "眩晕/休眠",
-            "Escape" => "逃跑",
-            "Summon" => "召唤",
-            "Heal" => "治疗",
-            "Unknown" => "未知意图",
-            _ => kind.Length > 0 ? kind : "意图"
+            "Defend" => T("格挡", "Block"),
+            "Buff" => T("增益", "Buff"),
+            "Debuff" => T("减益", "Debuff"),
+            "Status" => T("状态牌", "Status"),
+            "Sleep" or "Stun" => T("眩晕/休眠", "Stunned"),
+            "Escape" => T("逃跑", "Escape"),
+            "Summon" => T("召唤", "Summon"),
+            "Heal" => T("治疗", "Heal"),
+            "Unknown" => T("未知意图", "Unknown"),
+            _ => kind.Length > 0 ? kind : T("意图", "Intent")
         };
     }
 
@@ -169,12 +260,6 @@ internal static class StepFormatter
     internal static bool IsAgreement(JsonElement s) =>
         Get(s, "status").ToString() == "analyzed" &&
         Get(s, "agreesWithFirst").ValueKind == JsonValueKind.True;
-
-    internal static string StripMarkup(string text)
-    {
-        if (string.IsNullOrEmpty(text)) return "";
-        return System.Text.RegularExpressions.Regex.Replace(text, @"\[/?[a-zA-Z0-9_=#]+\]", "").Trim();
-    }
 
     internal static (string EventTitle, string PageDesc, (int RowIndex, string Title, string Desc)[] Options)? ExtractEventInfo(JsonElement s)
     {
@@ -195,13 +280,22 @@ internal static class StepFormatter
             if (optIdx > 0 && pagePrefix == null)
                 pagePrefix = label[..optIdx];
 
-            string optTitle = StripMarkup(Loc("events", label + ".title", ItemName(label)));
-            string optDesc = StripMarkup(Loc("events", label + ".description", ""));
+            var (optTitle, optDesc) = ResolveEventOption(label);
             options.Add((i, optTitle, optDesc));
         }
         if (options.Count == 0) return null;
-        string eventTitle = eventId != null ? StripMarkup(Loc("events", eventId + ".title", eventId)) : "事件";
-        string pageDesc = pagePrefix != null ? StripMarkup(Loc("events", pagePrefix + ".description", "")) : "";
+
+        var ev = eventId != null ? FindEvent(eventId) : null;
+        string eventTitle = eventId != null
+            ? FormatLoc("events", eventId + ".title", ev)
+                ?? FormatLoc("ancients", eventId + ".title", ev)
+                ?? eventId
+            : T("事件", "Event");
+        string pageDesc = pagePrefix != null
+            ? FormatLoc("events", pagePrefix + ".description", ev)
+                ?? FormatLoc("ancients", pagePrefix + ".description", ev)
+                ?? ""
+            : "";
         return (eventTitle, pageDesc, options.ToArray());
     }
 
@@ -214,14 +308,20 @@ internal static class StepFormatter
             string room = Get(s, "publicView", "room").ToString();
             string prior = i > 0 && Get(steps[i - 1], "floor").ToString() == Get(s, "floor").ToString() &&
                 Get(steps[i - 1], "segment").ToString() == Get(s, "segment").ToString() ? phases[i - 1] : "";
+            string combatPhase = T("战斗过程", "Combat");
+            string postReward = T("战后奖励", "Post-Combat");
+            string roomReward = T("房间奖励", "Rewards");
+            string shopPhase = T("商店", "Shop");
+            string eventPhase = T("事件", "Event");
+            string restPhase = T("火堆", "Rest");
             phases[i] = Get(s, "kind").ToString() switch
             {
-                "Map" => "路线选择",
-                "Shop" => "商店",
-                "Combat" => "战斗过程",
-                "Reward" or "CardReward" => room is "Monster" or "Elite" or "Boss" || prior is "战斗过程" or "战后奖励" ? "战后奖励" : "房间奖励",
-                "CardSelect" when prior is "战斗过程" or "战后奖励" or "商店" or "事件" or "火堆" or "房间奖励" => prior,
-                "CardSelect" => room switch { "Shop" => "商店", "Event" => "事件", "RestSite" => "火堆", _ => "选牌" },
+                "Map" => T("路线选择", "Map"),
+                "Shop" => shopPhase,
+                "Combat" => combatPhase,
+                "Reward" or "CardReward" => room is "Monster" or "Elite" or "Boss" || prior == combatPhase || prior == postReward ? postReward : roomReward,
+                "CardSelect" when prior == combatPhase || prior == postReward || prior == shopPhase || prior == eventPhase || prior == restPhase || prior == roomReward => prior,
+                "CardSelect" => room switch { "Shop" => shopPhase, "Event" => eventPhase, "RestSite" => restPhase, _ => T("选牌", "Card Select") },
                 _ => Kind(s)
             };
         }

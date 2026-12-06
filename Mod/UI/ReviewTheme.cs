@@ -214,7 +214,7 @@ internal static class ReviewTheme
             titleBox.AddChild(subLabel);
         }
 
-        var closeBtn = new Button { Text = "✕ 关闭", CustomMinimumSize = new Vector2(82, 32) };
+        var closeBtn = new Button { Text = ReviewI18n.T("✕ 关闭", "✕ Close"), CustomMinimumSize = new Vector2(88, 32) };
         closeBtn.Pressed += Close;
         headerRow.AddChild(closeBtn);
 
@@ -293,8 +293,8 @@ internal static class ReviewTheme
         var nameLbl = MakeLabel(text, 14, isRecommended || isPlayer ? Cream : Muted, wrap: true);
         top.AddChild(nameLbl);
 
-        if (isRecommended) top.AddChild(MakePill("模型首选", ModelPurple, 11));
-        if (isPlayer) top.AddChild(MakePill("我的选择", PlayerBlue, 11));
+        if (isRecommended) top.AddChild(MakePill(ReviewI18n.T("模型首选", "Model Top"), ModelPurple, 11));
+        if (isPlayer) top.AddChild(MakePill(ReviewI18n.T("我的选择", "Mine"), PlayerBlue, 11));
 
         var pctLbl = MakeLabel($"{probability:P1}", 14, accent);
         pctLbl.HorizontalAlignment = HorizontalAlignment.Right;
