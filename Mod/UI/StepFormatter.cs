@@ -253,13 +253,83 @@ internal static class StepFormatter
         };
     }
 
+    internal static bool IsIdenticalCardChoice(JsonElement s)
+    {
+        if (Get(s, "equivalentChoice").ToString() == "identical_card") return true;
+        if (Get(s, "kind").ToString() != "Combat" || Get(s, "status").ToString() != "analyzed" ||
+            Get(s, "agreesWithFirst").ValueKind != JsonValueKind.False)
+            return false;
+        var actual = Get(s, "actual");
+        var actualRows = Items(Get(actual, "rows"));
+        if (Get(actual, "status").ToString() != "confirmed" || actualRows.Length != 1) return false;
+        var rows = Items(Get(s, "rows"));
+        if (!actualRows[0].TryGetInt32(out int aIdx) || !Get(s, "recommendedRow").TryGetInt32(out int rIdx)) return false;
+        if ((uint)aIdx >= rows.Length || (uint)rIdx >= rows.Length) return false;
+        var aRow = rows[aIdx];
+        var rRow = rows[rIdx];
+        if (Get(aRow, "verb").ToString() != "3" || Get(rRow, "verb").ToString() != "3") return false;
+        if (Get(aRow, "targetId").ToString() != Get(rRow, "targetId").ToString()) return false;
+        var hand = Items(Get(s, "publicView", "hand"));
+        var aCard = hand.FirstOrDefault(c => Get(c, "instance").ToString() == Get(aRow, "instance").ToString());
+        var rCard = hand.FirstOrDefault(c => Get(c, "instance").ToString() == Get(rRow, "instance").ToString());
+        return aCard.ValueKind == JsonValueKind.Object && rCard.ValueKind == JsonValueKind.Object &&
+            Get(aCard, "card").ToString() == Get(rCard, "card").ToString() &&
+            Get(aCard, "level").ToString() == Get(rCard, "level").ToString();
+    }
+
+    internal static int FindPlayedLaterInTurn(JsonElement[] steps, int index)
+    {
+        var s = steps[index];
+        if (Get(s, "playedLaterAtStep") is { ValueKind: JsonValueKind.Number } saved && saved.TryGetInt32(out int stepNum))
+            return stepNum;
+        if (!IsDisagreement(s) || Get(s, "kind").ToString() != "Combat") return -1;
+        var rows = Items(Get(s, "rows"));
+        if (!Get(s, "recommendedRow").TryGetInt32(out int rIdx) || (uint)rIdx >= rows.Length) return -1;
+        var rRow = rows[rIdx];
+        if (Get(rRow, "verb").ToString() != "3") return -1;
+        string rInst = Get(rRow, "instance").ToString();
+        string rTarget = Get(rRow, "targetId").ToString();
+        var rCard = Items(Get(s, "publicView", "hand")).FirstOrDefault(c => Get(c, "instance").ToString() == rInst);
+
+        string seg = Get(s, "segment").ToString();
+        string combat = Get(s, "combat").ToString();
+        string turn = Get(s, "turn").ToString();
+        for (int j = index + 1; j < steps.Length; j++)
+        {
+            var nj = steps[j];
+            if (Get(nj, "segment").ToString() != seg || Get(nj, "combat").ToString() != combat || Get(nj, "turn").ToString() != turn)
+                break;
+            if (Get(nj, "kind").ToString() != "Combat") continue;
+            var na = Get(nj, "actual");
+            var naRows = Items(Get(na, "rows"));
+            if (Get(na, "status").ToString() != "confirmed" || naRows.Length != 1 || !naRows[0].TryGetInt32(out int ni))
+                continue;
+            var nrows = Items(Get(nj, "rows"));
+            if ((uint)ni >= nrows.Length) continue;
+            var nr = nrows[ni];
+            if (Get(nr, "verb").ToString() != "3" || Get(nr, "targetId").ToString() != rTarget) continue;
+            string nInst = Get(nr, "instance").ToString();
+            if (nInst == rInst) return j + 1;
+            if (rCard.ValueKind == JsonValueKind.Object)
+            {
+                var nCard = Items(Get(nj, "publicView", "hand")).FirstOrDefault(c => Get(c, "instance").ToString() == nInst);
+                if (nCard.ValueKind == JsonValueKind.Object &&
+                    Get(nCard, "card").ToString() == Get(rCard, "card").ToString() &&
+                    Get(nCard, "level").ToString() == Get(rCard, "level").ToString())
+                    return j + 1;
+            }
+        }
+        return -1;
+    }
+
     internal static bool IsDisagreement(JsonElement s) =>
         Get(s, "status").ToString() == "analyzed" &&
-        Get(s, "agreesWithFirst").ValueKind == JsonValueKind.False;
+        Get(s, "agreesWithFirst").ValueKind == JsonValueKind.False &&
+        !IsIdenticalCardChoice(s);
 
     internal static bool IsAgreement(JsonElement s) =>
         Get(s, "status").ToString() == "analyzed" &&
-        Get(s, "agreesWithFirst").ValueKind == JsonValueKind.True;
+        (Get(s, "agreesWithFirst").ValueKind == JsonValueKind.True || IsIdenticalCardChoice(s));
 
     internal static (string EventTitle, string PageDesc, (int RowIndex, string Title, string Desc)[] Options)? ExtractEventInfo(JsonElement s)
     {

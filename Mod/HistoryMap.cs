@@ -248,7 +248,7 @@ internal static class HistoryMap
 
                 plot.DrawTextureRect(topTex, new Rect2((w - topW) * 0.5f, 0, topW, topH), false);
                 if (midH > 0)
-                    plot.DrawTextureRect(midTex, new Rect2((w - midW) * 0.5f, topH, midW, midH), true);
+                    plot.DrawTextureRect(midTex, new Rect2((w - midW) * 0.5f, topH, midW, midH), false);
                 plot.DrawTextureRect(botTex, new Rect2((w - botW) * 0.5f, topH + midH, botW, botH), false);
             }
             else

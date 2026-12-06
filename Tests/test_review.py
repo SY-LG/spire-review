@@ -228,6 +228,49 @@ class OfflineReviewTest(unittest.TestCase):
         self.assertEqual(play["actual"]["status"], "card_or_target_mismatch")
         self.assertEqual(choice["actual"]["status"], "missing_or_ambiguous_result")
 
+    def test_combat_equivalence_identical_and_reordered(self):
+        from review import annotate_combat_equivalence
+        steps = [
+            {
+                "kind": "Combat", "segment": "s1", "combat": 1, "turn": 1, "status": "analyzed",
+                "agreesWithFirst": False, "recommendedRow": 1,
+                "actual": {"status": "confirmed", "rows": [0]},
+                "rows": [
+                    {"verb": 3, "instance": 10, "targetId": 1},
+                    {"verb": 3, "instance": 11, "targetId": 1},
+                ],
+                "publicView": {"hand": [
+                    {"instance": 10, "card": "STRIKE_IRONCLAD", "level": 0},
+                    {"instance": 11, "card": "STRIKE_IRONCLAD", "level": 0},
+                ]},
+            },
+            {
+                "kind": "Combat", "segment": "s1", "combat": 1, "turn": 2, "status": "analyzed",
+                "agreesWithFirst": False, "recommendedRow": 1,
+                "actual": {"status": "confirmed", "rows": [0]},
+                "rows": [
+                    {"verb": 3, "instance": 20, "targetId": 1},
+                    {"verb": 3, "instance": 21, "targetId": None},
+                ],
+                "publicView": {"hand": [
+                    {"instance": 20, "card": "STRIKE_IRONCLAD", "level": 0},
+                    {"instance": 21, "card": "DEFEND_IRONCLAD", "level": 0},
+                ]},
+            },
+            {
+                "kind": "Combat", "segment": "s1", "combat": 1, "turn": 2, "status": "analyzed",
+                "agreesWithFirst": True, "recommendedRow": 0,
+                "actual": {"status": "confirmed", "rows": [0]},
+                "rows": [{"verb": 3, "instance": 21, "targetId": None}],
+                "publicView": {"hand": [{"instance": 21, "card": "DEFEND_IRONCLAD", "level": 0}]},
+            },
+        ]
+        annotate_combat_equivalence(steps)
+        self.assertEqual(steps[0].get("equivalentChoice"), "identical_card")
+        self.assertEqual(steps[1].get("equivalentChoice"), "same_turn_reordered")
+        self.assertEqual(steps[1].get("playedLaterAtStep"), 3)
+        self.assertNotIn("equivalentChoice", steps[2])
+
 
 if __name__ == "__main__":
     unittest.main()

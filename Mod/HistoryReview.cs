@@ -346,7 +346,7 @@ internal sealed class HistoryReader(Node screen, NButton button, string journal,
             mapButton.Disabled = nodes.ValueKind != JsonValueKind.Array || nodes.GetArrayLength() == 0;
             mapButton.Text = mapButton.Disabled ? "无地图快照" : "查看当时地图";
 
-            RenderStepDetail(s, leftCol, rightCol);
+            RenderStepDetail(steps, i, leftCol, rightCol);
         }
 
         shopButton.Pressed += () =>
@@ -389,8 +389,9 @@ internal sealed class HistoryReader(Node screen, NButton button, string journal,
         Select(0);
     }
 
-    private static void RenderStepDetail(JsonElement s, VBoxContainer leftCol, VBoxContainer rightCol)
+    private static void RenderStepDetail(JsonElement[] allSteps, int stepIndex, VBoxContainer leftCol, VBoxContainer rightCol)
     {
+        var s = allSteps[stepIndex];
         ClearChildren(leftCol);
         ClearChildren(rightCol);
 
@@ -569,12 +570,19 @@ internal sealed class HistoryReader(Node screen, NButton button, string journal,
             return;
         }
 
-        if (IsAgreement(s))
-            rightHead.AddChild(ReviewTheme.MakePill("与模型一致", ReviewTheme.AgreeGreen, 12));
+        if (IsIdenticalCardChoice(s))
+            rightHead.AddChild(ReviewTheme.MakePill(ReviewI18n.T("等价牌一致", "Equivalent Card"), ReviewTheme.AgreeGreen, 12));
+        else if (IsAgreement(s))
+            rightHead.AddChild(ReviewTheme.MakePill(ReviewI18n.T("与模型一致", "Agreed"), ReviewTheme.AgreeGreen, 12));
         else if (IsDisagreement(s))
-            rightHead.AddChild(ReviewTheme.MakePill("存在分歧", ReviewTheme.DisagreeRed, 12));
+        {
+            rightHead.AddChild(ReviewTheme.MakePill(ReviewI18n.T("存在分歧", "Diff"), ReviewTheme.DisagreeRed, 12));
+            int later = FindPlayedLaterInTurn(allSteps, stepIndex);
+            if (later > 0)
+                rightHead.AddChild(ReviewTheme.MakePill(ReviewI18n.T($"同回合第 #{later} 步已打出", $"Played at #{later}"), ReviewTheme.EnergyOrange, 12));
+        }
         else if (Get(s, "status").ToString() == "unavailable")
-            rightHead.AddChild(ReviewTheme.MakePill("分析不可用", ReviewTheme.EnergyOrange, 12));
+            rightHead.AddChild(ReviewTheme.MakePill(ReviewI18n.T("分析不可用", "Unavailable"), ReviewTheme.EnergyOrange, 12));
 
         var chosen = actualRows.Select(row => ActionText(s, row)).ToArray();
         string mineText = chosen.Length > 0

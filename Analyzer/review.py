@@ -501,10 +501,60 @@ def analyze(events, engine=None, *, shop_branches=False):
         except (ValueError, KeyError, TypeError, RuntimeError, AssertionError, IndexError) as exc:
             step.update(status="unavailable", reason=str(exc) or type(exc).__name__)
             group = None
+    annotate_combat_equivalence(steps)
     outcome = next(((e.get("data") or {}).get("isVictory") for e in reversed(events) if e["kind"] == "run_ended"), None)
     return {"outcome": outcome, "modeName": header.get("mode"), "ascension": header.get("ascension"), "analyzer": VERSION, "encoderBaseline": BASELINE, "runId": header.get("runId"), "character": header.get("character"),
             "scope": "recorded_decisions", "decisionCount": sum(s.get("step") is not None for s in steps),
             "steps": steps}
+
+
+def annotate_combat_equivalence(steps):
+    """Tag identical-card choices and same-turn reordered plays without altering model rankings."""
+    for i, s in enumerate(steps):
+        if s.get("kind") != "Combat" or s.get("status") != "analyzed" or s.get("agreesWithFirst") is not False:
+            continue
+        actual = s.get("actual") or {}
+        if actual.get("status") != "confirmed" or len(actual.get("rows", [])) != 1:
+            continue
+        rows = s.get("rows") or []
+        a_idx = actual["rows"][0]
+        r_idx = s.get("recommendedRow")
+        if r_idx is None or not (0 <= a_idx < len(rows)) or not (0 <= r_idx < len(rows)):
+            continue
+        a_row, r_row = rows[a_idx], rows[r_idx]
+        if a_row.get("verb") != 3 or r_row.get("verb") != 3:
+            continue
+        hand = {c.get("instance"): (c.get("card"), c.get("level", 0))
+                for c in (s.get("publicView") or {}).get("hand", []) if c.get("instance") is not None}
+        a_card = hand.get(a_row.get("instance"))
+        r_card = hand.get(r_row.get("instance"))
+        if a_card is not None and a_card == r_card and a_row.get("targetId") == r_row.get("targetId"):
+            s["equivalentChoice"] = "identical_card"
+            continue
+        for j in range(i + 1, len(steps)):
+            nj = steps[j]
+            if (nj.get("segment") != s.get("segment") or nj.get("combat") != s.get("combat")
+                    or nj.get("turn") != s.get("turn")):
+                break
+            if nj.get("kind") != "Combat":
+                continue
+            na = nj.get("actual") or {}
+            if na.get("status") != "confirmed" or len(na.get("rows", [])) != 1:
+                continue
+            nrows = nj.get("rows") or []
+            ni = na["rows"][0]
+            if not (0 <= ni < len(nrows)):
+                continue
+            nr = nrows[ni]
+            if nr.get("verb") != 3 or nr.get("targetId") != r_row.get("targetId"):
+                continue
+            nhand = {c.get("instance"): (c.get("card"), c.get("level", 0))
+                     for c in (nj.get("publicView") or {}).get("hand", []) if c.get("instance") is not None}
+            if (nr.get("instance") == r_row.get("instance")
+                    or (r_card is not None and nhand.get(nr.get("instance")) == r_card)):
+                s["equivalentChoice"] = "same_turn_reordered"
+                s["playedLaterAtStep"] = j + 1
+                break
 
 
 def supports_model_run(header):
