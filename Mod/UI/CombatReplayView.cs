@@ -260,7 +260,7 @@ internal static class CombatReplayView
                 {
                     var aliveEnemies = Items(Get(endState, "enemies"))
                         .Where(e => Get(e, "alive").ValueKind != JsonValueKind.False && Get(e, "hp").GetInt32() > 0)
-                        .Select(e => $"{Loc("monsters", Get(e, "model") + ".name", Get(e, "model").ToString())} {Get(e, "hp")}HP")
+                        .Select(e => $"{MonsterName(Get(e, "model").ToString())} {Get(e, "hp")}HP")
                         .ToArray();
                     string eText = aliveEnemies.Length > 0 ? " · " + string.Join(", ", aliveEnemies) : "";
                     mCol.AddChild(ReviewTheme.MakeLabel(
@@ -288,14 +288,14 @@ internal static class CombatReplayView
             string lvl = Get(act, "level").ToString();
             if (lvl.Length > 0 && lvl != "0") card += "+" + lvl;
             string tm = Get(act, "targetModel").ToString();
-            string target = tm.Length > 0 ? " → " + Loc("monsters", tm + ".name", tm) : "";
+            string target = tm.Length > 0 ? " → " + MonsterName(tm) : "";
             return card + target;
         }
         if (verb == 4)
         {
             string pot = Loc("potions", Get(act, "potion") + ".title", Get(act, "potion").ToString());
             string tm = Get(act, "targetModel").ToString();
-            string target = tm.Length > 0 ? " → " + Loc("monsters", tm + ".name", tm) : "";
+            string target = tm.Length > 0 ? " → " + MonsterName(tm) : "";
             return T("用药 ", "Use ") + pot + target;
         }
         if (verb == 5)

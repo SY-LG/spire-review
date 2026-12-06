@@ -9,6 +9,8 @@ namespace SpireReview;
 internal static class StepFormatter
 {
     private static readonly Regex MarkupRegex = new(@"\[/?[a-zA-Z0-9_=#]+\]", RegexOptions.Compiled);
+    private static readonly Regex ImgTagRegex = new(@"\[img[^\]]*\](.*?)\[/img\]", RegexOptions.Compiled | RegexOptions.IgnoreCase);
+    private static readonly Regex ResPathRegex = new(@"res://[^\s，。、；！？,\.]+\.png", RegexOptions.Compiled | RegexOptions.IgnoreCase);
 
     internal static JsonElement Get(JsonElement value, params string[] keys)
     {
@@ -20,8 +22,20 @@ internal static class StepFormatter
     internal static JsonElement[] Items(JsonElement value) =>
         value.ValueKind == JsonValueKind.Array ? value.EnumerateArray().ToArray() : [];
 
-    internal static string StripMarkup(string text) =>
-        string.IsNullOrEmpty(text) ? "" : MarkupRegex.Replace(text, "").Trim();
+    private static string ReplaceIconPath(string path)
+    {
+        if (path.Contains("energy_icon", StringComparison.OrdinalIgnoreCase)) return T("[能量]", "[E]");
+        if (path.Contains("star_icon", StringComparison.OrdinalIgnoreCase)) return "★";
+        return "";
+    }
+
+    internal static string StripMarkup(string text)
+    {
+        if (string.IsNullOrEmpty(text)) return "";
+        text = ImgTagRegex.Replace(text, m => ReplaceIconPath(m.Groups[1].Value));
+        text = ResPathRegex.Replace(text, m => ReplaceIconPath(m.Value));
+        return MarkupRegex.Replace(text, "").Trim();
+    }
 
     internal static string Loc(string table, string key, string fallback)
     {
@@ -61,6 +75,22 @@ internal static class StepFormatter
     {
         try { return ModelDb.AllRelics.FirstOrDefault(r => r.Id.Entry == relicId); }
         catch { return null; }
+    }
+
+    internal static string MonsterName(string modelId)
+    {
+        if (string.IsNullOrEmpty(modelId)) return "";
+        try
+        {
+            var monster = ModelDb.Monsters.FirstOrDefault(m => m.Id.Entry == modelId);
+            if (monster != null)
+            {
+                string title = StripMarkup(monster.Title.GetFormattedText());
+                if (title.Length > 0) return title;
+            }
+        }
+        catch { }
+        return Loc("monsters", modelId + ".name", modelId);
     }
 
     internal static string CharacterName(string id) =>
@@ -222,7 +252,7 @@ internal static class StepFormatter
         {
             var enemy = Items(Get(s, "publicView", "enemies")).FirstOrDefault(e => Get(e, "target").ToString() == target);
             var model = Get(enemy, "model").ToString();
-            target = " → " + Loc("monsters", model + ".name", model) + " #" + target;
+            target = " → " + MonsterName(model) + " #" + target;
         }
         return (verb + " " + name).TrimEnd() + target;
     }

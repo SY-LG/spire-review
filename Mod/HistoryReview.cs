@@ -472,7 +472,7 @@ internal sealed class HistoryReader(Node screen, NButton button, string journal,
             foreach (var enemy in enemies)
             {
                 string model = Get(enemy, "model").ToString();
-                string name = Loc("monsters", model + ".name", model);
+                string name = MonsterName(model);
                 var eCard = ReviewTheme.MakeCard(ReviewTheme.CardInnerBg, ReviewTheme.CardBorder, padH: 10, padV: 6);
                 var eRow = new HBoxContainer();
                 eRow.AddThemeConstantOverride("separation", 8);
@@ -614,9 +614,15 @@ internal sealed class HistoryReader(Node screen, NButton button, string journal,
             rightHead.AddChild(ReviewTheme.MakePill(ReviewI18n.T("分析不可用", "Unavailable"), ReviewTheme.EnergyOrange, 12));
 
         var chosen = actualRows.Select(row => ActionText(s, row)).ToArray();
+        string actualStatus = Get(actual, "status").ToString();
         string mineText = chosen.Length > 0
             ? string.Join("、", chosen)
-            : Get(actual, "status").ToString() == "confirmed_selection" ? "空选" : "未确认";
+            : actualStatus switch
+            {
+                "confirmed_selection" => ReviewI18n.T("空选", "None"),
+                "room_declined" or "rejected_cancelled_or_faulted" => ReviewI18n.T("已取消", "Canceled"),
+                _ => ReviewI18n.T("未确认", "Unconfirmed")
+            };
         string recText = ActionText(s, best);
 
         var compareCard = ReviewTheme.MakeCard(ReviewTheme.CardInnerBg, ReviewTheme.CardBorder, padH: 12, padV: 10);

@@ -161,7 +161,14 @@ def run_takeover(mcr_path: Path, model_path: Path, game_dir: Path, dotnet: str, 
             userdir = tmp / "roaming" / tmp.name
             settings = userdir / "default" / "1" / "settings.save"
             settings.parent.mkdir(parents=True)
-            settings.write_text(json.dumps({"schema_version": 8, "mod_settings": {"mods_enabled": True}}), encoding="utf-8")
+            settings.write_text(json.dumps({
+                "schema_version": 8,
+                "mod_settings": {"mods_enabled": True},
+                "volume_master": 0.0,
+                "volume_sfx": 0.0,
+                "volume_bgm": 0.0,
+                "volume_ambience": 0.0,
+            }), encoding="utf-8")
             (game_copy / "override.cfg").write_text(
                 f'[application]\nconfig/use_custom_user_dir=true\nconfig/custom_user_dir_name="{tmp.name}"\n',
                 encoding="utf-8",
@@ -182,6 +189,7 @@ def run_takeover(mcr_path: Path, model_path: Path, game_dir: Path, dotnet: str, 
             command = [
                 str(game_copy / "SlayTheSpire2.exe"),
                 "--headless",
+                "--audio-driver", "Dummy",
                 "--force-steam=off",
                 "--path", str(game_copy),
                 "--log-file", str(log_path),

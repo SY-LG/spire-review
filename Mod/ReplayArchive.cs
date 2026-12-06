@@ -13,13 +13,14 @@ public static partial class Recorder
     {
         static void Postfix(string filePath, bool stopRecording)
         {
-            if (!stopRecording || writer == null || string.IsNullOrEmpty(currentRunId) || string.IsNullOrEmpty(currentReviewDir))
+            if (string.IsNullOrEmpty(currentRunId) || string.IsNullOrEmpty(currentReviewDir))
                 return;
             try
             {
                 string source = ProjectSettings.GlobalizePath(filePath);
                 if (!File.Exists(source)) return;
                 int floor = RunManager.Instance.DebugOnlyGetState()?.TotalFloor ?? 0;
+                if (floor <= 0) return;
                 string destDir = Path.Combine(currentReviewDir, "replays", currentRunId);
                 Directory.CreateDirectory(destDir);
                 string dest = Path.Combine(destDir, $"floor{floor}-combat{combat}.mcr");

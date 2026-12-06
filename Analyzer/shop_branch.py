@@ -29,99 +29,33 @@ class Unsupported(ValueError):
     pass
 
 
-# Verified v114 relics without shop, gold, potion or deck-acquisition triggers.
-PASSIVE = {
-    "BOUND_PHYLACTERY",
-    "CURSED_PEARL",
-    "CHOSEN_CHEESE",
-    "RINGING_TRIANGLE",
-    "CENTENNIAL_PUZZLE",
-    "FUNERARY_MASK",
-    "BURNING_BLOOD",
-    "CRACKED_CORE",
-    "RING_OF_THE_SNAKE",
+# Verified v114 relics that trigger on card/gold/potion/merchant hooks while owned in a shop.
+SHOP_ACTIVE_RELICS = {
+    "BOWLER_HAT",
+    "DRAGON_FRUIT",
+    "FROZEN_EGG",
+    "GHOST_SEED",
+    "LUCKY_FYSH",
+    "MEMBERSHIP_CARD",
+    "MOLTEN_EGG",
+    "TOXIC_EGG",
 }
-PASSIVE.update(
-    {
-        "AMETHYST_AUBERGINE",
-        "BAG_OF_MARBLES",
-        "BAG_OF_PREPARATION",
-        "BLOOD_VIAL",
-        "BRONZE_SCALES",
-        "CANDELABRA",
-        "FAKE_ANCHOR",
-        "FAKE_HAPPY_FLOWER",
-        "FAKE_MANGO",
-        "FUR_COAT",
-        "GOLDEN_PEARL",
-        "GOLD_PLATED_CABLES",
-        "GORGET",
-        "HAPPY_FLOWER",
-        "HORN_CLEAT",
-        "JUZU_BRACELET",
-        "LANTERN",
-        "LARGE_CAPSULE",
-        "LETTER_OPENER",
-        "MANGO",
-        "MEAL_TICKET",
-        "MINIATURE_CANNON",
-        "NEOWS_BONES",
-        "NUTRITIOUS_SOUP",
-        "PAELS_CLAW",
-        "PANTOGRAPH",
-        "PEAR",
-        "PEN_NIB",
-        "PERMAFROST",
-        "PRECISE_SCISSORS",
-        "RAINBOW_RING",
-        "RAZOR_TOOTH",
-        "RED_MASK",
-        "REGAL_PILLOW",
-        "RIPPLE_BASIN",
-        "RUNIC_PYRAMID",
-        "SHOVEL",
-        "SILKEN_TRESS",
-        "STONE_HUMIDIFIER",
-        "STRAWBERRY",
-        "STRIKE_DUMMY",
-        "TEA_OF_DISCOURTESY",
-        "TOY_BOX",
-        "TUNING_FORK",
-        "TWISTED_FUNNEL",
-        "VAJRA",
-        "VAMBRACE",
-        "VENERABLE_TEA_SET",
-        "WAR_PAINT",
-        "WHETSTONE",
-        "YUMMY_COOKIE",
-    }
-)
-ACQUIRE_PASSIVE = {
-    "AMETHYST_AUBERGINE",
-    "BAG_OF_MARBLES",
-    "BAG_OF_PREPARATION",
-    "BLOOD_VIAL",
-    "BRONZE_SCALES",
-    "CANDELABRA",
-    "CENTENNIAL_PUZZLE",
-    "FAKE_ANCHOR",
-    "FUNERARY_MASK",
-    "GOLD_PLATED_CABLES",
-    "HORN_CLEAT",
-    "JUZU_BRACELET",
-    "LANTERN",
-    "MINIATURE_CANNON",
-    "PANTOGRAPH",
-    "RAZOR_TOOTH",
-    "RED_MASK",
-    "RINGING_TRIANGLE",
-    "RUNIC_PYRAMID",
-    "SHOVEL",
-    "STONE_HUMIDIFIER",
-    "STRIKE_DUMMY",
-    "TEA_OF_DISCOURTESY",
-    "TWISTED_FUNNEL",
-    "VAJRA",
+# Verified v114 shop relics with non-trivial pickup effects (AfterObtained) that need native settlement.
+PICKUP_SPECIAL_RELICS = {
+    "BELT_BUCKLE",
+    "CALLING_BELL",
+    "CAULDRON",
+    "DOLLYS_MIRROR",
+    "GNARLED_HAMMER",
+    "KIFUDA",
+    "LEES_WAFFLE",
+    "OLD_COIN",
+    "ORRERY",
+    "POTION_BELT",
+    "PUNCH_DAGGER",
+    "ROYAL_STAMP",
+    "WAR_PAINT",
+    "WHETSTONE",
 }
 # Verified v114 relics whose only pickup effect is deterministic CreatureCmd.GainMaxHp(val).
 MAX_HP_RELICS = {
@@ -189,8 +123,8 @@ def transition(frame, index, vocab, costs, *, remove=None):
     owned = {vocab.name("relic", int(x[R.RELIC_ID])) for x in tables[T.RELICS] if x[R.ZONE] == ItemZone.OWNED}
     if "THE_COURIER" in owned and verb == Verb.CHOOSE_OPTION and options[target, O.REF_TABLE] >= 0:
         raise Unsupported("送货员补货需要独立的商店随机状态")
-    if owned - PASSIVE - {"THE_COURIER"}:
-        raise Unsupported("尚未验证持有遗物对购物结算的影响")
+    if owned & SHOP_ACTIVE_RELICS:
+        raise Unsupported("持有遗物会影响购物结算，暂不支持独立推演")
     if (
         frame.sr_rows > 0
         or any((frame.pub_rows or ())[1:])
@@ -255,7 +189,7 @@ def transition(frame, index, vocab, costs, *, remove=None):
                 gain = MAX_HP_RELICS[relic_name]
                 seat[S.MAX_HP] += gain
                 seat[S.HP] += gain
-            elif relic_name not in ACQUIRE_PASSIVE:
+            elif relic_name in PICKUP_SPECIAL_RELICS or relic_name in SHOP_ACTIVE_RELICS or relic_name == "THE_COURIER":
                 raise Unsupported("该遗物的获得效果需要原生结算")
             row[R.ZONE], row[R.POS] = ItemZone.OWNED, len(owned)
         elif table == T.CARDS:
