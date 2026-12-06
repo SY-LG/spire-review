@@ -27,17 +27,17 @@
 在 `SpireReview/` 目录下运行：
 
 ```powershell
-# 仅构建并运行全部测试（生成 dist/SpireReview）
+# 构建、运行全部测试，并自动安装到游戏 mods/SpireReview（若游戏正在运行则提示跳过）
 .\build.ps1
 
-# 构建、测试并一键部署到游戏 mods/SpireReview（自动清理旧 SpireReviewRecorder 目录）
-.\build.ps1 -Deploy
+# 仅构建与测试，不部署到游戏目录
+.\build.ps1 -NoDeploy
 
 # 单独运行 Python 单元测试
 python -m unittest discover -s Tests -p "test_*.py" -v
 ```
 
-`build.ps1` 会生成 `history-local.json`（记录本机 `python`、`history_reports.py` 和 `pts/v22` 路径）。如果移动了项目、Python 环境或权重目录，重新运行 `.\build.ps1 -Deploy` 即可更新配置。
+`build.ps1` 会生成 `history-local.json`（记录本机 `python`、`history_reports.py` 和 `pts/v22` 路径）。如果移动了项目、Python 环境或权重目录，重新运行 `.\build.ps1` 即可更新配置。
 
 ## 离线分析与网页复盘
 

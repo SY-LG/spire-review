@@ -1,6 +1,6 @@
 param(
     [string]$GameDir = 'D:\Programs\Steam\steamapps\common\Slay the Spire 2',
-    [switch]$Deploy
+    [switch]$NoDeploy
 )
 $ErrorActionPreference = 'Stop'
 $workspace = Split-Path $PSScriptRoot -Parent
@@ -35,15 +35,24 @@ New-Item -ItemType Directory -Force "$dist/vocab" | Out-Null
 Copy-Item "$PSScriptRoot/vendor/spire-advisor/vocab/vocab.json", "$PSScriptRoot/vendor/spire-advisor/vocab/catalog.json" -Force -Destination "$dist/vocab"
 Copy-Item "$PSScriptRoot/vendor/spire-advisor/LICENSE" -Destination "$dist/LICENSE-SpireAdvisor.txt"
 
-if ($Deploy) {
-    $modsDir = Join-Path $GameDir 'mods'
-    $oldInstall = Join-Path $modsDir 'SpireReviewRecorder'
-    if (Test-Path $oldInstall) {
-        Remove-Item -Recurse -Force $oldInstall
-        Write-Host "Removed legacy mod directory: $oldInstall"
+if (-not $NoDeploy) {
+    $running = Get-Process -Name 'SlayTheSpire2' -ErrorAction SilentlyContinue
+    if ($running) {
+        Write-Warning "Slay the Spire 2 is currently running; skipped deploying to $GameDir\mods\SpireReview. Close the game and re-run .\build.ps1 to install."
+    } else {
+        try {
+            $modsDir = Join-Path $GameDir 'mods'
+            $oldInstall = Join-Path $modsDir 'SpireReviewRecorder'
+            if (Test-Path $oldInstall) {
+                Remove-Item -Recurse -Force $oldInstall
+                Write-Host "Removed legacy mod directory: $oldInstall"
+            }
+            $target = Join-Path $modsDir 'SpireReview'
+            if (Test-Path $target) { Remove-Item -Recurse -Force $target }
+            Copy-Item -Recurse -Force $dist $target
+            Write-Host "Deployed SpireReview to: $target"
+        } catch {
+            Write-Warning "Failed to deploy SpireReview to game mods directory (files may be locked): $($_.Exception.Message)"
+        }
     }
-    $target = Join-Path $modsDir 'SpireReview'
-    if (Test-Path $target) { Remove-Item -Recurse -Force $target }
-    Copy-Item -Recurse -Force $dist $target
-    Write-Host "Deployed SpireReview to: $target"
 }

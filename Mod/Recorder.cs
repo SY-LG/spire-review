@@ -53,12 +53,35 @@ public static partial class Recorder
         try { operation(); }
         catch (Exception error)
         {
-            Log.Error("SpireReview capture interrupted: " + error);
-            // Stop this segment. Later events must not conceal a gap in the trace.
-            var failed = writer;
-            writer = null;
-            try { failed?.Dispose(); } catch (IOException) { }
+            Log.Error("SpireReview capture error: " + error);
+            if (writer == null) return;
+            if (error is IOException)
+            {
+                AbortWriter();
+                return;
+            }
+            try
+            {
+                Write("decision_gap", CurrentTicket(), new
+                {
+                    reason = "capture_exception",
+                    type = error.GetType().Name,
+                    message = error.Message
+                });
+            }
+            catch (Exception writeError)
+            {
+                Log.Error("SpireReview journal write failed after error: " + writeError);
+                AbortWriter();
+            }
         }
+    }
+
+    private static void AbortWriter()
+    {
+        var failed = writer;
+        writer = null;
+        try { failed?.Dispose(); } catch (IOException) { }
     }
 
     private static void Write(string kind, Ticket? ticket = null, object? data = null)
