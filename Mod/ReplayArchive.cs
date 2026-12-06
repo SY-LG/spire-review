@@ -1,8 +1,11 @@
+using System.Text.Json;
 using Godot;
 using HarmonyLib;
 using MegaCrit.Sts2.Core.Logging;
 using MegaCrit.Sts2.Core.Multiplayer.Replay;
+using MegaCrit.Sts2.Core.Nodes.Screens.Shops;
 using MegaCrit.Sts2.Core.Runs;
+using MegaCrit.Sts2.Core.Saves;
 
 namespace SpireReview;
 
@@ -33,6 +36,34 @@ public static partial class Recorder
         }
     }
 
+    [HarmonyPatch(typeof(NMerchantInventory), nameof(NMerchantInventory.Open))]
+    private static class ArchiveShopOpeningSave
+    {
+        static void Prefix()
+        {
+            if (writer == null || string.IsNullOrEmpty(currentRunId) || string.IsNullOrEmpty(currentReviewDir))
+                return;
+            try
+            {
+                var run = RunManager.Instance;
+                var state = run.DebugOnlyGetState();
+                int floor = state?.TotalFloor ?? 0;
+                if (floor <= 0) return;
+                string destDir = Path.Combine(currentReviewDir, "shops", currentRunId);
+                Directory.CreateDirectory(destDir);
+                string dest = Path.Combine(destDir, $"floor{floor}.run.json");
+                if (File.Exists(dest)) return; // Preserve true shop-entry snapshot before any purchases
+                var save = run.ToSave(null);
+                byte[] bytes = JsonSerializer.SerializeToUtf8Bytes(save, JsonSerializationUtility.GetTypeInfo<SerializableRun>());
+                File.WriteAllBytes(dest, bytes);
+            }
+            catch (Exception ex)
+            {
+                Log.Warn("SpireReview shop snapshot archive skipped: " + ex.Message);
+            }
+        }
+    }
+
     internal static string? FindArchivedReplay(string journalPath, string runId, int floor, int combatIndex)
     {
         string? reviewDir = Path.GetDirectoryName(journalPath);
@@ -46,5 +77,13 @@ public static partial class Recorder
             if (match != null) return match;
         }
         return null;
+    }
+
+    internal static string? FindArchivedShop(string journalPath, string runId, int floor)
+    {
+        string? reviewDir = Path.GetDirectoryName(journalPath);
+        if (string.IsNullOrEmpty(reviewDir)) return null;
+        string exact = Path.Combine(reviewDir, "shops", runId, $"floor{floor}.run.json");
+        return File.Exists(exact) ? exact : null;
     }
 }

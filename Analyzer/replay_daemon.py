@@ -254,7 +254,14 @@ class WarmReplayDaemon:
             self._stop_worker()
             raise RuntimeError("Headless worker failed to signal ready")
 
-    def run_job(self, mcr_path: Path, model_path: Path, output_path: Path | None = None):
+    def warmup(self, model_path: Path | None = None):
+        with self.lock:
+            self.last_activity = time.monotonic()
+            if model_path and model_path.is_file():
+                self.get_engine(model_path)
+            self._ensure_worker()
+
+    def _run_worker_job(self, job_payload: dict, model_path: Path, output_path: Path | None = None):
         with self.lock:
             self.last_activity = time.monotonic()
             t0 = time.monotonic()
@@ -263,19 +270,15 @@ class WarmReplayDaemon:
             self._ensure_worker()
 
             out_tmp = Path(self.worker_tmp.name) / f"out_{int(time.time() * 1000)}.json"
-            self.worker_wfile.write(json.dumps({
-                "type": "run",
-                "mcr": mcr_path.resolve().as_posix(),
-                "output": str(out_tmp),
-                "resetFlags": reset_flags,
-            }) + "\n")
+            payload = dict(job_payload, output=str(out_tmp), resetFlags=reset_flags)
+            self.worker_wfile.write(json.dumps(payload) + "\n")
             self.worker_wfile.flush()
 
             while True:
                 line = self.worker_rfile.readline()
                 if not line:
                     self._stop_worker()
-                    raise RuntimeError("Headless worker disconnected during replay")
+                    raise RuntimeError("Headless worker disconnected during job")
                 msg = json.loads(line)
                 mtype = msg.get("type")
                 if mtype == "infer":
@@ -318,13 +321,20 @@ class WarmReplayDaemon:
                 "sha256": model_sha,
                 "resetFlags": reset_flags,
             }
-            result["mcr"] = mcr_path.name
             result["elapsedSeconds"] = round(time.monotonic() - t0, 2)
             if output_path:
                 output_path.parent.mkdir(parents=True, exist_ok=True)
                 output_path.write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
             self.last_activity = time.monotonic()
             return result
+
+    def run_job(self, mcr_path: Path, model_path: Path, output_path: Path | None = None):
+        res = self._run_worker_job({"type": "run", "mcr": mcr_path.resolve().as_posix()}, model_path, output_path)
+        res["mcr"] = mcr_path.name
+        return res
+
+    def run_shop_job(self, save_path: Path, model_path: Path, output_path: Path | None = None):
+        return self._run_worker_job({"type": "run_shop", "save": str(save_path.resolve())}, model_path, output_path)
 
     def shutdown(self):
         with self.lock:
@@ -348,9 +358,20 @@ def serve(args):
                 cmd = req.get("cmd", "run")
                 if cmd == "ping":
                     resp = {"ok": True, "pid": os.getpid()}
+                elif cmd == "warmup":
+                    mp = Path(req["model"]) if req.get("model") else None
+                    threading.Thread(target=daemon.warmup, args=(mp,), daemon=True).start()
+                    resp = {"ok": True, "warming": True}
                 elif cmd == "shutdown":
                     resp = {"ok": True}
                     threading.Thread(target=server.shutdown, daemon=True).start()
+                elif cmd == "run_shop":
+                    res = daemon.run_shop_job(
+                        Path(req["save"]),
+                        Path(req["model"]),
+                        Path(req["output"]) if req.get("output") else None,
+                    )
+                    resp = {"ok": True, "result": res}
                 else:
                     res = daemon.run_job(
                         Path(req["mcr"]),

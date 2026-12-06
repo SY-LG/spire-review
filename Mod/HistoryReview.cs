@@ -97,6 +97,7 @@ internal sealed class HistoryReader(Node screen, NButton button, string journal,
             return;
 
         theme ??= ReviewTheme.Create(ReviewTheme.FindGameFont(screen));
+        CombatReplayView.Warmup(character);
         var (layer, container, _) = ReviewTheme.CreateOverlay(
             screen,
             ReviewI18n.T($"赛后复盘 · {CharacterName(character)}", $"Post-Game Review · {CharacterName(character)}"),
@@ -371,7 +372,7 @@ internal sealed class HistoryReader(Node screen, NButton button, string journal,
                 phases[idx] == "商店" &&
                 Get(s, "floor").ToString() == Get(steps[current], "floor").ToString() &&
                 Get(s, "segment").ToString() == Get(steps[current], "segment").ToString()).ToArray();
-            ShopReviewView.Open(screen, theme!, shopSteps);
+            ShopReviewView.Open(screen, theme!, journal, id, character, shopSteps);
         };
 
         replayButton.Pressed += () =>

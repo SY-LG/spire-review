@@ -74,8 +74,10 @@ def ensure_daemon(game_dir: Path, dotnet: str, parent_pid: int, idle_timeout: fl
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mcr", type=Path, help="Path to native combat .mcr file")
-    parser.add_argument("--model", required=True, type=Path, help="Path to character .pt checkpoint")
+    parser.add_argument("mcr", nargs="?", type=Path, help="Path to native combat .mcr file")
+    parser.add_argument("--shop-save", type=Path, help="Path to archived shop SerializableRun .run.json")
+    parser.add_argument("--warmup", action="store_true", help="Start daemon and warm up headless worker + model asynchronously")
+    parser.add_argument("--model", type=Path, help="Path to character .pt checkpoint")
     parser.add_argument("--game", default=Path(r"D:\Programs\Steam\steamapps\common\Slay the Spire 2"), type=Path)
     parser.add_argument("--dotnet", default=find_dotnet())
     parser.add_argument("--output", type=Path)
@@ -84,6 +86,34 @@ def main():
     args = parser.parse_args()
 
     port = ensure_daemon(args.game, args.dotnet, args.parent_pid, args.idle_timeout)
+    if args.warmup:
+        resp = _send_request(port, {
+            "cmd": "warmup",
+            "model": str(args.model.resolve()) if args.model else None,
+        }, timeout=10.0)
+        if not resp.get("ok"):
+            sys.exit(resp.get("error", "Warmup failed"))
+        print(json.dumps(resp))
+        return
+
+    if not args.model:
+        parser.error("--model is required unless --warmup is set")
+
+    if args.shop_save:
+        resp = _send_request(port, {
+            "cmd": "run_shop",
+            "save": str(args.shop_save.resolve()),
+            "model": str(args.model.resolve()),
+            "output": str(args.output.resolve()) if args.output else None,
+        })
+        if not resp.get("ok"):
+            sys.exit(resp.get("error", "Warm shop replay failed"))
+        print(json.dumps(resp["result"], ensure_ascii=False))
+        return
+
+    if not args.mcr:
+        parser.error("mcr path is required unless --warmup or --shop-save is set")
+
     resp = _send_request(port, {
         "cmd": "run",
         "mcr": str(args.mcr.resolve()),

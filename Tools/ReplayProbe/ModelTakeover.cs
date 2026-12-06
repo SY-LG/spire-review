@@ -4,6 +4,8 @@ using System.Text.Json;
 using Godot;
 using HarmonyLib;
 using MegaCrit.Sts2.Core.Combat;
+using MegaCrit.Sts2.Core.Commands;
+using MegaCrit.Sts2.Core.Entities.Merchant;
 using MegaCrit.Sts2.Core.Entities.Multiplayer;
 using MegaCrit.Sts2.Core.Entities.Players;
 using MegaCrit.Sts2.Core.GameActions;
@@ -13,6 +15,7 @@ using MegaCrit.Sts2.Core.Models;
 using MegaCrit.Sts2.Core.Multiplayer.Replay;
 using MegaCrit.Sts2.Core.Nodes.Debug.Multiplayer;
 using MegaCrit.Sts2.Core.Runs;
+using MegaCrit.Sts2.Core.Saves;
 using SpireAdvisor.Advisor;
 using SpireAdvisor.Decisions;
 using SpireAdvisor.Game;
@@ -185,6 +188,31 @@ internal static class ModelTakeover
                 var root = doc.RootElement;
                 string cmd = root.TryGetProperty("type", out var tp) ? tp.GetString() ?? "" : "";
                 if (cmd == "quit") break;
+                if (cmd == "run_shop")
+                {
+                    string savePath = root.GetProperty("save").GetString()!;
+                    string shopOut = root.GetProperty("output").GetString()!;
+                    int shopRf = root.TryGetProperty("resetFlags", out var srf) && srf.ValueKind == JsonValueKind.Number
+                        ? srf.GetInt32() : 134216475;
+                    try
+                    {
+                        await RunShopCore(savePath, tree, workerWriter, workerReader, shopOut, shopRf);
+                        try { RunManager.Instance.CleanUp(graceful: false); } catch { }
+                        SelectionCapture.Clear();
+                        pendingChoices.Clear();
+                        await tree.ToSignal(tree, SceneTree.SignalName.ProcessFrame);
+                        workerWriter.WriteLine(JsonSerializer.Serialize(new { type = "done", ok = true }));
+                    }
+                    catch (Exception ex)
+                    {
+                        Log.Error("ModelTakeover shop job error: " + ex);
+                        try { RunManager.Instance.CleanUp(graceful: false); } catch { }
+                        SelectionCapture.Clear();
+                        pendingChoices.Clear();
+                        workerWriter.WriteLine(JsonSerializer.Serialize(new { type = "done", ok = false, error = ex.Message }));
+                    }
+                    continue;
+                }
                 if (cmd != "run") continue;
 
                 string mcr = root.GetProperty("mcr").GetString()!;
@@ -566,5 +594,110 @@ internal static class ModelTakeover
         Directory.CreateDirectory(Path.GetDirectoryName(outputPath)!);
         File.WriteAllText(outputPath, JsonSerializer.Serialize(result, new JsonSerializerOptions { WriteIndented = true }), new UTF8Encoding(false));
         Log.Info($"ModelTakeover completed victory={result.victory} hp={finalHp} turns={result.turnsCount} steps={step}");
+    }
+
+    private static async Task RunShopCore(string savePath, SceneTree tree,
+        StreamWriter writer, StreamReader reader, string outputPath, int resetFlags)
+    {
+        var typeInfo = JsonSerializationUtility.GetTypeInfo<SerializableRun>();
+        var save = JsonSerializer.Deserialize(File.ReadAllBytes(savePath), typeInfo)
+            ?? throw new InvalidDataException("Invalid shop SerializableRun snapshot");
+        var run = RunManager.Instance;
+        var runState = RunState.FromSerializable(save);
+        await run.SetUpSavedSingleplayer(runState, save);
+        var player = runState.Players.Single();
+        var inventory = MerchantInventory.CreateForNormalMerchant(player);
+
+        var source = GetFrameSource(resetFlags);
+        var scanner = new Scanner(source);
+        SpireAdvisor.Entry.Loop = scanner;
+        scanner.EnsureRunContext();
+
+        var steps = new List<object>();
+        int step = 0;
+        int? prevAction = null;
+        string status = "partial";
+        string? stopReason = null;
+
+        for (int iter = 0; iter < 32; iter++)
+        {
+            var shopCtx = new ShopContext();
+            var decision = new Decision();
+            string? note = RoomDecisions.Shop(player, runState, inventory, shopCtx, decision);
+            decision.Episode = scanner.EnsureRunContext() ?? throw new InvalidDataException("missing_run_context");
+            decision.Seal(allowAbandon: false);
+            if (decision.Actions.Count == 0)
+            {
+                stopReason = note ?? "no_shop_actions";
+                break;
+            }
+
+            byte[] frame = source.Encode(decision, scanner.Episode, ++step, 0);
+            var (bestRow, _, _, _) = QueryModel(writer, reader, frame, prevAction, step);
+            prevAction = bestRow;
+
+            if ((uint)bestRow >= decision.Actions.Count)
+                bestRow = decision.Actions.FindIndex(a => a.Verb == Verb.Proceed);
+            if (bestRow < 0) break;
+
+            var act = decision.Actions[bestRow];
+            int goldBefore = player.Gold;
+            if (act.Verb == Verb.Proceed)
+            {
+                steps.Add(new { verb = (int)Verb.Proceed, gold = goldBefore });
+                status = "complete";
+                break;
+            }
+            if (act.Verb == Verb.DiscardPotion && act.Source.Kind == RefKind.PotionSlot &&
+                player.GetPotionAtSlotIndex(act.Source.Index) is { } discarded)
+            {
+                steps.Add(new { verb = (int)Verb.DiscardPotion, gold = goldBefore, item = discarded.Id.Entry, slot = act.Source.Index });
+                await PotionCmd.Discard(discarded);
+            }
+            else if (act.Verb == Verb.ChooseOption && act.Source.Kind == RefKind.ShopEntry)
+            {
+                var entry = act.Source.ShopEntry;
+                string itemId = entry switch
+                {
+                    MerchantCardEntry ce when ce.CreationResult?.Card != null => ce.CreationResult.Card.Id.Entry,
+                    MerchantRelicEntry re when re.Model != null => re.Model.Id.Entry,
+                    MerchantPotionEntry pe when pe.Model != null => pe.Model.Id.Entry,
+                    MerchantCardRemovalEntry => "MerchantCardRemovalEntry",
+                    _ => entry.GetType().Name
+                };
+                int price = entry.Cost;
+                if (entry is MerchantCardRemovalEntry)
+                {
+                    // Headless native card removal cannot open UI picker without interactive prompt; mark and stop cleanly
+                    stopReason = "原生引擎删牌需选牌交互，已保留已完成前缀";
+                    break;
+                }
+                bool ok = await entry.OnTryPurchaseUnsynchronized(inventory);
+                if (!ok)
+                {
+                    stopReason = $"购买 {itemId} 未成功";
+                    break;
+                }
+                steps.Add(new { verb = (int)Verb.ChooseOption, gold = goldBefore, item = itemId, price });
+            }
+            else
+            {
+                stopReason = $"不支持的商店操作 verb={act.Verb}";
+                break;
+            }
+            await tree.ToSignal(tree, SceneTree.SignalName.ProcessFrame);
+        }
+
+        var result = new
+        {
+            status,
+            source = "native_worker",
+            reason = stopReason,
+            finalGold = player.Gold,
+            steps
+        };
+        Directory.CreateDirectory(Path.GetDirectoryName(outputPath)!);
+        File.WriteAllText(outputPath, JsonSerializer.Serialize(result, new JsonSerializerOptions { WriteIndented = true }), new UTF8Encoding(false));
+        Log.Info($"ModelTakeover shop completed status={status} steps={steps.Count} gold={player.Gold}");
     }
 }

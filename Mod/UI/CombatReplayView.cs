@@ -10,6 +10,88 @@ namespace SpireReview;
 internal static class CombatReplayView
 {
     private static readonly Dictionary<string, Task<JsonElement>> activeRuns = new();
+    private static readonly HashSet<string> warmedCharacters = new();
+
+    internal static void Warmup(string character)
+    {
+        if (!warmedCharacters.Add(character)) return;
+        _ = Task.Run(() =>
+        {
+            try
+            {
+                var configPath = Path.Combine(Path.GetDirectoryName(typeof(Recorder).Assembly.Location)!, "history-local.json");
+                if (!File.Exists(configPath)) return;
+                using var config = JsonDocument.Parse(File.ReadAllText(configPath));
+                string Setting(string key) => config.RootElement.GetProperty(key).GetString()!;
+                string? modelFile = Directory.EnumerateFiles(Setting("models"), $"{character}-*.pt").FirstOrDefault();
+                var info = new ProcessStartInfo(Setting("python"))
+                {
+                    UseShellExecute = false,
+                    CreateNoWindow = true,
+                    RedirectStandardOutput = true,
+                    RedirectStandardError = true
+                };
+                info.Environment["PYTHONUTF8"] = "1";
+                info.ArgumentList.Add(Setting("combatReplay"));
+                info.ArgumentList.Add("--warmup");
+                if (modelFile != null)
+                {
+                    info.ArgumentList.Add("--model");
+                    info.ArgumentList.Add(modelFile);
+                }
+                info.ArgumentList.Add("--game");
+                info.ArgumentList.Add(Setting("gameDir"));
+                info.ArgumentList.Add("--parent-pid");
+                info.ArgumentList.Add(System.Environment.ProcessId.ToString());
+                using var proc = Process.Start(info);
+                proc?.WaitForExit(15000);
+            }
+            catch { }
+        });
+    }
+
+    internal static JsonElement ExecuteShopReplay(string savePath, string character, string cachePath)
+    {
+        var configPath = Path.Combine(Path.GetDirectoryName(typeof(Recorder).Assembly.Location)!, "history-local.json");
+        using var config = JsonDocument.Parse(File.ReadAllText(configPath));
+        string Setting(string key) => config.RootElement.GetProperty(key).GetString()!;
+
+        string modelsDir = Setting("models");
+        string? modelFile = Directory.EnumerateFiles(modelsDir, $"{character}-*.pt").FirstOrDefault();
+        if (modelFile == null)
+            throw new FileNotFoundException(T($"未找到 {character} 的默认权重", $"Missing checkpoint for {character}"));
+
+        var info = new ProcessStartInfo(Setting("python"))
+        {
+            UseShellExecute = false,
+            CreateNoWindow = true,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            StandardOutputEncoding = Encoding.UTF8,
+            StandardErrorEncoding = Encoding.UTF8
+        };
+        info.Environment["PYTHONUTF8"] = "1";
+        info.ArgumentList.Add(Setting("combatReplay"));
+        info.ArgumentList.Add("--shop-save");
+        info.ArgumentList.Add(savePath);
+        info.ArgumentList.Add("--model");
+        info.ArgumentList.Add(modelFile);
+        info.ArgumentList.Add("--game");
+        info.ArgumentList.Add(Setting("gameDir"));
+        info.ArgumentList.Add("--output");
+        info.ArgumentList.Add(cachePath);
+        info.ArgumentList.Add("--parent-pid");
+        info.ArgumentList.Add(System.Environment.ProcessId.ToString());
+
+        using var proc = Process.Start(info) ?? throw new IOException("Failed to launch combat_replay.py --shop-save");
+        string err = proc.StandardError.ReadToEnd();
+        proc.WaitForExit();
+        if (proc.ExitCode != 0 || !File.Exists(cachePath))
+            throw new InvalidOperationException(err.Trim().Split('\n').TakeLast(4).Aggregate("", (s, l) => s + l + " "));
+
+        using var doc = JsonDocument.Parse(File.ReadAllBytes(cachePath));
+        return doc.RootElement.Clone();
+    }
 
     internal static void Open(Node host, Theme theme, string journalPath, string runId, string character,
         int floor, int combatIndex, string mcrPath, JsonElement[] playerCombatSteps)

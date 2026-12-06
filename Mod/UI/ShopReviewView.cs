@@ -6,16 +6,17 @@ namespace SpireReview;
 
 internal static class ShopReviewView
 {
-    internal static void Open(Node host, Theme theme, JsonElement[] steps)
+    internal static void Open(Node host, Theme theme, string journalPath, string runId, string character, JsonElement[] steps)
     {
         if (steps.Length == 0) return;
         var first = steps.FirstOrDefault(s => Get(s, "kind").ToString() == "Shop");
         if (first.ValueKind != JsonValueKind.Object) first = steps[0];
-        var floor = Get(first, "floor").ToString();
+        var floorStr = Get(first, "floor").ToString();
+        int floorNum = int.TryParse(floorStr, out int fVal) ? fVal : 0;
 
         var (_, body, _) = ReviewTheme.CreateOverlay(
             host,
-            $"第 {floor} 层 · 商店复盘",
+            $"第 {floorStr} 层 · 商店复盘",
             "开店货架对照与模型独立购物推演",
             new Vector2(1060, 680),
             theme,
@@ -165,60 +166,105 @@ internal static class ShopReviewView
         rightList.AddThemeConstantOverride("separation", 6);
         rightScroll.AddChild(rightList);
 
-        var branch = Get(first, "shopBranch");
-        if (branch.ValueKind != JsonValueKind.Object)
+        string? shopSave = Recorder.FindArchivedShop(journalPath, runId, floorNum);
+        string shopCachePath = Path.Combine(Path.GetDirectoryName(journalPath)!, "reports", $"shop-{runId}-f{floorNum}.json");
+
+        JsonElement branch = Get(first, "shopBranch");
+        if (File.Exists(shopCachePath))
         {
-            rightList.AddChild(ReviewTheme.MakeLabel("这份报告没有模型独立购物推演结果。", 14, ReviewTheme.Muted, wrap: true));
+            try
+            {
+                using var cachedDoc = JsonDocument.Parse(File.ReadAllBytes(shopCachePath));
+                branch = cachedDoc.RootElement.Clone();
+            }
+            catch { }
         }
-        else
+
+        void PopulateBranch(JsonElement activeBranch)
         {
-            string Describe(JsonElement row)
+            foreach (var ch in rightList.GetChildren()) { rightList.RemoveChild(ch); ch.QueueFree(); }
+            if (activeBranch.ValueKind != JsonValueKind.Object)
             {
-                if (Get(row, "verb").ToString() == "13") return "离开商店";
-                string name = ItemName(Get(row, "item").ToString());
-                if (Get(row, "verb").ToString() == "5") return $"丢弃 {name}（槽 {Get(row, "slot").GetInt32() + 1}）";
-                if (Get(row, "cancelled").ValueKind == JsonValueKind.True) return "取消删牌";
-                if (Get(row, "removed").ValueKind == JsonValueKind.String)
-                    name = "移除 " + ItemName(Get(row, "removed").ToString()) + (Get(row, "upgrade").ToString() == "0" ? "" : "+");
-                else if (Get(row, "duplicated").ValueKind == JsonValueKind.String)
-                    name += "（复制 " + ItemName(Get(row, "duplicated").ToString()) + "）";
-                else if (Get(row, "enchanted").ValueKind == JsonValueKind.Array && Get(row, "enchanted").GetArrayLength() > 0)
-                    name += "（附魔 " + string.Join("、", Items(Get(row, "enchanted")).Select(c => ItemName(c.ToString()))) + "）";
-                return $"{name}（{Get(row, "price")} 金）";
-            }
-
-            var simulated = Items(Get(branch, "steps"));
-            for (int idx = 0; idx < simulated.Length; idx++)
-            {
-                var row = simulated[idx];
-                var stepCard = ReviewTheme.MakeCard(ReviewTheme.CardInnerBg, ReviewTheme.CardBorder, padH: 10, padV: 7);
-                var hbox = new HBoxContainer();
-                hbox.AddThemeConstantOverride("separation", 8);
-                hbox.AddChild(ReviewTheme.MakeLabel($"#{idx + 1}", 12, ReviewTheme.Subtle));
-                hbox.AddChild(ReviewTheme.MakePill($"{Get(row, "gold")} 金", ReviewTheme.Gold, 12));
-                hbox.AddChild(ReviewTheme.MakeLabel(Describe(row), 14, ReviewTheme.Cream, wrap: true));
-                stepCard.AddChild(hbox);
-                rightList.AddChild(stepCard);
-            }
-
-            if (Get(branch, "status").ToString() == "complete" && simulated.Length > 0)
-            {
-                var leave = steps.LastOrDefault(s => Get(s, "actual", "status").ToString() == "confirmed" &&
-                    Items(Get(s, "actual", "rows")).Any(i => i.TryGetInt32(out int n) && n >= 0 && n < Items(Get(s, "rows")).Length &&
-                        Get(Items(Get(s, "rows"))[n], "verb").ToString() == "13"));
-                string remaining = Get(leave, "publicView", "gold").ToString();
-                var summary = ReviewTheme.MakePill(
-                    $"离店余额对比 · 我 {(remaining.Length > 0 ? remaining : "未确认")} 金 ／ 模型 {Get(simulated[^1], "gold")} 金",
-                    ReviewTheme.AgreeGreen, 13);
-                rightList.AddChild(summary);
+                rightList.AddChild(ReviewTheme.MakeLabel("这份报告没有模型独立购物推演结果。", 14, ReviewTheme.Muted, wrap: true));
             }
             else
             {
-                var pending = Get(branch, "pending");
-                if (pending.ValueKind == JsonValueKind.Object)
-                    rightList.AddChild(ReviewTheme.MakePill("待结算：" + Describe(pending), ReviewTheme.EnergyOrange, 12));
-                rightList.AddChild(ReviewTheme.MakeLabel("推演中止原因：" + Get(branch, "reason"), 13, ReviewTheme.DisagreeRed, wrap: true));
+                string Describe(JsonElement row)
+                {
+                    if (Get(row, "verb").ToString() == "13") return "离开商店";
+                    string name = ItemName(Get(row, "item").ToString());
+                    if (Get(row, "verb").ToString() == "5") return $"丢弃 {name}（槽 {Get(row, "slot").GetInt32() + 1}）";
+                    if (Get(row, "cancelled").ValueKind == JsonValueKind.True) return "取消删牌";
+                    if (Get(row, "removed").ValueKind == JsonValueKind.String)
+                        name = "移除 " + ItemName(Get(row, "removed").ToString()) + (Get(row, "upgrade").ToString() == "0" ? "" : "+");
+                    else if (Get(row, "duplicated").ValueKind == JsonValueKind.String)
+                        name += "（复制 " + ItemName(Get(row, "duplicated").ToString()) + "）";
+                    else if (Get(row, "enchanted").ValueKind == JsonValueKind.Array && Get(row, "enchanted").GetArrayLength() > 0)
+                        name += "（附魔 " + string.Join("、", Items(Get(row, "enchanted")).Select(c => ItemName(c.ToString()))) + "）";
+                    return $"{name}（{Get(row, "price")} 金）";
+                }
+
+                var simulated = Items(Get(activeBranch, "steps"));
+                for (int idx = 0; idx < simulated.Length; idx++)
+                {
+                    var row = simulated[idx];
+                    var stepCard = ReviewTheme.MakeCard(ReviewTheme.CardInnerBg, ReviewTheme.CardBorder, padH: 10, padV: 7);
+                    var hbox = new HBoxContainer();
+                    hbox.AddThemeConstantOverride("separation", 8);
+                    hbox.AddChild(ReviewTheme.MakeLabel($"#{idx + 1}", 12, ReviewTheme.Subtle));
+                    hbox.AddChild(ReviewTheme.MakePill($"{Get(row, "gold")} 金", ReviewTheme.Gold, 12));
+                    hbox.AddChild(ReviewTheme.MakeLabel(Describe(row), 14, ReviewTheme.Cream, wrap: true));
+                    stepCard.AddChild(hbox);
+                    rightList.AddChild(stepCard);
+                }
+
+                if (Get(activeBranch, "status").ToString() == "complete" && simulated.Length > 0)
+                {
+                    var leave = steps.LastOrDefault(s => Get(s, "actual", "status").ToString() == "confirmed" &&
+                        Items(Get(s, "actual", "rows")).Any(i => i.TryGetInt32(out int n) && n >= 0 && n < Items(Get(s, "rows")).Length &&
+                            Get(Items(Get(s, "rows"))[n], "verb").ToString() == "13"));
+                    string remaining = Get(leave, "publicView", "gold").ToString();
+                    var summary = ReviewTheme.MakePill(
+                        $"离店余额对比 · 我 {(remaining.Length > 0 ? remaining : "未确认")} 金 ／ 模型 {Get(simulated[^1], "gold")} 金",
+                        ReviewTheme.AgreeGreen, 13);
+                    rightList.AddChild(summary);
+                }
+                else
+                {
+                    var pending = Get(activeBranch, "pending");
+                    if (pending.ValueKind == JsonValueKind.Object)
+                        rightList.AddChild(ReviewTheme.MakePill("待结算：" + Describe(pending), ReviewTheme.EnergyOrange, 12));
+                    rightList.AddChild(ReviewTheme.MakeLabel("推演中止原因：" + Get(activeBranch, "reason"), 13, ReviewTheme.DisagreeRed, wrap: true));
+                }
+            }
+
+            if (Get(activeBranch, "status").ToString() != "complete" && shopSave != null)
+            {
+                var runBtn = ReviewTheme.MakeAccentButton("使用后台原生引擎完整推演", ReviewTheme.ModelPurple);
+                runBtn.Pressed += async () =>
+                {
+                    runBtn.Disabled = true;
+                    runBtn.Text = "正在后台引擎中推演（约 1~3 秒）...";
+                    try
+                    {
+                        var nativeResult = await Task.Run(() => CombatReplayView.ExecuteShopReplay(shopSave, character, shopCachePath));
+                        if (GodotObject.IsInstanceValid(rightList))
+                            PopulateBranch(nativeResult);
+                    }
+                    catch (Exception ex)
+                    {
+                        if (GodotObject.IsInstanceValid(runBtn))
+                        {
+                            runBtn.Disabled = false;
+                            runBtn.Text = "重试后台引擎推演";
+                            rightList.AddChild(ReviewTheme.MakeLabel("引擎推演失败：" + ex.Message, 12, ReviewTheme.DisagreeRed, wrap: true));
+                        }
+                    }
+                };
+                rightList.AddChild(runBtn);
             }
         }
+
+        PopulateBranch(branch);
     }
 }
