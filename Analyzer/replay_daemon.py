@@ -76,7 +76,25 @@ def pid_alive(pid: int) -> bool:
         return False
 
 
+_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
+
+def _hidden_startupinfo():
+    if os.name != "nt":
+        return None
+    si = subprocess.STARTUPINFO()
+    si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+    si.wShowWindow = 0  # SW_HIDE
+    return si
+
+
 def ensure_probe_built(game_dir: Path, dotnet: str):
+    out_dll = PROBE_DIR / "bin" / "Release" / "net9.0" / f"{PROBE_NAME}.dll"
+    if out_dll.is_file():
+        dll_mtime = out_dll.stat().st_mtime
+        sources = [*PROBE_DIR.glob("*.cs"), PROBE_DIR / f"{PROBE_NAME}.csproj"]
+        if all(src.stat().st_mtime <= dll_mtime for src in sources if src.is_file()):
+            return
     env = dict(os.environ)
     dotnet_home = WORKSPACE / "tools" / "dotnet-home"
     if dotnet_home.is_dir():
@@ -86,12 +104,16 @@ def ensure_probe_built(game_dir: Path, dotnet: str):
         subprocess.run(
             [dotnet, "run", "--project", str(REPO / "Tools" / "PublicReference"), "-c", "Release",
              "--", str(game_dir / "data_sts2_windows_x86_64" / "sts2.dll"), str(ref_dll)],
-            check=True, env=env, stdout=subprocess.DEVNULL
+            check=True, env=env, stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            creationflags=_NO_WINDOW, startupinfo=_hidden_startupinfo(),
         )
     subprocess.run(
         [dotnet, "build", str(PROBE_DIR / f"{PROBE_NAME}.csproj"), "-c", "Release",
          f"-p:GameDir={game_dir}"],
-        check=True, env=env, stdout=subprocess.DEVNULL
+        check=True, env=env, stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        creationflags=_NO_WINDOW, startupinfo=_hidden_startupinfo(),
     )
 
 
@@ -241,8 +263,8 @@ class WarmReplayDaemon:
         ]
         self.worker_proc = subprocess.Popen(
             command, cwd=self.game_copy, env=env,
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-            creationflags=subprocess.CREATE_NO_WINDOW,
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            creationflags=_NO_WINDOW, startupinfo=_hidden_startupinfo(),
         )
         conn, _ = self.listen_sock.accept()
         conn.settimeout(90.0)

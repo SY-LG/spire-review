@@ -60,8 +60,21 @@ def ensure_daemon(game_dir: Path, dotnet: str, parent_pid: int, idle_timeout: fl
         "--parent-pid", str(parent_pid),
         "--idle-timeout", str(idle_timeout),
     ]
-    flags = subprocess.CREATE_NO_WINDOW | subprocess.DETACHED_PROCESS if hasattr(subprocess, "CREATE_NO_WINDOW") else 0
-    subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=flags)
+    flags = (subprocess.CREATE_NO_WINDOW | subprocess.CREATE_NEW_PROCESS_GROUP) if hasattr(subprocess, "CREATE_NO_WINDOW") else 0
+    si = None
+    if hasattr(subprocess, "STARTUPINFO"):
+        si = subprocess.STARTUPINFO()
+        si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+        si.wShowWindow = 0
+    subprocess.Popen(
+        cmd,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        creationflags=flags,
+        startupinfo=si,
+        close_fds=True,
+    )
 
     deadline = time.monotonic() + 20.0
     while time.monotonic() < deadline:
