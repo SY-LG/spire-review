@@ -65,7 +65,7 @@ internal static class ExecutionFrames
         var player = play.Player;
         var state = CombatManager.Instance.DebugOnlyGetState()!;
         var scanner = SpireAdvisor.Entry.Loop!;
-        var decision = SpireReviewRecorder.ExecutionDecision.Build(scanner, play, card);
+        var decision = SpireReview.ExecutionDecision.Build(scanner, play, card);
         var info = (CombatContext)decision.Context!;
         var rows = decision.Actions.Select((a, index) => new {
             index, verb = (int)a.Verb, slot = a.Source.Index,

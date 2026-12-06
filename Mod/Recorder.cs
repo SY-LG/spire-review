@@ -14,7 +14,7 @@ using MegaCrit.Sts2.Core.Multiplayer.Game;
 using MegaCrit.Sts2.Core.Runs;
 using MegaCrit.Sts2.Core.Saves;
 
-namespace SpireReviewRecorder;
+namespace SpireReview;
 
 [ModInitializer(nameof(Initialize))]
 public static partial class Recorder
@@ -30,7 +30,7 @@ public static partial class Recorder
 
     public static void Initialize()
     {
-        var harmony = new Harmony("sylg.spirereview.recorder");
+        var harmony = new Harmony("sylg.spirereview.core");
         try
         {
             harmony.PatchAll(typeof(Recorder).Assembly);

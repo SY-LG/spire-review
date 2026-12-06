@@ -1,34 +1,25 @@
-# SpireReview 离线复盘分析器 0.4.0
+# SpireReview 离线复盘分析器
 
-在解压目录（或 SpireReview 项目根目录）打开 PowerShell，以已安装 NumPy 和 PyTorch 的 Python 运行。参考依赖在 vendor/spire-advisor/server/requirements.txt。已用 Python 3.10、NumPy 1.26 和 CPU 推理验证。使用作者发布的、与所选对局角色对应的本地权重。
+运行环境需安装 NumPy 和 PyTorch（参考依赖见 `vendor/spire-advisor/server/requirements.txt`，已用 Python 3.10 + NumPy 1.26 + CPU 推理验证）。
 
-    python Analyzer/review.py '对局.review.jsonl'
-    python Analyzer/review.py '对局.review.jsonl' --model 'D:/models/骨妹权重.pt'
+## 命令行用法
 
-第一条仅检查帧和已确认操作。第二条离线运行 SpireNet 和 UXGuard v6。默认输出在日志旁，以 validation 或权重 SHA-256 区分，也可用 --output 指定文件。源日志可重复分析。支持六个基础角色已完成的单人标准战斗和无修改项 A10 自定义标准模式。旧记录若无公开观察帧，可用 Analyzer/timeline.py 查看已有事件。
+```powershell
+# 仅校验公开帧和已确认操作
+python Analyzer/review.py "<对局>.review.jsonl"
 
-使用“皮皮倒带”的战斗内回合倒带后，报告可能只覆盖断点之后的记录。需要完整复盘时请避免使用该功能。
+# 使用本地权重运行 SpireNet + UXGuard v6 离线推理
+python Analyzer/review.py "<对局>.review.jsonl" --model "..\pts\v22\NECROBINDER-s50r4-h12-v107696-ema.pt"
 
-结果按有效存档分支排列。actual 是游戏确认的操作，recommendedRow 是 UXGuard 最终选择，ranking 中的 probability 是该局面下的动作偏好，estimatedPwin 是模型对局面的胜率估计。actual.rows 和 recommendedRow 都是本步 rows 的零起始索引。多选作为一组展示最终实例和初始候选优先级 candidatePriority，不对整组计算一致率。
+# 查看有效 SL 分支事件序列
+python Analyzer/timeline.py "<对局>.review.jsonl"
+```
 
-0.4.0 记录的路线、事件选项、牌组选牌、商店购买、火堆选项、奖励领取与选卡可以串入同一片段的公开历史。0.3.x 战斗记录仍按战斗分段。战斗外步骤等到后续战斗结束或整局结束才开放分析。特殊界面没有捕获的决策仍可能导致上下文不完整。下一帧传入已确认的上一动作；跨片段、缺帧、操作对应不清、多选结束或循环限制导致历史失效时，context 标出重新开始。结果中的分歧供逐步比较。unavailable 的 reason 说明格式、权重或帧错误，combat_unfinished 保留未完成战斗。流程不会补造旧记录的字段。
+默认输出路径为 `<journal_dir>/reports/<historyStartTime>-<character>-<modelSha12>.json`（无模型校验模式后缀为 `-validation.json`），也可用 `--output` 指定自定义路径。运行推理后会自动在 `<journal_dir>/reports-index/` 注册关联，供游戏内「赛后复盘」直接命中缓存。
 
-v2.1 的铁甲、骨妹、储君、愚者权重使用 Calc3。静默 S35v3 使用 795（20 表），故障机器人 S48 使用 6939（21 表），这两种格式由记录器 0.6.0 起在对应角色的对局中额外采集。旧局仅能用与已录格式匹配的模型重算。
+## 报告字段与网页查看器
 
-0.5.0 的双格式日志通过同一条命令分析，指定权重后自动选取匹配的观察，无权重时逐步校验两份观察。
-
-公开 v2.1 骨妹 NECROBINDER-S50-v43692-ema.pt 对应记录器 0.4.1 的默认格式。0.4.0 的 Calc6r4 记录仍可用第一条命令核对操作，模型推理需要兼容该记录格式的权重。
-
-## 本地复盘网页
-
-保留同目录的 names-zh.js 以显示 v114 简体中文名称。战斗意图取自本步公开观察，旧报告缺少该字段时页面显示“意图未载入”。“下一处分歧”跳到当前筛选范围内的下一处已确认分歧，同名牌按手牌位置区分。
-
-双击 Analyzer/viewer.html，点击“打开分析结果”，选上面命令输出的 JSON。可同时选择多局，按楼层、战斗、回合或已确认分歧筛选。展开操作过程查看提交和结算事件。有帧但尚无权重时也可打开 validation.json。
-
-## 游戏内商店复盘
-
-在历史战绩的「赛后复盘」中选择楼层、商店阶段，再点「商店复盘」。从记录器 0.11.0 起会保留打开商店时的货架。更早的记录使用首次商店决策时的公开观察。
-
-模型独立购物继承进店时的公开历史和 UXGuard 上下文。每一步重新考虑可买商品、药水槽和删牌选择。模型与已确认的玩家操作一致时，可使用连续记录中的下一次公开货架，包括已经发生的送货员补货。分歧后按支持的 v114 购物规则独立结算。现有公开记录缺少模拟另一种补货所需的商店随机状态，此时会显示待结算操作和停止原因。
-
-首个商店步骤的 shopBranch.steps 按顺序列出已结算动作和操作前金币。complete 表示模型已离开商店。partial 保留已完成的前缀和中止原因。pending 表示模型已选中、模拟尚未结算的动作。
+- `actual`：游戏确认的玩家操作；`recommendedRow`：UXGuard 修正后的模型首选（与 `actual.rows` 均为本步 `rows` 的零起始索引）。
+- `ranking[].probability`：当前局面下的动作偏好概率；`estimatedPwin`：模型对当前局面的胜率估计。
+- `shopBranch`：商店独立推演结果，`complete` 表示模型已离店，`partial` 保留已完成前缀与中止原因，`pending` 表示选中但当前模拟未结算的动作。
+- 双击 `Analyzer/viewer.html` 可在浏览器中打开一份或多份报告 JSON（同目录 `names-zh.js` 提供 v114 简体中文名称）。

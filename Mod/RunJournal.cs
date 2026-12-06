@@ -1,7 +1,7 @@
 using System.Text;
 using System.Text.Json;
 
-namespace SpireReviewRecorder;
+namespace SpireReview;
 
 // One newline-terminated JSON batch is the unit of publication. Parent indexes are
 // physical batch numbers so restoring a backup never destroys an alternate history.

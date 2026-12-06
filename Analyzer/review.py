@@ -542,8 +542,8 @@ def main():
     report = analyze(events, engine, shop_branches=engine is not None)
     report["model"] = metadata
     report["mode"] = "inference" if engine else "capture_validation"
-    tag = metadata["sha256"] if metadata else "validation"
-    output = args.output or args.journal.with_suffix(f".{tag}.json")
+    tag = metadata["sha256"][:12] if metadata else "validation"
+    output = args.output or (args.journal.parent / "reports" / f"{header['historyStartTime']}-{header['character']}-{tag}.json")
     if output.resolve() in {args.journal.resolve(), args.model.resolve() if args.model else None}:
         parser.error("Output must be separate from the journal and checkpoint.")
     output.parent.mkdir(parents=True, exist_ok=True)

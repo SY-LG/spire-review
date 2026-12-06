@@ -5,7 +5,7 @@ __pycache__/
 .ruff_cache/
 dist/
 *.pt
-reviews-v22/
-profile*-*.json
-sample-review.json
+reviews-*/
+*.review.json
+
 

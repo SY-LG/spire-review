@@ -10,7 +10,7 @@ using SpireAdvisor.Game;
 using SpireHost.Driver;
 using SpireHost.Obs.Schema;
 
-namespace SpireReviewRecorder;
+namespace SpireReview;
 
 public static partial class Recorder
 {

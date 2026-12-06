@@ -9,8 +9,8 @@
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
   </PropertyGroup>
   <ItemGroup>
-    <Compile Include="../../Recorder/EncoderBridge.cs" />
-    <Compile Include="../../Recorder/ExecutionDecision.cs" />
+    <Compile Include="../../Mod/EncoderBridge.cs" />
+    <Compile Include="../../Mod/ExecutionDecision.cs" />
     <Compile Include="../../vendor/spire-advisor/mod/**/*.cs" />
     <Reference Include="sts2"><HintPath>$(MSBuildProjectDirectory)/obj/ref-game/sts2.dll</HintPath><Private>false</Private></Reference>
     <Reference Include="0Harmony"><HintPath>$(GameData)\0Harmony.dll</HintPath><Private>false</Private></Reference>

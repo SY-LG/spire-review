@@ -3,7 +3,7 @@ using MegaCrit.Sts2.Core.CardSelection;
 using MegaCrit.Sts2.Core.Entities.Multiplayer;
 using MegaCrit.Sts2.Core.Nodes.Combat;
 
-namespace SpireReviewRecorder;
+namespace SpireReview;
 
 public static partial class Recorder
 {

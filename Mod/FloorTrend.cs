@@ -1,7 +1,7 @@
 using Godot;
 using System.Text.Json;
 
-namespace SpireReviewRecorder;
+namespace SpireReview;
 
 internal static class FloorTrend
 {

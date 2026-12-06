@@ -14,7 +14,7 @@ using MegaCrit.Sts2.Core.Rewards;
 using MegaCrit.Sts2.Core.Runs;
 using SpireHost.Driver;
 
-namespace SpireReviewRecorder;
+namespace SpireReview;
 
 public static partial class Recorder
 {

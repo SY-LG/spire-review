@@ -28,6 +28,10 @@ def register(journal, run_id, model_hash, output):
         tmp.unlink(missing_ok=True)
 
 
+def default_report_path(journal, header, model_hash):
+    return journal.parent / "reports" / f"{header['historyStartTime']}-{header['character']}-{model_hash[:12]}.json"
+
+
 def resolve_report(journal, models):
     with journal.open("rb") as stream:
         header = json.loads(stream.readline())
@@ -45,9 +49,9 @@ def resolve_report(journal, models):
             digest.update(block)
     key = digest.hexdigest()
     index = association(journal, run_id, key)
-    default = journal.with_suffix(f".{key}.json")
-    candidates = [default, Path(__file__).resolve().parents[1] / "reviews-v22" /
-                  f"profile{header['profile']}-{header['historyStartTime']}-{character}.json"]
+    default = default_report_path(journal, header, key)
+    legacy = journal.with_suffix(f".{key}.json")
+    candidates = [default, legacy]
     if index.is_file():
         try:
             candidates.insert(0, Path(json.loads(index.read_text(encoding="utf8"))))

@@ -7,7 +7,7 @@ using SpireAdvisor.Decisions;
 using SpireHost.Driver;
 using SpireHost.Driver.Combat;
 
-namespace SpireReviewRecorder;
+namespace SpireReview;
 
 internal static class ExecutionDecision
 {

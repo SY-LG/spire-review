@@ -3,9 +3,9 @@ using Godot;
 using MegaCrit.Sts2.Core.Map;
 using MegaCrit.Sts2.Core.Nodes.Screens.Map;
 using MegaCrit.Sts2.Core.Rooms;
-using static SpireReviewRecorder.HistoryReader;
+using static SpireReview.HistoryReader;
 
-namespace SpireReviewRecorder;
+namespace SpireReview;
 
 internal static class HistoryMap
 {

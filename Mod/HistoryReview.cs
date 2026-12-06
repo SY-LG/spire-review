@@ -12,7 +12,7 @@ using MegaCrit.Sts2.Core.Nodes.Screens.RunHistoryScreen;
 using MegaCrit.Sts2.Core.Runs;
 using MegaCrit.Sts2.Core.Saves;
 
-namespace SpireReviewRecorder;
+namespace SpireReview;
 
 public static partial class Recorder
 {

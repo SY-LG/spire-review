@@ -1,5 +1,5 @@
 using System.Text.Json;
-using SpireReviewRecorder;
+using SpireReview;
 
 internal static class JournalTest
 {

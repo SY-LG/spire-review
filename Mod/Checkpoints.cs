@@ -6,7 +6,7 @@ using MegaCrit.Sts2.Core.Runs;
 using MegaCrit.Sts2.Core.Saves;
 using MegaCrit.Sts2.Core.Saves.Managers;
 
-namespace SpireReviewRecorder;
+namespace SpireReview;
 
 public static partial class Recorder
 {

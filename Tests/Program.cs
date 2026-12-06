@@ -1,7 +1,7 @@
 using System.Runtime.CompilerServices;
 using System.Runtime.Loader;
 using HarmonyLib;
-using SpireReviewRecorder;
+using SpireReview;
 
 internal class Program
 {
