@@ -426,14 +426,32 @@ def serve(args):
     }), encoding="utf-8")
 
     def watchdog():
-        while True:
-            time.sleep(5.0)
-            if args.parent_pid > 0 and not pid_alive(args.parent_pid):
-                server.shutdown()
-                return
-            if time.monotonic() - daemon.last_activity > args.idle_timeout:
-                server.shutdown()
-                return
+        parent_handle = None
+        if os.name == "nt" and args.parent_pid > 0:
+            SYNCHRONIZE = 0x00100000
+            parent_handle = ctypes.windll.kernel32.OpenProcess(SYNCHRONIZE, False, args.parent_pid)
+        try:
+            while True:
+                if parent_handle:
+                    # Blocks up to 500ms, wakes up IMMEDIATELY (0ms latency) the instant parent game exits.
+                    res = ctypes.windll.kernel32.WaitForSingleObject(parent_handle, 500)
+                    if res != 0x00000102:  # not WAIT_TIMEOUT -> parent exited
+                        daemon._stop_worker()
+                        server.shutdown()
+                        return
+                else:
+                    time.sleep(0.5)
+                    if args.parent_pid > 0 and not pid_alive(args.parent_pid):
+                        daemon._stop_worker()
+                        server.shutdown()
+                        return
+                if time.monotonic() - daemon.last_activity > args.idle_timeout:
+                    daemon._stop_worker()
+                    server.shutdown()
+                    return
+        finally:
+            if parent_handle:
+                ctypes.windll.kernel32.CloseHandle(parent_handle)
 
     threading.Thread(target=watchdog, daemon=True).start()
     try:
