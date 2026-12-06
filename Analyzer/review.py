@@ -253,7 +253,9 @@ def map_snapshot(frame, rows):
     targets = [int(frame.actions[i][ActionCol.SRC_ROW])
                if map_destination(frame, i, row.get("source")) is not None else None
                for i, row in enumerate(rows)]
-    return dict(actIndex=int(frame.gvals[G.ACT_INDEX]), nodes=nodes, edges=edges, targets=targets)
+    boss_vid = int(frame.gvals[G.BOSS_ENCOUNTER])
+    boss_id = vocab.name("encounter", boss_vid) if boss_vid > 1 else None
+    return dict(actIndex=int(frame.gvals[G.ACT_INDEX]), bossId=boss_id, nodes=nodes, edges=edges, targets=targets)
 
 
 def shop_snapshot(raw):

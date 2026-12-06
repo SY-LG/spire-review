@@ -138,7 +138,10 @@ internal static class HistoryMap
         int actIndex = Get(map, "actIndex").GetInt32();
         var act = ResolveAct(acts, actIndex);
         var ancientArt = ResolveAncientIcons((uint)actIndex < actAncients.Length ? actAncients[actIndex] : null, actIndex);
-        var bossArt = ResolveBossIcons((uint)actIndex < actBosses.Length ? actBosses[actIndex] : null);
+        string? bossEntry = Get(map, "bossId") is { ValueKind: JsonValueKind.String } bid && !string.IsNullOrEmpty(bid.GetString())
+            ? bid.GetString()
+            : ((uint)actIndex < actBosses.Length ? actBosses[actIndex] : null);
+        var bossArt = ResolveBossIcons(bossEntry);
 
         var points = Get(map, "nodes").EnumerateArray().Select(n => ReadPoint(n, ancientArt, bossArt)).ToArray();
         if (points.Length == 0) return;
