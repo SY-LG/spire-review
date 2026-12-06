@@ -47,7 +47,9 @@ PASSIVE.update(
         "BAG_OF_MARBLES",
         "BAG_OF_PREPARATION",
         "BLOOD_VIAL",
+        "BRONZE_SCALES",
         "CANDELABRA",
+        "FAKE_ANCHOR",
         "FAKE_HAPPY_FLOWER",
         "FAKE_MANGO",
         "FUR_COAT",
@@ -60,6 +62,7 @@ PASSIVE.update(
         "LANTERN",
         "LARGE_CAPSULE",
         "LETTER_OPENER",
+        "MANGO",
         "MEAL_TICKET",
         "MINIATURE_CANNON",
         "NEOWS_BONES",
@@ -98,8 +101,10 @@ ACQUIRE_PASSIVE = {
     "BAG_OF_MARBLES",
     "BAG_OF_PREPARATION",
     "BLOOD_VIAL",
+    "BRONZE_SCALES",
     "CANDELABRA",
     "CENTENNIAL_PUZZLE",
+    "FAKE_ANCHOR",
     "FUNERARY_MASK",
     "GOLD_PLATED_CABLES",
     "HORN_CLEAT",
@@ -118,121 +123,20 @@ ACQUIRE_PASSIVE = {
     "TWISTED_FUNNEL",
     "VAJRA",
 }
-ORDINARY_CARDS = {
-    "ACCELERANT",
-    "AFTERLIFE",
-    "ALCHEMIZE",
-    "ANTICIPATE",
-    "AUTOMATION",
-    "BACKFLIP",
-    "BACKSTAB",
-    "BALL_LIGHTNING",
-    "BARRAGE",
-    "BEAM_CELL",
-    "BEAT_DOWN",
-    "BLIGHT_STRIKE",
-    "BOOST_AWAY",
-    "BULK_UP",
-    "CALAMITY",
-    "CALCIFY",
-    "CHARGE_BATTERY",
-    "CHILL",
-    "COLD_SNAP",
-    "COMPACT",
-    "COOLHEADED",
-    "DANSE_MACABRE",
-    "DARK_SHACKLES",
-    "DASH",
-    "DEADLY_POISON",
-    "DEATH_MARCH",
-    "DEBILITATE",
-    "DEFLECT",
-    "DEFY",
-    "DIRGE",
-    "DODGE_AND_ROLL",
-    "DRAMATIC_ENTRANCE",
-    "ECHOING_SLASH",
-    "ENTROPY",
-    "EXPOSE",
-    "FASTEN",
-    "FEAR",
-    "FERAL",
-    "FETCH",
-    "FINESSE",
-    "FLASH_OF_STEEL",
-    "FOCUSED_STRIKE",
-    "FOOTWORK",
-    "GLASSWORK",
-    "GOLD_AXE",
-    "GO_FOR_THE_EYES",
-    "GRAVEBLAST",
-    "GRAVE_WARDEN",
-    "HAILSTORM",
-    "HIDDEN_GEM",
-    "HIGH_FIVE",
-    "HOLOGRAM",
-    "INVOKE",
-    "JACKPOT",
-    "JACK_OF_ALL_TRADES",
-    "LEADING_STRIKE",
-    "LEAP",
-    "LETHALITY",
-    "LIGHTNING_ROD",
-    "MAYHEM",
-    "MIND_BLAST",
-    "NEGATIVE_PULSE",
-    "NOSTALGIA",
-    "NOXIOUS_FUMES",
-    "PAGESTORM",
-    "PANIC_BUTTON",
-    "PARSE",
-    "PIERCING_WAIL",
-    "POKE",
-    "POUNCE",
-    "PRECISE_CUT",
-    "PRODUCTION",
-    "PROWESS",
-    "PULL_AGGRO",
-    "PUTREFY",
-    "REFRACT",
-    "REND",
-    "RESTLESSNESS",
-    "ROLLING_BOULDER",
-    "SALVO",
-    "SCAVENGE",
-    "SECRET_TECHNIQUE",
-    "SECRET_WEAPON",
-    "SHOCKWAVE",
-    "SIC_EM",
-    "SIDESTEP",
-    "SLEIGHT_OF_FLESH",
-    "SNAP",
-    "SOW",
-    "SPEEDSTER",
-    "SPLASH",
-    "SUBROUTINE",
-    "SUCKER_PUNCH",
-    "TESLA_COIL",
-    "THE_BOMB",
-    "THE_GAMBIT",
-    "TRASH_TO_TREASURE",
-    "ULTIMATE_STRIKE",
-    "VEILPIERCER",
-    "WHITE_NOISE",
-    "WISP",
+# Verified v114 relics whose only pickup effect is deterministic CreatureCmd.GainMaxHp(val).
+MAX_HP_RELICS = {
+    "STRAWBERRY": 7,
+    "PEAR": 10,
+    "MANGO": 14,
+    "FAKE_MANGO": 3,
 }
-# Combat potions without an out-of-combat use action.
-COMBAT_POTIONS = {
-    "COLORLESS_POTION",
-    "POWER_POTION",
-    "FYSH_OIL",
-    "FIRE_POTION",
-    "BLOCK_POTION",
-    "ENERGY_POTION",
-    "ATTACK_POTION",
-    "SKILL_POTION",
-    "DEXTERITY_POTION",
-    "STRENGTH_POTION",
+# Verified v114 PotionUsage.AnyTime potions (all other potions have no out-of-combat use action).
+OUT_OF_COMBAT_POTIONS = {
+    "AMBERGRIS",
+    "BLOOD_POTION",
+    "ENTROPIC_BREW",
+    "FOUL_POTION",
+    "FRUIT_JUICE",
 }
 
 
@@ -339,19 +243,22 @@ def transition(frame, index, vocab, costs, *, remove=None):
             raise Unsupported("删牌或额外选项需要独立选牌结算")
         row = groups[table][j][1] if table in ids else None
         if table == T.POTIONS:
-            if vocab.name("potion", int(row[P.POTION_ID])) not in COMBAT_POTIONS:
-                raise Unsupported("该药水的局外可用性尚未验证")
+            if vocab.name("potion", int(row[P.POTION_ID])) in OUT_OF_COMBAT_POTIONS:
+                raise Unsupported("该药水可在局外使用，暂不支持独立结算")
             free = sorted(set(range(seat[S.POTION_SLOTS])) - owned_slots)
             if not free:
                 raise Unsupported("药水栏已满")
             row[P.ZONE], row[P.SLOT], row[P.FLAGS] = ItemZone.OWNED, free[0], 2
         elif table == T.RELICS:
-            if vocab.name("relic", int(row[R.RELIC_ID])) not in ACQUIRE_PASSIVE:
+            relic_name = vocab.name("relic", int(row[R.RELIC_ID]))
+            if relic_name in MAX_HP_RELICS:
+                gain = MAX_HP_RELICS[relic_name]
+                seat[S.MAX_HP] += gain
+                seat[S.HP] += gain
+            elif relic_name not in ACQUIRE_PASSIVE:
                 raise Unsupported("该遗物的获得效果需要原生结算")
             row[R.ZONE], row[R.POS] = ItemZone.OWNED, len(owned)
         elif table == T.CARDS:
-            if vocab.name("card", int(row[C.CARD_ID])) not in ORDINARY_CARDS:
-                raise Unsupported("该牌的获得效果尚未验证")
             row[C.ZONE], row[C.POS] = 6, -1
             seat[S.DECK_COUNT] += 1
         seat[S.GOLD] -= offer[O.PRICE]

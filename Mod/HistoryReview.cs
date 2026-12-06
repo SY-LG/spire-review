@@ -58,13 +58,14 @@ public static partial class Recorder
                 SaveManager.Instance.CurrentProfileId)), "spire-review");
             string id = RunIdentity(history.StartTime, character, history.Seed);
             var reader = new HistoryReader(__instance, button, Path.Combine(folder, $"{history.StartTime}-{id}.review.jsonl"), id, character,
-                history.MapPointHistory.Sum(act => act.Count), history.WasAbandoned ? "放弃" : history.Win ? "胜利" : "落败");
+                history.MapPointHistory.Sum(act => act.Count), history.WasAbandoned ? "放弃" : history.Win ? "胜利" : "落败",
+                history.Acts.ToArray());
             button.Connect(NClickableControl.SignalName.Released, Callable.From<NButton>(_ => reader.Open()));
         }
     }
 }
 
-internal sealed class HistoryReader(Node screen, NButton button, string journal, string id, string character, int finalFloor, string outcome)
+internal sealed class HistoryReader(Node screen, NButton button, string journal, string id, string character, int finalFloor, string outcome, MegaCrit.Sts2.Core.Models.ModelId[] acts)
 {
     private CanvasLayer? overlay;
     private VBoxContainer? body;
@@ -349,7 +350,7 @@ internal sealed class HistoryReader(Node screen, NButton button, string journal,
             if (current < 0) return;
             var step = steps[current];
             var actual = Items(Get(step, "actual", "rows"));
-            HistoryMap.Open(screen, theme!, step,
+            HistoryMap.Open(screen, theme!, step, acts,
                 actual.Length == 1 ? ActionText(step, actual[0]) : "未确认",
                 ActionText(step, Get(step, "recommendedRow")));
         };
@@ -484,6 +485,44 @@ internal sealed class HistoryReader(Node screen, NButton button, string journal,
                 Color? bg = isMine || isRec ? null : ReviewTheme.CardInnerBg;
                 handFlow.AddChild(ReviewTheme.MakePill($"{idx + 1}. {Card(hand[idx])}", accent, 13, bg));
             }
+        }
+
+        // Event room context card (native localized event title, story, and all options)
+        if (ExtractEventInfo(s) is { } evInfo)
+        {
+            var evCard = ReviewTheme.MakeCard(ReviewTheme.CardInnerBg, ReviewTheme.GoldBorder, padH: 12, padV: 10);
+            var evBox = new VBoxContainer();
+            evBox.AddThemeConstantOverride("separation", 6);
+            evCard.AddChild(evBox);
+            evBox.AddChild(ReviewTheme.MakeLabel($"事件：{evInfo.EventTitle}", 15, ReviewTheme.Gold));
+            if (evInfo.PageDesc.Length > 0)
+                evBox.AddChild(ReviewTheme.MakeLabel(evInfo.PageDesc, 13, ReviewTheme.Muted, wrap: true));
+
+            foreach (var (rowIdx, optTitle, optDesc) in evInfo.Options)
+            {
+                bool isMine = playerRowSet.Contains(rowIdx);
+                bool isRec = rowIdx == bestRow;
+                Color border = isMine && isRec ? ReviewTheme.AgreeGreen
+                    : isMine ? ReviewTheme.PlayerBlue
+                    : isRec ? ReviewTheme.ModelPurple
+                    : ReviewTheme.CardBorder;
+                var optCard = ReviewTheme.MakeCard(ReviewTheme.PanelBg, border, padH: 10, padV: 6);
+                var optBox = new VBoxContainer();
+                optBox.AddThemeConstantOverride("separation", 3);
+                optCard.AddChild(optBox);
+
+                var optHead = new HBoxContainer();
+                optHead.AddThemeConstantOverride("separation", 6);
+                optHead.AddChild(ReviewTheme.MakeLabel(optTitle, 14, ReviewTheme.Cream, wrap: true));
+                if (isMine) optHead.AddChild(ReviewTheme.MakePill("我的选择", ReviewTheme.PlayerBlue, 11));
+                if (isRec) optHead.AddChild(ReviewTheme.MakePill("模型首选", ReviewTheme.ModelPurple, 11));
+                optBox.AddChild(optHead);
+
+                if (optDesc.Length > 0)
+                    optBox.AddChild(ReviewTheme.MakeLabel(optDesc, 12, ReviewTheme.Muted, wrap: true));
+                evBox.AddChild(optCard);
+            }
+            leftCol.AddChild(evCard);
         }
 
         // Candidates (card select / reward)

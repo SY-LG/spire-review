@@ -98,11 +98,15 @@ internal static class StepFormatter
             _ => "操作"
         };
         string name = Get(row, "label").ToString();
-        if (Get(row, "kind").ToString() == "PotionSlot" &&
-            Get(s, "shopSnapshot", "belt", Get(row, "source").ToString()) is { ValueKind: JsonValueKind.String } potionName)
-            name = potionName.ToString();
-        if (Get(row, "verb").ToString() == "13" && Get(s, "kind").ToString() == "Shop")
-            return "离开商店";
+        if (Get(row, "verb").ToString() == "13")
+            return Get(s, "kind").ToString() == "Shop" ? "离开商店" : "继续";
+        if (Get(row, "kind").ToString() == "PotionSlot")
+        {
+            if (Get(s, "shopSnapshot", "belt", Get(row, "source").ToString()) is { ValueKind: JsonValueKind.String } potionName)
+                name = potionName.ToString();
+            else if (name is "" or "Player")
+                name = "";
+        }
 
         var hand = Items(Get(s, "publicView", "hand"));
         int slot = Array.FindIndex(hand, c => Get(row, "instance").ValueKind == JsonValueKind.Number &&
@@ -165,6 +169,41 @@ internal static class StepFormatter
     internal static bool IsAgreement(JsonElement s) =>
         Get(s, "status").ToString() == "analyzed" &&
         Get(s, "agreesWithFirst").ValueKind == JsonValueKind.True;
+
+    internal static string StripMarkup(string text)
+    {
+        if (string.IsNullOrEmpty(text)) return "";
+        return System.Text.RegularExpressions.Regex.Replace(text, @"\[/?[a-zA-Z0-9_=#]+\]", "").Trim();
+    }
+
+    internal static (string EventTitle, string PageDesc, (int RowIndex, string Title, string Desc)[] Options)? ExtractEventInfo(JsonElement s)
+    {
+        if (Get(s, "kind").ToString() != "Event") return null;
+        var rows = Items(Get(s, "rows"));
+        var options = new List<(int, string, string)>();
+        string? eventId = null;
+        string? pagePrefix = null;
+        for (int i = 0; i < rows.Length; i++)
+        {
+            if (Get(rows[i], "kind").ToString() != "EventOption") continue;
+            string label = Get(rows[i], "label").ToString();
+            if (string.IsNullOrEmpty(label)) continue;
+            int pageIdx = label.IndexOf(".pages.", StringComparison.Ordinal);
+            int optIdx = label.IndexOf(".options.", StringComparison.Ordinal);
+            if (pageIdx > 0 && eventId == null)
+                eventId = label[..pageIdx];
+            if (optIdx > 0 && pagePrefix == null)
+                pagePrefix = label[..optIdx];
+
+            string optTitle = StripMarkup(Loc("events", label + ".title", ItemName(label)));
+            string optDesc = StripMarkup(Loc("events", label + ".description", ""));
+            options.Add((i, optTitle, optDesc));
+        }
+        if (options.Count == 0) return null;
+        string eventTitle = eventId != null ? StripMarkup(Loc("events", eventId + ".title", eventId)) : "事件";
+        string pageDesc = pagePrefix != null ? StripMarkup(Loc("events", pagePrefix + ".description", "")) : "";
+        return (eventTitle, pageDesc, options.ToArray());
+    }
 
     internal static string[] Phases(JsonElement[] steps)
     {
