@@ -328,8 +328,12 @@ class WarmReplayDaemon:
             self.last_activity = time.monotonic()
             return result
 
-    def run_job(self, mcr_path: Path, model_path: Path, output_path: Path | None = None):
-        res = self._run_worker_job({"type": "run", "mcr": mcr_path.resolve().as_posix()}, model_path, output_path)
+    def run_job(self, mcr_path: Path, model_path: Path, output_path: Path | None = None, from_turn: int = 1):
+        res = self._run_worker_job(
+            {"type": "run", "mcr": mcr_path.resolve().as_posix(), "fromTurn": max(1, int(from_turn))},
+            model_path,
+            output_path,
+        )
         res["mcr"] = mcr_path.name
         return res
 
@@ -377,6 +381,7 @@ def serve(args):
                         Path(req["mcr"]),
                         Path(req["model"]),
                         Path(req["output"]) if req.get("output") else None,
+                        from_turn=int(req.get("fromTurn", 1)),
                     )
                     resp = {"ok": True, "result": res}
             except Exception as exc:

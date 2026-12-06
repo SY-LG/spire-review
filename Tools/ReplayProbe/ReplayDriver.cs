@@ -49,7 +49,7 @@ public static class ReplayDriver
 
     static void Postfix(CombatReplay replay, SceneTree sceneTree, List<CombatReplayEvent> __state,
         ref Task __result) => __result = ModelTakeover.IsActive
-            ? ModelTakeover.Run(__result, replay, sceneTree)
+            ? ModelTakeover.Run(__result, replay, __state, sceneTree)
             : Play(__result, replay, __state, sceneTree);
 
     static async Task Play(Task setup, CombatReplay replay, List<CombatReplayEvent> events, SceneTree tree)

@@ -292,16 +292,29 @@ def shop_snapshot(raw):
 
 def combat_view(raw, view):
     from spire.proto import parse_frame
-    from spire.schema import CreatureCol as C, CreatureKind, IntentCol as I, Table
+    from spire.schema import (CreatureCol as C, CreatureKind, IntentCol as I,
+                              OrbCol as O, SeatCol as S, Table)
     frame = parse_frame(raw)
     vocab = display_vocab()
     enemies = [dict(enemy) for enemy in view.get("enemies") or []]
     if frame.vocab_hash != vocab.hash:
         return view
+    allies = []
     # POS is the index in CombatState.Enemies in both capture paths.
     for owner, creature in enumerate(frame.tables[Table.CREATURES]):
+        kind = creature[C.KIND]
+        if kind == CreatureKind.PET:
+            hp = int(creature[C.HP])
+            allies.append(dict(
+                model=vocab.name("monster", int(creature[C.MODEL_ID])),
+                hp=hp if hp >= 0 else 0,
+                maxHp=int(creature[C.MAX_HP]),
+                block=int(creature[C.BLOCK]),
+                alive=bool(creature[C.ALIVE]),
+            ))
+            continue
         pos = int(creature[C.POS])
-        if creature[C.KIND] != CreatureKind.ENEMY or not 0 <= pos < len(enemies):
+        if kind != CreatureKind.ENEMY or not 0 <= pos < len(enemies):
             continue
         enemy = enemies[pos]
         if vocab.name("monster", int(creature[C.MODEL_ID])) != enemy.get("model"):
@@ -312,7 +325,22 @@ def combat_view(raw, view):
             if int(intent[I.OWNER_ROW]) == owner:
                 enemy["intents"].append(dict(kind=vocab.name("enum:IntentType", int(intent[I.INTENT_TYPE])),
                                              damage=int(intent[I.DMG_SEAT0]), hits=int(intent[I.HITS])))
-    return {**view, "enemies": enemies}
+    extra = {}
+    if len(frame.tables[Table.SEATS]) > 0:
+        seat = frame.tables[Table.SEATS][0]
+        stars = int(seat[S.STARS])
+        orb_cap = int(seat[S.ORB_CAPACITY])
+        if stars > 0:
+            extra["stars"] = stars
+        if orb_cap > 0:
+            extra["orbCapacity"] = orb_cap
+    orbs = [dict(orb=vocab.name("orb", int(o[O.ORB_ID])), passive=int(o[O.PASSIVE]), evoke=int(o[O.EVOKE]))
+            for o in frame.tables[Table.ORBS] if int(o[O.SEAT]) == 0]
+    if orbs:
+        extra["orbs"] = orbs
+    if allies:
+        extra["allies"] = allies
+    return {**view, "enemies": enemies, **extra}
 
 
 def shop_continuation(events, start, fmt, model, actions, choices):

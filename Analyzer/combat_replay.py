@@ -81,6 +81,7 @@ def main():
     parser.add_argument("--game", default=Path(r"D:\Programs\Steam\steamapps\common\Slay the Spire 2"), type=Path)
     parser.add_argument("--dotnet", default=find_dotnet())
     parser.add_argument("--output", type=Path)
+    parser.add_argument("--from-turn", type=int, default=1, help="Turn number from which the model takes over (default 1)")
     parser.add_argument("--parent-pid", type=int, default=0, help="Auto-shutdown daemon when this PID exits")
     parser.add_argument("--idle-timeout", type=float, default=600.0)
     args = parser.parse_args()
@@ -119,6 +120,7 @@ def main():
         "mcr": str(args.mcr.resolve()),
         "model": str(args.model.resolve()),
         "output": str(args.output.resolve()) if args.output else None,
+        "fromTurn": max(1, int(args.from_turn)),
     })
     if not resp.get("ok"):
         sys.exit(resp.get("error", "Warm combat replay failed"))

@@ -102,7 +102,7 @@ internal static class CombatReplayView
     }
 
     internal static void Open(Node host, Theme theme, string journalPath, string runId, string character,
-        int floor, int combatIndex, string mcrPath, JsonElement[] playerCombatSteps)
+        int floor, int combatIndex, string mcrPath, JsonElement[] playerCombatSteps, int focusTurn = 1)
     {
         var (_, body, _) = ReviewTheme.CreateOverlay(
             host,
@@ -113,50 +113,99 @@ internal static class CombatReplayView
             layerOrder: 105);
 
         string reviewDir = Path.GetDirectoryName(journalPath)!;
-        string cachePath = Path.Combine(reviewDir, "reports", $"combat-{runId}-f{floor}-c{combatIndex}.json");
+        int currentFromTurn = 1;
+        int loadToken = 0;
 
-        if (File.Exists(cachePath))
+        Button? fullBtn = null;
+        Button? midBtn = null;
+
+        if (focusTurn > 1)
         {
-            try
-            {
-                using var doc = JsonDocument.Parse(File.ReadAllBytes(cachePath));
-                RenderComparison(body, playerCombatSteps, doc.RootElement.Clone());
-                return;
-            }
-            catch { }
+            var modeBar = new HBoxContainer();
+            modeBar.AddThemeConstantOverride("separation", 8);
+            body.AddChild(modeBar);
+            modeBar.AddChild(ReviewTheme.MakeLabel(T("推演起点：", "Takeover Start:"), 13, ReviewTheme.Muted));
+            fullBtn = new Button { Text = T("从第 1 回合整场重打", "Full Replay (Turn 1)") };
+            midBtn = new Button { Text = T($"从第 {focusTurn} 回合接管", $"Take Over from Turn {focusTurn}") };
+            modeBar.AddChild(fullBtn);
+            modeBar.AddChild(midBtn);
         }
 
-        var statusCard = ReviewTheme.MakeCard(padH: 20, padV: 24);
-        var statusLbl = ReviewTheme.MakeLabel(
-            T("正在后台静音引擎中由模型接管重打本场战斗（首次预热约 25 秒，后续场次约 5~8 秒）...",
-              "Running model takeover in warm headless engine (~25s first time, ~5-8s afterwards)..."),
-            15, ReviewTheme.Gold, wrap: true);
-        statusCard.AddChild(statusLbl);
-        body.AddChild(statusCard);
+        var contentHost = new VBoxContainer { SizeFlagsVertical = Control.SizeFlags.ExpandFill, SizeFlagsHorizontal = Control.SizeFlags.ExpandFill };
+        contentHost.AddThemeConstantOverride("separation", 10);
+        body.AddChild(contentHost);
 
-        RunAsync(body, statusLbl, mcrPath, character, cachePath, playerCombatSteps);
+        void RefreshButtons()
+        {
+            if (fullBtn != null) fullBtn.Disabled = currentFromTurn == 1;
+            if (midBtn != null) midBtn.Disabled = currentFromTurn == focusTurn;
+        }
+
+        void LoadMode(int fromTurn)
+        {
+            currentFromTurn = fromTurn;
+            int myToken = ++loadToken;
+            RefreshButtons();
+            foreach (var child in contentHost.GetChildren())
+            {
+                contentHost.RemoveChild(child);
+                child.QueueFree();
+            }
+
+            string suffix = fromTurn > 1 ? $"-t{fromTurn}" : "";
+            string cachePath = Path.Combine(reviewDir, "reports", $"combat-{runId}-f{floor}-c{combatIndex}{suffix}.json");
+
+            if (File.Exists(cachePath))
+            {
+                try
+                {
+                    using var doc = JsonDocument.Parse(File.ReadAllBytes(cachePath));
+                    RenderComparison(contentHost, playerCombatSteps, doc.RootElement.Clone(), focusTurn, fromTurn);
+                    return;
+                }
+                catch { }
+            }
+
+            var statusCard = ReviewTheme.MakeCard(padH: 20, padV: 24);
+            var statusLbl = ReviewTheme.MakeLabel(
+                fromTurn > 1
+                    ? T($"正在后台静音引擎中先复现第 1~{fromTurn - 1} 回合实战，再由模型自第 {fromTurn} 回合接管...",
+                        $"Replaying turns 1-{fromTurn - 1} then handing off to model at turn {fromTurn}...")
+                    : T("正在后台静音引擎中由模型接管重打本场战斗（首次预热约 25 秒，后续场次约 5~8 秒）...",
+                        "Running model takeover in warm headless engine (~25s first time, ~5-8s afterwards)..."),
+                15, ReviewTheme.Gold, wrap: true);
+            statusCard.AddChild(statusLbl);
+            contentHost.AddChild(statusCard);
+
+            RunAsync(contentHost, statusLbl, mcrPath, character, cachePath, playerCombatSteps, focusTurn, fromTurn, () => loadToken == myToken);
+        }
+
+        if (fullBtn != null) fullBtn.Pressed += () => LoadMode(1);
+        if (midBtn != null) midBtn.Pressed += () => LoadMode(focusTurn);
+
+        LoadMode(1);
     }
 
     private static async void RunAsync(VBoxContainer body, Label statusLbl, string mcrPath, string character,
-        string cachePath, JsonElement[] playerCombatSteps)
+        string cachePath, JsonElement[] playerCombatSteps, int focusTurn, int fromTurn, Func<bool> isCurrent)
     {
         if (!activeRuns.TryGetValue(cachePath, out var job))
-            activeRuns[cachePath] = job = Task.Run(() => ExecuteReplay(mcrPath, character, cachePath));
+            activeRuns[cachePath] = job = Task.Run(() => ExecuteReplay(mcrPath, character, cachePath, fromTurn));
 
         try
         {
             var modelData = await job;
-            if (!GodotObject.IsInstanceValid(body)) return;
+            if (!GodotObject.IsInstanceValid(body) || !isCurrent()) return;
             foreach (var child in body.GetChildren())
             {
                 body.RemoveChild(child);
                 child.QueueFree();
             }
-            RenderComparison(body, playerCombatSteps, modelData);
+            RenderComparison(body, playerCombatSteps, modelData, focusTurn, fromTurn);
         }
         catch (Exception ex)
         {
-            if (GodotObject.IsInstanceValid(statusLbl))
+            if (GodotObject.IsInstanceValid(statusLbl) && isCurrent())
             {
                 statusLbl.Text = T("模型重打失败 · ", "Model takeover failed · ") + ex.Message;
                 statusLbl.AddThemeColorOverride("font_color", ReviewTheme.DisagreeRed);
@@ -169,7 +218,7 @@ internal static class CombatReplayView
         }
     }
 
-    private static JsonElement ExecuteReplay(string mcrPath, string character, string cachePath)
+    private static JsonElement ExecuteReplay(string mcrPath, string character, string cachePath, int fromTurn)
     {
         var env = EnvironmentResolver.Resolve();
         if (string.IsNullOrEmpty(env.PythonPath) || string.IsNullOrEmpty(env.ModelsDir))
@@ -196,6 +245,11 @@ internal static class CombatReplayView
         info.ArgumentList.Add(env.GameDir);
         info.ArgumentList.Add("--output");
         info.ArgumentList.Add(cachePath);
+        if (fromTurn > 1)
+        {
+            info.ArgumentList.Add("--from-turn");
+            info.ArgumentList.Add(fromTurn.ToString());
+        }
         info.ArgumentList.Add("--parent-pid");
         info.ArgumentList.Add(System.Environment.ProcessId.ToString());
         info.ArgumentList.Add("--idle-timeout");
@@ -211,7 +265,7 @@ internal static class CombatReplayView
         return doc.RootElement.Clone();
     }
 
-    private static void RenderComparison(VBoxContainer body, JsonElement[] playerSteps, JsonElement modelData)
+    private static void RenderComparison(VBoxContainer body, JsonElement[] playerSteps, JsonElement modelData, int focusTurn, int fromTurn)
     {
         // Aggregate player turns from recorded steps
         var playerTurns = new SortedDictionary<int, List<JsonElement>>();
@@ -224,7 +278,11 @@ internal static class CombatReplayView
             }
         }
 
+        int effectiveFromTurn = Get(modelData, "fromTurn").ValueKind == JsonValueKind.Number
+            ? Math.Max(1, Get(modelData, "fromTurn").GetInt32())
+            : fromTurn;
         int mStartHp = Get(modelData, "startHp").ValueKind == JsonValueKind.Number ? Get(modelData, "startHp").GetInt32() : 0;
+        int mTakeoverHp = Get(modelData, "takeoverStartHp").ValueKind == JsonValueKind.Number ? Get(modelData, "takeoverStartHp").GetInt32() : mStartHp;
         int mFinalHp = Get(modelData, "finalHp").ValueKind == JsonValueKind.Number ? Get(modelData, "finalHp").GetInt32() : 0;
         int mLost = Get(modelData, "hpLost").ValueKind == JsonValueKind.Number ? Get(modelData, "hpLost").GetInt32() : 0;
         int mTurnsCount = Get(modelData, "turnsCount").ValueKind == JsonValueKind.Number ? Get(modelData, "turnsCount").GetInt32() : 0;
@@ -268,7 +326,9 @@ internal static class CombatReplayView
         mCard.AddChild(mBox);
         var mHead = new HBoxContainer();
         mHead.AddThemeConstantOverride("separation", 8);
-        mHead.AddChild(ReviewTheme.MakeLabel(T("模型整场重打", "Model Full Takeover"), 15, ReviewTheme.ModelPurple));
+        mHead.AddChild(ReviewTheme.MakeLabel(
+            effectiveFromTurn > 1 ? T($"模型自第 {effectiveFromTurn} 回合接管", $"Model Takeover (T{effectiveFromTurn}+)") : T("模型整场重打", "Model Full Takeover"),
+            15, ReviewTheme.ModelPurple));
         mHead.AddChild(ReviewTheme.MakePill(mVictory ? T("胜利", "Victory") : T("战败", "Defeat"), mVictory ? ReviewTheme.AgreeGreen : ReviewTheme.DisagreeRed, 12));
         mBox.AddChild(mHead);
         var mFlow = new HFlowContainer();
@@ -276,7 +336,10 @@ internal static class CombatReplayView
         mFlow.AddThemeConstantOverride("v_separation", 4);
         mFlow.AddChild(ReviewTheme.MakePill(T($"回合 {mTurnsCount}", $"{mTurnsCount} Turns"), ReviewTheme.Cream, 12, ReviewTheme.PanelBg));
         Color hpColor = mLost < pLost ? ReviewTheme.AgreeGreen : mLost > pLost ? ReviewTheme.DisagreeRed : ReviewTheme.HpRed;
-        mFlow.AddChild(ReviewTheme.MakePill(T($"血量 {mStartHp} → {mFinalHp}（净变化 {mFinalHp - mStartHp:+#;-#;0}）", $"HP {mStartHp} → {mFinalHp} ({mFinalHp - mStartHp:+#;-#;0})"), hpColor, 12));
+        string hpSummary = effectiveFromTurn > 1
+            ? T($"接管 {mTakeoverHp} → {mFinalHp}（全程 {mStartHp} → {mFinalHp}）", $"Takeover {mTakeoverHp} → {mFinalHp} (Total {mStartHp} → {mFinalHp})")
+            : T($"血量 {mStartHp} → {mFinalHp}（净变化 {mFinalHp - mStartHp:+#;-#;0}）", $"HP {mStartHp} → {mFinalHp} ({mFinalHp - mStartHp:+#;-#;0})");
+        mFlow.AddChild(ReviewTheme.MakePill(hpSummary, hpColor, 12));
         mFlow.AddChild(ReviewTheme.MakePill(T($"用药：{(mPotions.Length > 0 ? string.Join("、", mPotions) : "无")}", $"Potions: {(mPotions.Length > 0 ? string.Join(", ", mPotions) : "None")}"), ReviewTheme.Aqua, 12));
         mBox.AddChild(mFlow);
         banner.AddChild(mCard);
@@ -290,14 +353,42 @@ internal static class CombatReplayView
 
         var modelTurns = Items(Get(modelData, "turns")).ToDictionary(t => Get(t, "turn").GetInt32());
         int maxTurn = Math.Max(playerTurns.Keys.DefaultIfEmpty(0).Max(), modelTurns.Keys.DefaultIfEmpty(0).Max());
+        Control? focusCard = null;
 
         for (int t = 1; t <= maxTurn; t++)
         {
-            var turnCard = ReviewTheme.MakeCard(ReviewTheme.CardBg, ReviewTheme.CardBorder, 12, 10);
+            bool isFocused = t == focusTurn;
+            bool isTakeoverStart = effectiveFromTurn > 1 && t == effectiveFromTurn;
+            Color cardBorder = isFocused ? ReviewTheme.Gold : isTakeoverStart ? ReviewTheme.ModelPurple : ReviewTheme.CardBorder;
+            var turnCard = ReviewTheme.MakeCard(ReviewTheme.CardBg, cardBorder, 12, 10);
+            if (isFocused) focusCard = turnCard;
+
             var turnBox = new VBoxContainer();
             turnBox.AddThemeConstantOverride("separation", 8);
             turnCard.AddChild(turnBox);
-            turnBox.AddChild(ReviewTheme.MakeLabel(T($"第 {t} 回合", $"Turn {t}"), 14, ReviewTheme.Gold));
+
+            var turnHead = new HBoxContainer();
+            turnHead.AddThemeConstantOverride("separation", 8);
+            turnBox.AddChild(turnHead);
+            turnHead.AddChild(ReviewTheme.MakeLabel(T($"第 {t} 回合", $"Turn {t}"), 14, ReviewTheme.Gold));
+            if (isFocused)
+                turnHead.AddChild(ReviewTheme.MakePill(T("当前查看回合", "Focused Turn"), ReviewTheme.Gold, 11));
+            if (isTakeoverStart)
+                turnHead.AddChild(ReviewTheme.MakePill(T("★ 模型自本回合接管", "★ Model Takeover Starts"), ReviewTheme.ModelPurple, 11));
+
+            // Per-turn HP delta pill when both sides have end-of-turn HP
+            int? pTurnHp = playerTurns.TryGetValue(t, out var psForHp) && Get(psForHp[^1], "publicView", "hp").ValueKind == JsonValueKind.Number
+                ? Get(psForHp[^1], "publicView", "hp").GetInt32() : null;
+            int? mTurnHp = modelTurns.TryGetValue(t, out var mtForHp) && Get(mtForHp, "endState", "hp").ValueKind == JsonValueKind.Number
+                ? Get(mtForHp, "endState", "hp").GetInt32() : null;
+            if (pTurnHp.HasValue && mTurnHp.HasValue)
+            {
+                int diff = mTurnHp.Value - pTurnHp.Value;
+                if (diff != 0)
+                    turnHead.AddChild(ReviewTheme.MakePill(
+                        diff > 0 ? T($"回合末模型多 {diff} HP", $"Model +{diff} HP") : T($"回合末玩家多 {-diff} HP", $"Player +{-diff} HP"),
+                        diff > 0 ? ReviewTheme.AgreeGreen : ReviewTheme.EnergyOrange, 11));
+            }
 
             var cols = new HBoxContainer();
             cols.AddThemeConstantOverride("separation", 12);
@@ -336,7 +427,11 @@ internal static class CombatReplayView
             var mCol = new VBoxContainer { SizeFlagsHorizontal = Control.SizeFlags.ExpandFill };
             mCol.AddThemeConstantOverride("separation", 4);
             cols.AddChild(mCol);
-            if (modelTurns.TryGetValue(t, out var mTurn))
+            if (t < effectiveFromTurn)
+            {
+                mCol.AddChild(ReviewTheme.MakeLabel(T("（本回合沿用玩家实战录像）", "(Replayed from actual player log)"), 12, ReviewTheme.Subtle));
+            }
+            else if (modelTurns.TryGetValue(t, out var mTurn))
             {
                 var mChips = new HFlowContainer();
                 mChips.AddThemeConstantOverride("h_separation", 5);
@@ -368,6 +463,9 @@ internal static class CombatReplayView
 
             turnsList.AddChild(turnCard);
         }
+
+        if (focusCard != null && focusTurn > 1)
+            scroll.CallDeferred("ensure_control_visible", focusCard);
     }
 
     private static string FormatModelAction(JsonElement act)

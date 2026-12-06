@@ -384,6 +384,7 @@ internal sealed class HistoryReader(Node screen, NButton button, string journal,
             var cur = steps[current];
             int fl = Get(cur, "floor").ValueKind == JsonValueKind.Number ? Get(cur, "floor").GetInt32() : 0;
             int cb = Get(cur, "combat").ValueKind == JsonValueKind.Number ? Get(cur, "combat").GetInt32() : 0;
+            int focusTurn = Get(cur, "turn").ValueKind == JsonValueKind.Number ? Get(cur, "turn").GetInt32() : 1;
             string? mcr = Recorder.FindArchivedReplay(journal, id, fl, cb);
             if (mcr == null) return;
             var combatSteps = steps.Where(st =>
@@ -391,7 +392,7 @@ internal sealed class HistoryReader(Node screen, NButton button, string journal,
                 Get(st, "floor").ToString() == Get(cur, "floor").ToString() &&
                 Get(st, "combat").ToString() == Get(cur, "combat").ToString() &&
                 Get(st, "kind").ToString() is "Combat" or "CardSelect").ToArray();
-            CombatReplayView.Open(screen, theme!, journal, id, character, fl, cb, mcr, combatSteps);
+            CombatReplayView.Open(screen, theme!, journal, id, character, fl, cb, mcr, combatSteps, focusTurn);
         };
 
         mapButton.Pressed += () =>
@@ -469,6 +470,61 @@ internal sealed class HistoryReader(Node screen, NButton button, string journal,
             statsFlow.AddChild(ReviewTheme.MakePill($"格挡 {Get(view, "block")}", ReviewTheme.BlockBlue, 13));
         if (Get(view, "gold").ValueKind == JsonValueKind.Number)
             statsFlow.AddChild(ReviewTheme.MakePill($"金币 {Get(view, "gold")}", ReviewTheme.Gold, 13));
+        if (Get(view, "stars").ValueKind == JsonValueKind.Number && Get(view, "stars").GetInt32() > 0)
+            statsFlow.AddChild(ReviewTheme.MakePill(ReviewI18n.T($"星辰 ★{Get(view, "stars")}", $"Stars ★{Get(view, "stars")}"), ReviewTheme.Gold, 13));
+
+        // Orbs (Defect)
+        var orbs = Items(Get(view, "orbs"));
+        int orbCap = Get(view, "orbCapacity").ValueKind == JsonValueKind.Number ? Get(view, "orbCapacity").GetInt32() : 0;
+        if (orbCap > 0 || orbs.Length > 0)
+        {
+            leftCol.AddChild(ReviewTheme.MakeLabel(
+                ReviewI18n.T($"充能球（{orbs.Length}/{Math.Max(orbCap, orbs.Length)}）", $"Orbs ({orbs.Length}/{Math.Max(orbCap, orbs.Length)})"),
+                13, ReviewTheme.Muted));
+            var orbFlow = new HFlowContainer();
+            orbFlow.AddThemeConstantOverride("h_separation", 6);
+            orbFlow.AddThemeConstantOverride("v_separation", 6);
+            leftCol.AddChild(orbFlow);
+            foreach (var o in orbs)
+            {
+                string oid = Get(o, "orb").ToString();
+                string oname = Loc("orbs", oid + ".title", oid);
+                int passive = Get(o, "passive").ValueKind == JsonValueKind.Number ? Get(o, "passive").GetInt32() : 0;
+                int evoke = Get(o, "evoke").ValueKind == JsonValueKind.Number ? Get(o, "evoke").GetInt32() : 0;
+                orbFlow.AddChild(ReviewTheme.MakePill($"{oname} {passive}/{evoke}", ReviewTheme.Aqua, 12));
+            }
+            for (int empty = orbs.Length; empty < orbCap; empty++)
+                orbFlow.AddChild(ReviewTheme.MakePill(ReviewI18n.T("空槽", "Empty"), ReviewTheme.Subtle, 12, ReviewTheme.CardInnerBg));
+        }
+
+        // Allies / Pets (e.g. Necrobinder's Osty)
+        var allies = Items(Get(view, "allies"));
+        if (allies.Length > 0)
+        {
+            leftCol.AddChild(ReviewTheme.MakeLabel(ReviewI18n.T("友方召唤物", "Allies"), 13, ReviewTheme.Muted));
+            foreach (var ally in allies)
+            {
+                string model = Get(ally, "model").ToString();
+                string name = MonsterName(model);
+                bool alive = Get(ally, "alive").ValueKind != JsonValueKind.False;
+                var aCard = ReviewTheme.MakeCard(ReviewTheme.CardInnerBg, new Color(ReviewTheme.AgreeGreen.R, ReviewTheme.AgreeGreen.G, ReviewTheme.AgreeGreen.B, 0.45f), padH: 10, padV: 6);
+                var aRow = new HBoxContainer();
+                aRow.AddThemeConstantOverride("separation", 8);
+                aCard.AddChild(aRow);
+                var aName = ReviewTheme.MakeLabel(alive ? name : $"{name}（已倒下）", 14, alive ? ReviewTheme.Cream : ReviewTheme.Subtle);
+                aName.SizeFlagsHorizontal = Control.SizeFlags.ExpandFill;
+                aRow.AddChild(aName);
+                if (Get(ally, "hp").ValueKind == JsonValueKind.Number)
+                {
+                    var mhp = Get(ally, "maxHp");
+                    string hpTxt = mhp.ValueKind == JsonValueKind.Number ? $"HP {Get(ally, "hp")}/{mhp}" : $"HP {Get(ally, "hp")}";
+                    aRow.AddChild(ReviewTheme.MakePill(hpTxt, ReviewTheme.AgreeGreen, 12));
+                }
+                if (Get(ally, "block").ValueKind == JsonValueKind.Number && Get(ally, "block").GetInt32() > 0)
+                    aRow.AddChild(ReviewTheme.MakePill($"格挡 {Get(ally, "block")}", ReviewTheme.BlockBlue, 12));
+                leftCol.AddChild(aCard);
+            }
+        }
 
         // Enemies
         var enemies = Items(Get(view, "enemies"));

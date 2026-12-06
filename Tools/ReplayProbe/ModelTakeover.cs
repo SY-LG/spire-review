@@ -3,13 +3,17 @@ using System.Text;
 using System.Text.Json;
 using Godot;
 using HarmonyLib;
+using MegaCrit.Sts2.Core.CardSelection;
 using MegaCrit.Sts2.Core.Combat;
 using MegaCrit.Sts2.Core.Commands;
+using MegaCrit.Sts2.Core.Entities.Cards;
+using MegaCrit.Sts2.Core.Entities.Gold;
 using MegaCrit.Sts2.Core.Entities.Merchant;
 using MegaCrit.Sts2.Core.Entities.Multiplayer;
 using MegaCrit.Sts2.Core.Entities.Players;
 using MegaCrit.Sts2.Core.GameActions;
 using MegaCrit.Sts2.Core.GameActions.Multiplayer;
+using MegaCrit.Sts2.Core.Hooks;
 using MegaCrit.Sts2.Core.Logging;
 using MegaCrit.Sts2.Core.Models;
 using MegaCrit.Sts2.Core.Multiplayer.Replay;
@@ -31,6 +35,7 @@ internal static class ModelTakeover
     private static bool installed;
     private static bool combatWon;
     private static bool combatEnded;
+    private static bool replayingPrefix;
 
     // Persistent worker session state (when SPIRE_REVIEW_WORKER_SERVER is set)
     private static StreamWriter? workerWriter;
@@ -38,6 +43,7 @@ internal static class ModelTakeover
     private static TaskCompletionSource<bool>? currentRunDone;
     private static string? activeOutputPath;
     private static int activeResetFlags = 134216475;
+    private static int activeFromTurn = 1;
     private static FrameSource? cachedSource;
     private static int cachedResetFlags = -1;
 
@@ -78,7 +84,8 @@ internal static class ModelTakeover
     {
         static void Prefix(Player player, uint choiceId)
         {
-            pendingChoices.Enqueue((player, choiceId));
+            if (!replayingPrefix)
+                pendingChoices.Enqueue((player, choiceId));
         }
     }
 
@@ -87,7 +94,7 @@ internal static class ModelTakeover
     {
         static void Postfix(GenericHookGameAction action)
         {
-            if (RunManager.Instance.NetService.Type == MegaCrit.Sts2.Core.Multiplayer.Game.NetGameType.Replay)
+            if (!replayingPrefix && RunManager.Instance.NetService.Type == MegaCrit.Sts2.Core.Multiplayer.Game.NetGameType.Replay)
                 RunManager.Instance.ActionQueueSet.EnqueueWithoutSynchronizing(action);
         }
     }
@@ -97,7 +104,7 @@ internal static class ModelTakeover
     {
         static void Postfix(GameAction action)
         {
-            if (RunManager.Instance.NetService.Type == MegaCrit.Sts2.Core.Multiplayer.Game.NetGameType.Replay && action.Id.HasValue)
+            if (!replayingPrefix && RunManager.Instance.NetService.Type == MegaCrit.Sts2.Core.Multiplayer.Game.NetGameType.Replay && action.Id.HasValue)
                 RunManager.Instance.ActionQueueSet.ResumeActionWithoutSynchronizing(action.Id.Value);
         }
     }
@@ -219,6 +226,8 @@ internal static class ModelTakeover
                 activeOutputPath = root.GetProperty("output").GetString()!;
                 activeResetFlags = root.TryGetProperty("resetFlags", out var rf) && rf.ValueKind == JsonValueKind.Number
                     ? rf.GetInt32() : 134216475;
+                activeFromTurn = root.TryGetProperty("fromTurn", out var ft) && ft.ValueKind == JsonValueKind.Number
+                    ? Math.Max(1, ft.GetInt32()) : 1;
 
                 currentRunDone = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
                 try
@@ -258,13 +267,13 @@ internal static class ModelTakeover
         }
     }
 
-    internal static async Task Run(Task setup, CombatReplay replay, SceneTree tree)
+    internal static async Task Run(Task setup, CombatReplay replay, List<CombatReplayEvent> recordedEvents, SceneTree tree)
     {
         if (IsWorkerMode)
         {
             try
             {
-                await RunCore(setup, replay, tree, workerWriter!, workerReader!, activeOutputPath!, activeResetFlags);
+                await RunCore(setup, replay, recordedEvents, tree, workerWriter!, workerReader!, activeOutputPath!, activeResetFlags, activeFromTurn);
                 currentRunDone?.TrySetResult(true);
             }
             catch (Exception ex)
@@ -282,12 +291,14 @@ internal static class ModelTakeover
             string outputPath = System.Environment.GetEnvironmentVariable("SPIRE_REVIEW_MODEL_OUTPUT")!;
             int resetFlags = int.TryParse(System.Environment.GetEnvironmentVariable("SPIRE_REVIEW_RESET_FLAGS"), out int rf)
                 ? rf : 134216475;
+            int fromTurn = int.TryParse(System.Environment.GetEnvironmentVariable("SPIRE_REVIEW_FROM_TURN"), out int ft)
+                ? Math.Max(1, ft) : 1;
             var parts = serverAddr.Split(':');
             using var client = new TcpClient(parts[0], int.Parse(parts[1]));
             using var stream = client.GetStream();
             using var writer = new StreamWriter(stream, new UTF8Encoding(false)) { AutoFlush = true };
             using var reader = new StreamReader(stream, Encoding.UTF8);
-            await RunCore(setup, replay, tree, writer, reader, outputPath, resetFlags);
+            await RunCore(setup, replay, recordedEvents, tree, writer, reader, outputPath, resetFlags, fromTurn);
             tree.Quit(0);
         }
         catch (Exception ex)
@@ -297,14 +308,16 @@ internal static class ModelTakeover
         }
     }
 
-    private static async Task RunCore(Task setup, CombatReplay replay, SceneTree tree,
-        StreamWriter writer, StreamReader reader, string outputPath, int resetFlags)
+    private static async Task RunCore(Task setup, CombatReplay replay, List<CombatReplayEvent> recordedEvents, SceneTree tree,
+        StreamWriter writer, StreamReader reader, string outputPath, int resetFlags, int fromTurn)
     {
         combatWon = false;
         combatEnded = false;
+        replayingPrefix = fromTurn > 1;
         pendingChoices.Clear();
 
-        await setup;
+        try { await setup; }
+        finally { replay.events = recordedEvents; }
 
         var source = GetFrameSource(resetFlags);
         var scanner = new Scanner(source);
@@ -327,6 +340,74 @@ internal static class ModelTakeover
         int startHp = player.Creature.CurrentHp;
         int maxHp = player.Creature.MaxHp;
         var startPotions = player.PotionSlots.Where(p => p != null).Select(p => p!.Id.Entry).ToList();
+
+        // If taking over from a later turn (fromTurn > 1), replay the recorded prefix faithfully first
+        if (fromTurn > 1)
+        {
+            int expectedTurn = player.PlayerCombatState!.TurnNumber;
+            foreach (var entry in recordedEvents)
+            {
+                if (combatEnded || !CombatManager.Instance.IsInProgress) break;
+                if (player.PlayerCombatState?.TurnNumber >= fromTurn &&
+                    run.ActionQueueSynchronizer.CombatState == ActionSynchronizerCombatState.PlayPhase &&
+                    run.ActionExecutor.CurrentlyRunningAction == null &&
+                    run.ActionQueueSet.IsEmpty)
+                    break;
+
+                switch (entry.eventType)
+                {
+                    case CombatReplayEventType.GameAction:
+                        var action = entry.action!.ToGameAction(player);
+                        if (action.ActionType == GameActionType.CombatPlayPhaseOnly)
+                        {
+                            if (expectedTurn >= fromTurn)
+                            {
+                                // Wait until the target takeover turn's PlayPhase begins, then hand off to model
+                                ulong handoffStart = Time.GetTicksMsec();
+                                while (!combatEnded && CombatManager.Instance.IsInProgress &&
+                                       (player.PlayerCombatState?.TurnNumber != expectedTurn ||
+                                        run.ActionQueueSynchronizer.CombatState != ActionSynchronizerCombatState.PlayPhase ||
+                                        run.ActionExecutor.CurrentlyRunningAction != null ||
+                                        !run.ActionQueueSet.IsEmpty))
+                                {
+                                    if (Time.GetTicksMsec() - handoffStart > 30000)
+                                        throw new TimeoutException($"Timed out reaching takeover turn {fromTurn}");
+                                    await tree.ToSignal(tree, SceneTree.SignalName.ProcessFrame);
+                                }
+                                goto HandoffComplete;
+                            }
+                            ulong turnStart = Time.GetTicksMsec();
+                            while (player.PlayerCombatState?.TurnNumber != expectedTurn ||
+                                   run.ActionQueueSynchronizer.CombatState != ActionSynchronizerCombatState.PlayPhase)
+                            {
+                                if (!CombatManager.Instance.IsInProgress || Time.GetTicksMsec() - turnStart > 30000)
+                                    throw new InvalidOperationException($"Prefix replay did not reach turn {expectedTurn}");
+                                await tree.ToSignal(tree, SceneTree.SignalName.ProcessFrame);
+                            }
+                        }
+                        run.ActionQueueSet.EnqueueWithoutSynchronizing(action);
+                        if (entry.action is NetEndPlayerTurnAction end)
+                            expectedTurn = end.turnNumber + 1;
+                        break;
+                    case CombatReplayEventType.HookAction:
+                        run.ActionQueueSet.EnqueueWithoutSynchronizing(run.ActionQueueSynchronizer.GetHookActionForId(
+                            entry.hookId!.Value, player.NetId, entry.gameActionType!.Value));
+                        break;
+                    case CombatReplayEventType.ResumeAction:
+                        run.ActionQueueSet.ResumeActionWithoutSynchronizing(entry.actionId!.Value);
+                        break;
+                    case CombatReplayEventType.PlayerChoice:
+                        run.PlayerChoiceSynchronizer.ReceiveReplayChoice(player, entry.choiceId!.Value, entry.playerChoiceResult!.Value);
+                        break;
+                }
+            }
+        HandoffComplete:
+            replayingPrefix = false;
+            pendingChoices.Clear();
+            Log.Info($"ModelTakeover handed off at turn={player.PlayerCombatState?.TurnNumber} hp={player.Creature.CurrentHp}");
+        }
+        replayingPrefix = false;
+        int takeoverStartHp = player.Creature.CurrentHp;
         var potionsUsed = new List<string>();
         var turns = new Dictionary<int, TurnLog>();
         TurnLog GetTurn(int t) => turns.TryGetValue(t, out var log) ? log : turns[t] = new TurnLog { Turn = t };
@@ -575,6 +656,8 @@ internal static class ModelTakeover
         {
             status = combatEnded ? "completed" : "aborted",
             victory = combatWon || (finalHp > 0 && combatEnded),
+            fromTurn,
+            takeoverStartHp,
             startHp,
             maxHp,
             finalHp,
@@ -666,11 +749,66 @@ internal static class ModelTakeover
                     _ => entry.GetType().Name
                 };
                 int price = entry.Cost;
-                if (entry is MerchantCardRemovalEntry)
+                if (entry is MerchantCardRemovalEntry removalEntry)
                 {
-                    // Headless native card removal cannot open UI picker without interactive prompt; mark and stop cleanly
-                    stopReason = "原生引擎删牌需选牌交互，已保留已完成前缀";
-                    break;
+                    var deckCards = PileType.Deck.GetPile(player).Cards.Where(c => c.IsRemovable).ToList();
+                    if (deckCards.Count == 0)
+                    {
+                        stopReason = "牌组中没有可移除的牌";
+                        break;
+                    }
+                    var prompt = new SelectionPrompt
+                    {
+                        Entry = CardSelectEntry.DeckForRemoval,
+                        Kind = CardSelectKind.DeckRemoval,
+                        Player = player,
+                        HasPrefs = true,
+                        Prefs = new CardSelectorPrefs(CardSelectorPrefs.RemoveSelectionPrompt, 1) { Cancelable = true },
+                        CanSkip = true,
+                        Pile = PileType.Deck.GetPile(player),
+                        PileType = PileType.Deck,
+                        ExpectMin = 1,
+                        ExpectMax = 1
+                    };
+                    var builder = new CardSelectBuilder(prompt, scanner.Context!, source.ClassProvider, 0, deckCards);
+                    var selDecision = new Decision();
+                    builder.Build(selDecision, Array.Empty<CardModel>(), 0);
+                    selDecision.Episode = scanner.EnsureRunContext() ?? throw new InvalidDataException("missing_run_context");
+                    selDecision.Seal(allowAbandon: false);
+                    byte[] selFrame = source.Encode(selDecision, scanner.Episode, ++step, 0);
+                    var (selRow, _, _, _) = QueryModel(writer, reader, selFrame, prevAction, step);
+                    prevAction = selRow;
+
+                    if ((uint)selRow < selDecision.Actions.Count && selDecision.Actions[selRow].Verb == Verb.Cancel)
+                    {
+                        steps.Add(new { verb = (int)Verb.ChooseOption, gold = goldBefore, item = itemId, price, cancelled = true });
+                    }
+                    else if ((uint)selRow < selDecision.Actions.Count &&
+                             selDecision.Actions[selRow].Verb == Verb.SelectCard &&
+                             selDecision.Actions[selRow].Source.Card is { } removedCard)
+                    {
+                        await CardPileCmd.RemoveFromDeck(removedCard);
+                        player.ExtraFields.CardShopRemovalsUsed++;
+                        await PlayerCmd.LoseGold(price, player, GoldLossType.Spent);
+                        removalEntry.SetUsed();
+                        await Hook.AfterItemPurchased(runState, player, removalEntry, price);
+                        steps.Add(new
+                        {
+                            verb = (int)Verb.ChooseOption,
+                            gold = goldBefore,
+                            item = itemId,
+                            price,
+                            removed = removedCard.Id.Entry,
+                            upgrade = removedCard.CurrentUpgradeLevel
+                        });
+                    }
+                    else
+                    {
+                        stopReason = "原生引擎删牌未能选中有效卡牌";
+                        break;
+                    }
+                    await tree.ToSignal(tree, SceneTree.SignalName.ProcessFrame);
+                    continue;
                 }
                 bool ok = await entry.OnTryPurchaseUnsynchronized(inventory);
                 if (!ok)
