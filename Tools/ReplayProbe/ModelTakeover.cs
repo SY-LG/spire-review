@@ -11,6 +11,7 @@ using MegaCrit.Sts2.Core.GameActions.Multiplayer;
 using MegaCrit.Sts2.Core.Logging;
 using MegaCrit.Sts2.Core.Models;
 using MegaCrit.Sts2.Core.Multiplayer.Replay;
+using MegaCrit.Sts2.Core.Nodes.Debug.Multiplayer;
 using MegaCrit.Sts2.Core.Runs;
 using SpireAdvisor.Advisor;
 using SpireAdvisor.Decisions;
@@ -28,8 +29,21 @@ internal static class ModelTakeover
     private static bool combatWon;
     private static bool combatEnded;
 
+    // Persistent worker session state (when SPIRE_REVIEW_WORKER_SERVER is set)
+    private static StreamWriter? workerWriter;
+    private static StreamReader? workerReader;
+    private static TaskCompletionSource<bool>? currentRunDone;
+    private static string? activeOutputPath;
+    private static int activeResetFlags = 134216475;
+    private static FrameSource? cachedSource;
+    private static int cachedResetFlags = -1;
+
     internal static bool IsActive =>
-        !string.IsNullOrEmpty(System.Environment.GetEnvironmentVariable("SPIRE_REVIEW_MODEL_SERVER"));
+        !string.IsNullOrEmpty(System.Environment.GetEnvironmentVariable("SPIRE_REVIEW_MODEL_SERVER")) ||
+        !string.IsNullOrEmpty(System.Environment.GetEnvironmentVariable("SPIRE_REVIEW_WORKER_SERVER"));
+
+    internal static bool IsWorkerMode =>
+        !string.IsNullOrEmpty(System.Environment.GetEnvironmentVariable("SPIRE_REVIEW_WORKER_SERVER"));
 
     internal static void Install(Harmony harmony)
     {
@@ -41,8 +55,19 @@ internal static class ModelTakeover
         harmony.CreateClassProcessor(typeof(ChoiceWaitHook)).Patch();
         harmony.CreateClassProcessor(typeof(AutoHookAction)).Patch();
         harmony.CreateClassProcessor(typeof(AutoResumeAction)).Patch();
+        harmony.CreateClassProcessor(typeof(WorkerReadyHook)).Patch();
         CombatManager.Instance.CombatWon += _ => { combatWon = true; };
         CombatManager.Instance.CombatEnded += _ => { combatEnded = true; };
+    }
+
+    [HarmonyPatch(typeof(NMultiplayerTest), "_Ready")]
+    private static class WorkerReadyHook
+    {
+        static void Postfix(NMultiplayerTest __instance)
+        {
+            if (IsWorkerMode && workerWriter == null)
+                _ = StartWorkerLoop(__instance);
+        }
     }
 
     [HarmonyPatch(typeof(PlayerChoiceSynchronizer), nameof(PlayerChoiceSynchronizer.WaitForRemoteChoice))]
@@ -98,11 +123,24 @@ internal static class ModelTakeover
         }).ToArray()
     };
 
+    private static FrameSource GetFrameSource(int resetFlags)
+    {
+        if (cachedSource == null || cachedResetFlags != resetFlags)
+        {
+            var vocab = Path.Combine(Path.GetDirectoryName(typeof(ReplayDriver).Assembly.Location)!, "vocab");
+            cachedSource = new FrameSource(vocab, "v0.114.0");
+            cachedSource.SetResetFlags(resetFlags);
+            cachedResetFlags = resetFlags;
+        }
+        return cachedSource;
+    }
+
     private static (int Row, double Pwin, double Prob, int[] Ranking) QueryModel(
         StreamWriter writer, StreamReader reader, byte[] frame, int? prevAction, int step)
     {
         var req = JsonSerializer.Serialize(new
         {
+            type = "infer",
             frame = Convert.ToBase64String(frame),
             prevAction,
             step
@@ -123,11 +161,106 @@ internal static class ModelTakeover
         return (row, pwin, prob, ranking);
     }
 
-    internal static async Task Run(Task setup, CombatReplay replay, SceneTree tree)
+    private static async Task StartWorkerLoop(NMultiplayerTest host)
     {
+        var tree = host.GetTree();
+        string addr = System.Environment.GetEnvironmentVariable("SPIRE_REVIEW_WORKER_SERVER")!;
+        var parts = addr.Split(':');
         try
         {
-            await RunCore(setup, replay, tree);
+            using var client = new TcpClient(parts[0], int.Parse(parts[1]));
+            using var stream = client.GetStream();
+            workerWriter = new StreamWriter(stream, new UTF8Encoding(false)) { AutoFlush = true };
+            workerReader = new StreamReader(stream, Encoding.UTF8);
+
+            // Signal ready to daemon
+            workerWriter.WriteLine(JsonSerializer.Serialize(new { type = "ready" }));
+            Log.Info("ModelTakeover persistent worker connected and ready");
+
+            while (true)
+            {
+                string? line = await Task.Run(() => workerReader.ReadLine());
+                if (line == null) break;
+                using var doc = JsonDocument.Parse(line);
+                var root = doc.RootElement;
+                string cmd = root.TryGetProperty("type", out var tp) ? tp.GetString() ?? "" : "";
+                if (cmd == "quit") break;
+                if (cmd != "run") continue;
+
+                string mcr = root.GetProperty("mcr").GetString()!;
+                activeOutputPath = root.GetProperty("output").GetString()!;
+                activeResetFlags = root.TryGetProperty("resetFlags", out var rf) && rf.ValueKind == JsonValueKind.Number
+                    ? rf.GetInt32() : 134216475;
+
+                currentRunDone = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                try
+                {
+                    host.Call("LoadReplay", mcr);
+                    await currentRunDone.Task;
+                    // Clean up run state so the next replay starts from a fresh state
+                    try { RunManager.Instance.CleanUp(graceful: false); } catch { }
+                    SelectionCapture.Clear();
+                    pendingChoices.Clear();
+                    await tree.ToSignal(tree, SceneTree.SignalName.ProcessFrame);
+                    workerWriter.WriteLine(JsonSerializer.Serialize(new { type = "done", ok = true }));
+                }
+                catch (Exception ex)
+                {
+                    Log.Error("ModelTakeover worker job error: " + ex);
+                    try { RunManager.Instance.CleanUp(graceful: false); } catch { }
+                    SelectionCapture.Clear();
+                    pendingChoices.Clear();
+                    workerWriter.WriteLine(JsonSerializer.Serialize(new { type = "done", ok = false, error = ex.Message }));
+                }
+                finally
+                {
+                    currentRunDone = null;
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            Log.Error("ModelTakeover worker loop terminated: " + ex);
+        }
+        finally
+        {
+            workerWriter = null;
+            workerReader = null;
+            tree.Quit(0);
+        }
+    }
+
+    internal static async Task Run(Task setup, CombatReplay replay, SceneTree tree)
+    {
+        if (IsWorkerMode)
+        {
+            try
+            {
+                await RunCore(setup, replay, tree, workerWriter!, workerReader!, activeOutputPath!, activeResetFlags);
+                currentRunDone?.TrySetResult(true);
+            }
+            catch (Exception ex)
+            {
+                Log.Error("ModelTakeover worker run failed: " + ex);
+                currentRunDone?.TrySetException(ex);
+            }
+            return;
+        }
+
+        // Legacy single-shot mode
+        try
+        {
+            string serverAddr = System.Environment.GetEnvironmentVariable("SPIRE_REVIEW_MODEL_SERVER")!;
+            string outputPath = System.Environment.GetEnvironmentVariable("SPIRE_REVIEW_MODEL_OUTPUT")!;
+            int resetFlags = int.TryParse(System.Environment.GetEnvironmentVariable("SPIRE_REVIEW_RESET_FLAGS"), out int rf)
+                ? rf : 134216475;
+            var parts = serverAddr.Split(':');
+            using var client = new TcpClient(parts[0], int.Parse(parts[1]));
+            using var stream = client.GetStream();
+            using var writer = new StreamWriter(stream, new UTF8Encoding(false)) { AutoFlush = true };
+            using var reader = new StreamReader(stream, Encoding.UTF8);
+            await RunCore(setup, replay, tree, writer, reader, outputPath, resetFlags);
+            tree.Quit(0);
         }
         catch (Exception ex)
         {
@@ -136,7 +269,8 @@ internal static class ModelTakeover
         }
     }
 
-    private static async Task RunCore(Task setup, CombatReplay replay, SceneTree tree)
+    private static async Task RunCore(Task setup, CombatReplay replay, SceneTree tree,
+        StreamWriter writer, StreamReader reader, string outputPath, int resetFlags)
     {
         combatWon = false;
         combatEnded = false;
@@ -144,20 +278,7 @@ internal static class ModelTakeover
 
         await setup;
 
-        string serverAddr = System.Environment.GetEnvironmentVariable("SPIRE_REVIEW_MODEL_SERVER")!;
-        string outputPath = System.Environment.GetEnvironmentVariable("SPIRE_REVIEW_MODEL_OUTPUT")!;
-        int resetFlags = int.TryParse(System.Environment.GetEnvironmentVariable("SPIRE_REVIEW_RESET_FLAGS"), out int rf)
-            ? rf : 134216475;
-
-        var parts = serverAddr.Split(':');
-        using var client = new TcpClient(parts[0], int.Parse(parts[1]));
-        using var stream = client.GetStream();
-        using var writer = new StreamWriter(stream, new UTF8Encoding(false)) { AutoFlush = true };
-        using var reader = new StreamReader(stream, Encoding.UTF8);
-
-        var vocab = Path.Combine(Path.GetDirectoryName(typeof(ReplayDriver).Assembly.Location)!, "vocab");
-        var source = new FrameSource(vocab, "v0.114.0");
-        source.SetResetFlags(resetFlags);
+        var source = GetFrameSource(resetFlags);
         var scanner = new Scanner(source);
         SpireAdvisor.Entry.Loop = scanner;
         scanner.EnsureRunContext();
@@ -270,14 +391,12 @@ internal static class ModelTakeover
             if (Time.GetTicksMsec() - overallStart > 90000)
                 throw new TimeoutException("Model takeover timed out after 90s");
 
-            // 1. Handle paused player choice (CardSelect inside PlayCard / UsePotion / Enemy Move)
             if (await TryHandlePendingChoice())
             {
                 consecutiveIdleFrames = 0;
                 continue;
             }
 
-            // 2. Wait for PlayPhase & idle action executor
             if (run.ActionQueueSynchronizer.CombatState != ActionSynchronizerCombatState.PlayPhase ||
                 run.ActionExecutor.CurrentlyRunningAction != null ||
                 !run.ActionQueueSet.IsEmpty)
@@ -286,7 +405,6 @@ internal static class ModelTakeover
                 continue;
             }
 
-            // Give 2 frames for state settling after previous action completes
             if (++consecutiveIdleFrames < 2)
             {
                 await tree.ToSignal(tree, SceneTree.SignalName.ProcessFrame);
@@ -373,7 +491,6 @@ internal static class ModelTakeover
             }
             else
             {
-                // EndTurn
                 tlog.EndState = SnapshotState(player, cstate);
                 tlog.Actions.Add(new
                 {
@@ -383,7 +500,6 @@ internal static class ModelTakeover
                 });
                 run.ActionQueueSet.EnqueueWithoutSynchronizing(new EndPlayerTurnAction(player, currentTurn));
 
-                // Wait until turn advances or combat ends; in Replay mode also enqueue ReadyToBeginEnemyTurnAction once PhaseOne settles
                 ulong turnWait = Time.GetTicksMsec();
                 bool sentReady = false;
                 int phaseOneIdle = 0;
@@ -398,7 +514,7 @@ internal static class ModelTakeover
                         run.ActionExecutor.CurrentlyRunningAction == null &&
                         run.ActionQueueSet.IsEmpty)
                     {
-                        if (++phaseOneIdle >= 5)
+                        if (++phaseOneIdle >= 3)
                         {
                             sentReady = true;
                             run.ActionQueueSet.EnqueueWithoutSynchronizing(new ReadyToBeginEnemyTurnAction(player, null));
@@ -415,9 +531,8 @@ internal static class ModelTakeover
             await tree.ToSignal(tree, SceneTree.SignalName.ProcessFrame);
         }
 
-        // Wait briefly for CombatEnded callback if combat just finished
         ulong endWait = Time.GetTicksMsec();
-        while (!combatEnded && Time.GetTicksMsec() - endWait < 3000)
+        while (!combatEnded && Time.GetTicksMsec() - endWait < 2000)
             await tree.ToSignal(tree, SceneTree.SignalName.ProcessFrame);
 
         int finalHp = player.Creature.CurrentHp;
@@ -451,6 +566,5 @@ internal static class ModelTakeover
         Directory.CreateDirectory(Path.GetDirectoryName(outputPath)!);
         File.WriteAllText(outputPath, JsonSerializer.Serialize(result, new JsonSerializerOptions { WriteIndented = true }), new UTF8Encoding(false));
         Log.Info($"ModelTakeover completed victory={result.victory} hp={finalHp} turns={result.turnsCount} steps={step}");
-        tree.Quit(0);
     }
 }

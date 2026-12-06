@@ -38,8 +38,8 @@ internal static class CombatReplayView
 
         var statusCard = ReviewTheme.MakeCard(padH: 20, padV: 24);
         var statusLbl = ReviewTheme.MakeLabel(
-            T("正在独立游戏引擎中由模型从起点接管重打本场战斗（首次约需 20~40 秒）...",
-              "Running model takeover in an isolated engine from combat start (approx. 20-40s)..."),
+            T("正在后台静音引擎中由模型接管重打本场战斗（首次预热约 25 秒，后续场次约 5~8 秒）...",
+              "Running model takeover in warm headless engine (~25s first time, ~5-8s afterwards)..."),
             15, ReviewTheme.Gold, wrap: true);
         statusCard.AddChild(statusLbl);
         body.AddChild(statusCard);
@@ -108,6 +108,8 @@ internal static class CombatReplayView
         info.ArgumentList.Add(Setting("gameDir"));
         info.ArgumentList.Add("--output");
         info.ArgumentList.Add(cachePath);
+        info.ArgumentList.Add("--parent-pid");
+        info.ArgumentList.Add(System.Environment.ProcessId.ToString());
 
         using var proc = Process.Start(info) ?? throw new IOException("Failed to launch combat_replay.py");
         string err = proc.StandardError.ReadToEnd();
