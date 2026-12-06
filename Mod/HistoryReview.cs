@@ -1,16 +1,16 @@
+using System.Diagnostics;
 using System.Security.Cryptography;
 using System.Text;
-using System.Diagnostics;
-using MegaCrit.Sts2.Core.Nodes.Screens;
-using MegaCrit.Sts2.Core.Nodes.GodotExtensions;
-using MegaCrit.Sts2.addons.mega_text;
 using System.Text.Json;
 using Godot;
 using HarmonyLib;
-using MegaCrit.Sts2.Core.Localization;
+using MegaCrit.Sts2.addons.mega_text;
+using MegaCrit.Sts2.Core.Nodes.GodotExtensions;
+using MegaCrit.Sts2.Core.Nodes.Screens;
 using MegaCrit.Sts2.Core.Nodes.Screens.RunHistoryScreen;
 using MegaCrit.Sts2.Core.Runs;
 using MegaCrit.Sts2.Core.Saves;
+using static SpireReview.StepFormatter;
 
 namespace SpireReview;
 
@@ -57,64 +57,92 @@ public static partial class Recorder
             var folder = Path.Combine(ProjectSettings.GlobalizePath(UserDataPathProvider.GetProfileScopedBasePath(
                 SaveManager.Instance.CurrentProfileId)), "spire-review");
             string id = RunIdentity(history.StartTime, character, history.Seed);
-            var reader = new HistoryReader(button, Path.Combine(folder, $"{history.StartTime}-{id}.review.jsonl"), id, character,
+            var reader = new HistoryReader(__instance, button, Path.Combine(folder, $"{history.StartTime}-{id}.review.jsonl"), id, character,
                 history.MapPointHistory.Sum(act => act.Count), history.WasAbandoned ? "放弃" : history.Win ? "胜利" : "落败");
             button.Connect(NClickableControl.SignalName.Released, Callable.From<NButton>(_ => reader.Open()));
         }
     }
 }
 
-internal sealed class HistoryReader(NButton button, string journal, string id, string character, int finalFloor, string outcome)
+internal sealed class HistoryReader(Node screen, NButton button, string journal, string id, string character, int finalFloor, string outcome)
 {
-    private readonly VBoxContainer content = new();
-    private readonly Label message = new() { AutowrapMode = TextServer.AutowrapMode.WordSmart };
-    private AcceptDialog? dialog;
-    private bool loaded;
+    private CanvasLayer? overlay;
+    private VBoxContainer? body;
+    private Label? statusLabel;
+    private Theme? theme;
+    private JsonElement? cachedReport;
     private bool loading;
+
     // Accessed on the Godot main thread. Reopening the history screen can reuse an active job.
     private static readonly Dictionary<string, Task<JsonElement>> active = new();
 
     internal async void Open()
     {
-        if (dialog == null)
+        if (overlay != null && GodotObject.IsInstanceValid(overlay))
+            return;
+
+        theme ??= ReviewTheme.Create(ReviewTheme.FindGameFont(screen));
+        var (layer, container, _) = ReviewTheme.CreateOverlay(
+            screen,
+            $"赛后复盘 · {CharacterName(character)}",
+            $"末层 {finalFloor} · {outcome}",
+            new Vector2(1160, 740),
+            theme,
+            layerOrder: 100,
+            onClose: () => { overlay = null; body = null; statusLabel = null; });
+        overlay = layer;
+        body = container;
+
+        if (cachedReport is { } ready)
         {
-            dialog = new AcceptDialog { Title = "赛后复盘", Exclusive = true, MinSize = new Vector2I(760, 410) };
-            dialog.GetOkButton().Text = "关闭";
-            button.AddChild(dialog);
-            var margins = new MarginContainer();
-            foreach (var side in new[] { "left", "right", "top", "bottom" })
-                margins.AddThemeConstantOverride("margin_" + side, 18);
-            dialog.AddChild(margins);
-            var box = new VBoxContainer();
-            box.AddThemeConstantOverride("separation", 14);
-            margins.AddChild(box);
-            box.AddChild(message);
-            box.AddChild(content);
+            RenderReport(ready);
+            return;
         }
-        dialog.PopupCentered();
-        if (loaded || loading) return;
-        if (!File.Exists(journal)) { message.Text = "本局没有找到逐步记录。"; return; }
-        message.Text = "正在查找本局的模型报告，首次分析可能需要几分钟。";
+
+        if (!File.Exists(journal))
+        {
+            ShowStatus("本局没有找到逐步记录。", ReviewTheme.Muted);
+            return;
+        }
+
+        ShowStatus("正在查找本局的模型复盘报告，首次分析可能需要 1~3 分钟...", ReviewTheme.Gold);
+        if (loading) return;
         loading = true;
+
         if (!active.TryGetValue(journal, out var job))
             active[journal] = job = Task.Run(ResolveReport);
         try
         {
             var report = await job;
+            cachedReport = report;
             if (!GodotObject.IsInstanceValid(button) || !button.IsInsideTree()) return;
-            ShowSteps(report.GetProperty("steps").EnumerateArray().ToArray());
-            message.Text = Get(report, "model", "file").ToString();
-            loaded = true;
+            if (overlay != null && GodotObject.IsInstanceValid(overlay))
+                RenderReport(report);
         }
         catch (Exception e)
         {
-            if (GodotObject.IsInstanceValid(message)) message.Text = "复盘未能打开 · " + e.Message;
+            if (statusLabel != null && GodotObject.IsInstanceValid(statusLabel))
+            {
+                statusLabel.Text = "复盘未能打开 · " + e.Message;
+                statusLabel.AddThemeColorOverride("font_color", ReviewTheme.DisagreeRed);
+            }
         }
         finally
         {
             loading = false;
-            if (active.TryGetValue(journal, out var pending) && ReferenceEquals(pending, job)) active.Remove(journal);
+            if (active.TryGetValue(journal, out var pending) && ReferenceEquals(pending, job))
+                active.Remove(journal);
         }
+    }
+
+    private void ShowStatus(string text, Color color)
+    {
+        if (body == null) return;
+        ClearChildren(body);
+        var card = ReviewTheme.MakeCard(padH: 20, padV: 24);
+        statusLabel = ReviewTheme.MakeLabel(text, 16, color, wrap: true);
+        card.AddChild(statusLabel);
+        body.AddChild(card);
     }
 
     private async Task<JsonElement> ResolveReport()
@@ -122,9 +150,15 @@ internal sealed class HistoryReader(NButton button, string journal, string id, s
         var configPath = Path.Combine(Path.GetDirectoryName(typeof(Recorder).Assembly.Location)!, "history-local.json");
         using var config = JsonDocument.Parse(File.ReadAllText(configPath));
         string Setting(string key) => config.RootElement.GetProperty(key).GetString()!;
-        var info = new ProcessStartInfo(Setting("python")) { UseShellExecute = false, CreateNoWindow = true,
-            RedirectStandardOutput = true, RedirectStandardError = true,
-            StandardOutputEncoding = Encoding.UTF8, StandardErrorEncoding = Encoding.UTF8 };
+        var info = new ProcessStartInfo(Setting("python"))
+        {
+            UseShellExecute = false,
+            CreateNoWindow = true,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            StandardOutputEncoding = Encoding.UTF8,
+            StandardErrorEncoding = Encoding.UTF8
+        };
         info.Environment["PYTHONUTF8"] = "1";
         info.ArgumentList.Add(Setting("resolver"));
         info.ArgumentList.Add(journal);
@@ -134,7 +168,7 @@ internal sealed class HistoryReader(NButton button, string journal, string id, s
         var errors = process.StandardError.ReadToEndAsync();
         await process.WaitForExitAsync();
         if (process.ExitCode != 0)
-            throw new InvalidDataException((await errors).Trim().Split('\n').TakeLast(3).Aggregate("", (s,l)=>s+l+" "));
+            throw new InvalidDataException((await errors).Trim().Split('\n').TakeLast(3).Aggregate("", (s, l) => s + l + " "));
         return ReadReport((await output).Trim(), id, character);
     }
 
@@ -150,279 +184,409 @@ internal sealed class HistoryReader(NButton button, string journal, string id, s
         return root.Clone();
     }
 
-    internal static JsonElement Get(JsonElement value, params string[] keys)
+    // Preserved for Tests/Program.cs compatibility
+    internal static JsonElement Get(JsonElement value, params string[] keys) => StepFormatter.Get(value, keys);
+
+    private static void ClearChildren(Node node)
     {
-        foreach (string key in keys)
-            if (value.ValueKind != JsonValueKind.Object || !value.TryGetProperty(key, out value)) return default;
-        return value;
+        foreach (var child in node.GetChildren())
+        {
+            node.RemoveChild(child);
+            child.QueueFree();
+        }
     }
 
-    private static JsonElement[] Items(JsonElement value) =>
-        value.ValueKind == JsonValueKind.Array ? value.EnumerateArray().ToArray() : [];
-
-    private static string Kind(JsonElement s) => Get(s, "kind").ToString() switch
+    private void RenderReport(JsonElement report)
     {
-        "Combat" => "战斗", "Rest" => "火堆", "CardSelect" => "选牌", "Map" => "路线", "Event" => "事件",
-        "Treasure" => "宝箱房", "Shop" => "商店", "Reward" => "奖励", "CardReward" => "选卡奖励", _ => "记录缺口"
-    };
+        if (body == null) return;
+        ClearChildren(body);
+        var steps = report.GetProperty("steps").EnumerateArray().ToArray();
+        if (steps.Length == 0)
+        {
+            ShowStatus("没有可浏览的步骤。", ReviewTheme.Muted);
+            return;
+        }
 
-    private static string Loc(string table, string key, string fallback) =>
-        LocString.GetIfExists(table, key)?.GetRawText() ?? fallback;
+        // Top summary strip
+        int agrees = steps.Count(IsAgreement);
+        int diffs = steps.Count(IsDisagreement);
+        int compared = agrees + diffs;
+        string modelFile = Get(report, "model", "file").ToString();
 
-    private static string ActionText(JsonElement s, JsonElement index)
-    {
-        var rows = Items(Get(s, "rows"));
-        if (index.ValueKind != JsonValueKind.Number || !index.TryGetInt32(out var n) || (uint)n >= rows.Length) return "缺少对照";
-        var row = rows[n];
-        string verb = Get(row, "verb").ToString() switch
+        var summaryRow = new HBoxContainer();
+        summaryRow.AddThemeConstantOverride("separation", 10);
+        body.AddChild(summaryRow);
+        summaryRow.AddChild(ReviewTheme.MakePill($"共 {steps.Length} 步", ReviewTheme.Cream, 12, ReviewTheme.CardInnerBg));
+        if (compared > 0)
         {
-            "1"=>"结束回合", "3"=>"出牌", "4"=>"使用药水", "5"=>"丢弃药水", "6"=>"前往", "7"=>"选牌",
-            "10"=>"跳过", "11"=>"选择", "12"=>"领取", "13"=>"继续", "14"=>"开箱", _=>"操作"
-        };
-        string name = Get(row,"label").ToString();
-        if (Get(row,"kind").ToString()=="PotionSlot" && Get(s,"shopSnapshot","belt",Get(row,"source").ToString()) is { ValueKind:JsonValueKind.String } potionName)
-            name = potionName.ToString();
-        if (Get(row,"verb").ToString()=="13" && Get(s,"kind").ToString()=="Shop") return "离开商店";
-        if (name=="MerchantCardRemovalEntry") name="删牌";
-        var hand = Items(Get(s,"publicView","hand"));
-        int slot = Array.FindIndex(hand, c => Get(row,"instance").ValueKind == JsonValueKind.Number &&
-            Get(row,"instance").ToString() == Get(c,"instance").ToString());
-        if (slot >= 0) name = Card(hand[slot]) + $"（手牌 {slot+1}）";
-        else
-        {
-            if (name.Length == 0) name = Get(Items(Get(s,"candidates")).FirstOrDefault(c => Get(c,"row").ToString() == n.ToString()),"card").ToString();
-            if (name.Length == 0 && Get(row,"kind").ToString() == "PotionSlot" && Get(row,"source").TryGetInt32(out int potion)) name = $"药水槽 {potion+1}";
-            else if (name.Length > 0)
-                foreach (var table in new[]{"cards","relics","potions","events"}) {
-                    if (LocString.GetIfExists(table,name+".title") is { } loc) { name = loc.GetRawText(); break; }
-                }
+            summaryRow.AddChild(ReviewTheme.MakePill($"一致率 {(double)agrees / compared:P1} ({agrees}/{compared})", ReviewTheme.AgreeGreen, 12));
+            summaryRow.AddChild(ReviewTheme.MakePill($"分歧 {diffs} 处", diffs > 0 ? ReviewTheme.DisagreeRed : ReviewTheme.Muted, 12));
         }
-        if (Get(s,"kind").ToString()=="Shop" && Get(row,"price").ValueKind==JsonValueKind.Number)
-            return $"购买 {name}（{Get(row,"price")} 金）";
-        string target = Get(row,"targetId").ToString();
-        if (target.Length > 0) {
-            var enemy = Items(Get(s,"publicView","enemies")).FirstOrDefault(e=>Get(e,"target").ToString()==target);
-            var model = Get(enemy,"model").ToString();
-            target = " → " + Loc("monsters", model+".name", model) + " #" + target;
-        }
-        return (verb + " " + name).TrimEnd() + target;
-    }
+        var modelLbl = ReviewTheme.MakeLabel(modelFile, 12, ReviewTheme.Subtle);
+        modelLbl.SizeFlagsHorizontal = Control.SizeFlags.ExpandFill;
+        modelLbl.HorizontalAlignment = HorizontalAlignment.Right;
+        summaryRow.AddChild(modelLbl);
 
-    private static string Card(JsonElement card)
-    {
-        var key = Get(card,"card").ToString();
-        var level = Get(card,"level").ToString();
-        return Loc("cards", key+".title",key) + (level.Length > 0 && level != "0" ? "+" + level : "");
-    }
+        // Floor win-rate trend card
+        var trendHolder = new VBoxContainer();
+        body.AddChild(trendHolder);
 
-    private void ShowShop(JsonElement[] steps)
-    {
-        var first = steps.FirstOrDefault(s=>Get(s,"kind").ToString()=="Shop");
-        var lines = new List<string>();
-        var shelf = Get(first,"shopOpening");
-        bool atEntry = shelf.ValueKind == JsonValueKind.Object;
-        if (!atEntry) shelf = Get(first,"shopSnapshot");
-        if (shelf.ValueKind == JsonValueKind.Object)
-        {
-            lines.Add($"{(atEntry ? "开店时的货架" : "首次记录的货架")}　·　{Get(shelf,"gold")} 金币");
-            foreach (var group in Items(Get(shelf,"entries")).GroupBy(e=>Get(e,"section").ToString()))
-            {
-                string table = group.Key switch { "POTION"=>"potions", "RELIC"=>"relics", _=>"cards" };
-                string category = group.Key switch { "POTION"=>"药水", "RELIC"=>"遗物", "CHARACTER_CARD"=>"职业牌",
-                    "COLORLESS_CARD"=>"无色牌", "CARD_REMOVAL"=>"服务", _=>"其他" };
-                lines.Add(category+"　"+string.Join("　",group.Select(e=>{
-                    string id=Get(e,"item").ToString();
-                    string name=group.Key=="CARD_REMOVAL" ? "删牌" : Loc(table,id+".title",id);
-                    if (Get(e,"stocked").ValueKind==JsonValueKind.False) return "售罄";
-                    return name + (Get(e,"upgrade").ToString() is "" or "0" ? "" : "+") + " " + Get(e,"price");
-                })));
-            }
-            var belt = Get(shelf,"belt").EnumerateObject().Select(b=> $"槽 {int.Parse(b.Name)+1} " + Loc("potions",b.Value+".title",b.Value.ToString()));
-            lines.Add($"药水栏（{Get(shelf,"capacity")} 格）　"+(belt.Any()?string.Join("　",belt):"空"));
-        }
-        else lines.Add("旧报告缺少货架快照");
-        lines.Add("\n实际购物顺序　／　模型在当时局面的首选");
-        foreach (var s in steps)
-        {
-            var a = Items(Get(s,"actual","rows"));
-            string mine = Get(s,"actual","status").ToString() is "confirmed" or "confirmed_selection"
-                ? string.Join("、",a.Select(row=>ActionText(s,row))) : "未确认";
-            lines.Add($"{Get(s,"publicView","gold")} 金　{mine}　／　{ActionText(s,Get(s,"recommendedRow"))}");
-        }
-        var bought = new List<string>();
-        foreach (var s in steps)
-        {
-            var actual = Items(Get(s,"actual","rows"));
-            if (Get(s,"actual","status").ToString()!="confirmed" || actual.Length!=1 ||
-                !actual[0].TryGetInt32(out int index)) continue;
-            var rows = Items(Get(s,"rows"));
-            if ((uint)index < rows.Length && Get(rows[index],"kind").ToString()=="ShopEntry")
-                bought.Add(ActionText(s,actual[0]));
-        }
-        lines.Add("\n已确认购买　"+(bought.Count>0 ? string.Join(" → ",bought) : "无"));
-        var branch = Get(first,"shopBranch");
-        lines.Add("\n模型独立购物顺序");
-        if (branch.ValueKind != JsonValueKind.Object)
-            lines.Add("这份报告没有独立推演结果。");
-        else
-        {
-            string ItemName(string id)
-            {
-                if (id == "MerchantCardRemovalEntry") return "删牌";
-                foreach (string table in new[] {"cards","relics","potions"})
-                    if (LocString.GetIfExists(table,id+".title") is { } loc) return loc.GetRawText();
-                return id;
-            }
-            string Describe(JsonElement row)
-            {
-                if (Get(row,"verb").ToString()=="13") return "离开商店";
-                string name = ItemName(Get(row,"item").ToString());
-                if (Get(row,"verb").ToString()=="5") return $"丢弃 {name}（槽 {Get(row,"slot").GetInt32()+1}）";
-                if (Get(row,"cancelled").ValueKind==JsonValueKind.True) return "取消删牌";
-                if (Get(row,"removed").ValueKind==JsonValueKind.String)
-                    name = "移除 "+ItemName(Get(row,"removed").ToString())+(Get(row,"upgrade").ToString()=="0" ? "" : "+");
-                return $"{name}（{Get(row,"price")} 金）";
-            }
-            var simulated = Items(Get(branch,"steps"));
-            foreach (var row in simulated)
-                lines.Add($"{Get(row,"gold")} 金　{Describe(row)}");
-            if (Get(branch,"status").ToString()=="complete" && simulated.Length > 0)
-            {
-                var leave = steps.LastOrDefault(s => Get(s,"actual","status").ToString()=="confirmed" &&
-                    Items(Get(s,"actual","rows")).Any(i => i.TryGetInt32(out int n) && n>=0 && n<Items(Get(s,"rows")).Length &&
-                        Get(Items(Get(s,"rows"))[n],"verb").ToString()=="13"));
-                string remaining = Get(leave,"publicView","gold").ToString();
-                lines.Add($"离店金币　我 {((remaining.Length>0) ? remaining : "未确认")}　／　模型 {Get(simulated[^1],"gold")}");
-            }
-            else
-            {
-                var pending = Get(branch,"pending");
-                if (pending.ValueKind==JsonValueKind.Object) lines.Add("待结算　"+Describe(pending));
-                lines.Add("推演中止　"+Get(branch,"reason"));
-            }
-        }
-        var popup = new AcceptDialog { Title="商店复盘", Transient=true, Exclusive=true };
-        dialog!.AddChild(popup);
-        var scroll = new ScrollContainer();
-        popup.AddChild(scroll);
-        scroll.AddChild(new Label { Text=string.Join("\n",lines), AutowrapMode=TextServer.AutowrapMode.WordSmart,
-            SizeFlagsHorizontal=Control.SizeFlags.ExpandFill });
-        popup.GetOkButton().Text="返回复盘";
-        popup.VisibilityChanged += () => { if (!popup.Visible) popup.QueueFree(); };
-        popup.PopupCenteredClamped(new Vector2I(840,520),0.92f);
-    }
-
-    internal static string[] Phases(JsonElement[] steps)
-    {
-        var phases = new string[steps.Length];
-        for (int i=0; i<steps.Length; i++)
-        {
-            var s = steps[i];
-            string room = Get(s,"publicView","room").ToString();
-            string prior = i > 0 && Get(steps[i-1],"floor").ToString() == Get(s,"floor").ToString() &&
-                Get(steps[i-1],"segment").ToString() == Get(s,"segment").ToString() ? phases[i-1] : "";
-            phases[i] = Get(s,"kind").ToString() switch {
-                "Map" => "路线选择", "Shop" => "商店", "Combat" => "战斗过程",
-                "Reward" or "CardReward" => room is "Monster" or "Elite" or "Boss" || prior is "战斗过程" or "战后奖励" ? "战后奖励" : "房间奖励",
-                "CardSelect" when prior is "战斗过程" or "战后奖励" or "商店" or "事件" or "火堆" or "房间奖励" => prior,
-                "CardSelect" => room switch { "Shop" => "商店", "Event" => "事件", "RestSite" => "火堆", _ => "选牌" },
-                _ => Kind(s)
-            };
-        }
-        return phases;
-    }
-
-    private void ShowSteps(JsonElement[] steps)
-    {
-        if (steps.Length == 0) { content.AddChild(new Label { Text = "没有可浏览的步骤。" }); return; }
-        Action<int>? focusFloor = null;
-        var trend = new VBoxContainer();
-        content.AddChild(trend);
+        // Navigation toolbar card
+        var navCard = ReviewTheme.MakeCard(padH: 12, padV: 8);
+        body.AddChild(navCard);
         var nav = new HBoxContainer();
-        var floors = new OptionButton(); var picker = new OptionButton();
-        var phase = new OptionButton(); var phases = Phases(steps);
-        var previous = new Button { Text = "上一步" }; var next = new Button { Text = "下一步" };
-        var mapButton = new Button { Text = "查看当时地图" };
-        foreach (var control in new Control[] {floors,phase,picker,previous,next,mapButton}) nav.AddChild(control);
-        var shopButton = new Button { Text = "商店复盘" };
-        nav.AddChild(shopButton);
-        content.AddChild(nav);
-        var detail = new Label { AutowrapMode = TextServer.AutowrapMode.WordSmart };
-        content.AddChild(detail);
-        var floorKeys = steps.Select(s=>Get(s,"floor").ToString()).Distinct().ToList();
-        foreach (var key in floorKeys) floors.AddItem(key.Length == 0 ? "楼层未知" : $"第 {key} 层");
+        nav.AddThemeConstantOverride("separation", 8);
+        navCard.AddChild(nav);
+
+        var floors = new OptionButton { CustomMinimumSize = new Vector2(104, 0) };
+        var phase = new OptionButton { CustomMinimumSize = new Vector2(106, 0) };
+        var picker = new OptionButton { SizeFlagsHorizontal = Control.SizeFlags.ExpandFill, ClipText = true };
+        var previous = new Button { Text = "◀ 上一步" };
+        var next = new Button { Text = "下一步 ▶" };
+        var prevDiff = ReviewTheme.MakeAccentButton("◀ 上一分歧", ReviewTheme.DisagreeRed);
+        var nextDiff = ReviewTheme.MakeAccentButton("下一分歧 ▶", ReviewTheme.DisagreeRed);
+        var mapButton = ReviewTheme.MakeAccentButton("查看当时地图", ReviewTheme.Gold);
+        var shopButton = ReviewTheme.MakeAccentButton("商店复盘", ReviewTheme.Aqua);
+
+        foreach (var ctrl in new Control[] { floors, phase, picker, previous, next, prevDiff, nextDiff, mapButton, shopButton })
+            nav.AddChild(ctrl);
+
+        // Main two-column detail area
+        var split = new HBoxContainer { SizeFlagsVertical = Control.SizeFlags.ExpandFill };
+        split.AddThemeConstantOverride("separation", 14);
+        body.AddChild(split);
+
+        var leftCard = ReviewTheme.MakeCard(padH: 14, padV: 12);
+        leftCard.SizeFlagsHorizontal = Control.SizeFlags.ExpandFill;
+        leftCard.SizeFlagsVertical = Control.SizeFlags.ExpandFill;
+        split.AddChild(leftCard);
+        var leftScroll = new ScrollContainer { SizeFlagsVertical = Control.SizeFlags.ExpandFill };
+        leftCard.AddChild(leftScroll);
+        var leftCol = new VBoxContainer { SizeFlagsHorizontal = Control.SizeFlags.ExpandFill };
+        leftCol.AddThemeConstantOverride("separation", 10);
+        leftScroll.AddChild(leftCol);
+
+        var rightCard = ReviewTheme.MakeCard(padH: 14, padV: 12);
+        rightCard.SizeFlagsHorizontal = Control.SizeFlags.ExpandFill;
+        rightCard.SizeFlagsVertical = Control.SizeFlags.ExpandFill;
+        split.AddChild(rightCard);
+        var rightScroll = new ScrollContainer { SizeFlagsVertical = Control.SizeFlags.ExpandFill };
+        rightCard.AddChild(rightScroll);
+        var rightCol = new VBoxContainer { SizeFlagsHorizontal = Control.SizeFlags.ExpandFill };
+        rightCol.AddThemeConstantOverride("separation", 10);
+        rightScroll.AddChild(rightCol);
+
+        var phases = Phases(steps);
+        var floorKeys = steps.Select(s => Get(s, "floor").ToString()).Distinct().ToList();
+        foreach (var key in floorKeys)
+            floors.AddItem(key.Length == 0 ? "楼层未知" : $"第 {key} 层");
+
+        int[] diffIndexes = Enumerable.Range(0, steps.Length).Where(i => IsDisagreement(steps[i])).ToArray();
         int current = -1;
-        shopButton.Pressed += () => ShowShop(steps.Where((s,i) => phases[i] == "商店" && Get(s,"floor").ToString() == Get(steps[current],"floor").ToString() && Get(s,"segment").ToString() == Get(steps[current],"segment").ToString()).ToArray());
-        mapButton.Pressed += () => {
-            var step = steps[current];
-            var actual = Items(Get(step,"actual","rows"));
-            HistoryMap.Open(dialog!, step, actual.Length == 1 ? ActionText(step,actual[0]) : "未确认", ActionText(step,Get(step,"recommendedRow")));
-        };
+        Action<int>? focusFloor = null;
+
         void Select(int i)
         {
+            if (i < 0 || i >= steps.Length) return;
             var s = steps[i];
-            var floor = Get(s,"floor").ToString();
-            if (current < 0 || Get(steps[current],"floor").ToString() != floor)
+            var floor = Get(s, "floor").ToString();
+
+            if (current < 0 || Get(steps[current], "floor").ToString() != floor)
             {
-                floors.Select(floorKeys.IndexOf(floor)); phase.Clear();
+                floors.Select(floorKeys.IndexOf(floor));
+                phase.Clear();
                 var seen = new HashSet<string>();
-                for (int j=0;j<steps.Length;j++)
-                    if (Get(steps[j],"floor").ToString()==floor && seen.Add(phases[j])) phase.AddItem(phases[j],j);
+                for (int j = 0; j < steps.Length; j++)
+                    if (Get(steps[j], "floor").ToString() == floor && seen.Add(phases[j]))
+                        phase.AddItem(phases[j], j);
             }
-            if (current < 0 || Get(steps[current],"floor").ToString() != floor || phases[current] != phases[i])
+
+            if (current < 0 || Get(steps[current], "floor").ToString() != floor || phases[current] != phases[i])
             {
-                phase.Select(Array.FindIndex(Enumerable.Range(0,phase.ItemCount).Select(k=>phase.GetItemText(k)).ToArray(),x=>x==phases[i]));
+                phase.Select(Array.FindIndex(Enumerable.Range(0, phase.ItemCount).Select(k => phase.GetItemText(k)).ToArray(), x => x == phases[i]));
                 picker.Clear();
-                for (int j=0;j<steps.Length;j++) {
+                for (int j = 0; j < steps.Length; j++)
+                {
                     var e = steps[j];
-                    if (Get(e,"floor").ToString()!=floor || phases[j]!=phases[i]) continue;
-                    var turn = Get(e,"turn").ToString();
-                    var battle = Get(e,"combat").ToString();
-                    string location = phases[j] == "战斗过程" && turn.Length > 0 ? $" · 战斗 {battle} · 回合 {turn}" : "";
-                    picker.AddItem($"{j+1} · {Kind(e)}" + location, j);
+                    if (Get(e, "floor").ToString() != floor || phases[j] != phases[i]) continue;
+                    var turn = Get(e, "turn").ToString();
+                    var battle = Get(e, "combat").ToString();
+                    string location = phases[j] == "战斗过程" && turn.Length > 0 ? $" · 战{battle} 回合{turn}" : "";
+                    string mark = IsDisagreement(e) ? " [分歧]" : "";
+                    picker.AddItem($"#{j + 1} {Kind(e)}{location}{mark}", j);
                 }
             }
+
+            current = i;
             focusFloor?.Invoke(int.TryParse(floor, out int n) ? n : -1);
+            picker.Select(picker.GetItemIndex(i));
+            previous.Disabled = i == 0;
+            next.Disabled = i + 1 == steps.Length;
+            prevDiff.Disabled = !diffIndexes.Any(d => d < i);
+            nextDiff.Disabled = !diffIndexes.Any(d => d > i);
+
             shopButton.Visible = phases[i] == "商店";
-            mapButton.Visible = Get(s,"kind").ToString() == "Map";
-            var nodes = Get(s,"mapSnapshot","nodes");
+            mapButton.Visible = Get(s, "kind").ToString() == "Map";
+            var nodes = Get(s, "mapSnapshot", "nodes");
             mapButton.Disabled = nodes.ValueKind != JsonValueKind.Array || nodes.GetArrayLength() == 0;
             mapButton.Text = mapButton.Disabled ? "无地图快照" : "查看当时地图";
-            current=i; picker.Select(picker.GetItemIndex(i)); previous.Disabled=i==0; next.Disabled=i+1==steps.Length;
-            var actual = Get(s,"actual");
-            var chosen = Items(Get(actual,"rows")).Select(row=>ActionText(s,row)).ToArray();
-            var text = new List<string>();
-            if (Get(s,"observationSource").ToString() == "verified_combat_replay") text.Add("局面来源　战斗录像还原");
-            var view=Get(s,"publicView");
-            foreach(var (key,label) in new[]{("energy","能量"),("hp","生命"),("block","格挡"),("gold","金币")})
-                if(Get(view,key).ValueKind==JsonValueKind.Number) text.Add(label+" "+Get(view,key));
-            var candidates = Items(Get(s,"candidates"));
-            if (candidates.Length > 0)
-                text.Add("候选牌　" + string.Join("、", candidates.Select(c => Loc("cards", Get(c,"card") + ".title", Get(c,"card").ToString()))));
-            var hand=Items(Get(view,"hand"));
-            if(hand.Length>0) text.Add("手牌　"+string.Join("、",hand.Select(Card)));
-            if(Get(s,"step").ValueKind==JsonValueKind.Number)
-            {
-                text.Add("我的操作　"+(chosen.Length>0 ? string.Join("、",chosen) : Get(actual,"status").ToString()=="confirmed_selection"?"空选":"未确认"));
-                var best = Get(s,"recommendedRow");
-                string preference = "";
-                if (best.ValueKind == JsonValueKind.Number)
-                {
-                    var ranked = Items(Get(s,"ranking")).FirstOrDefault(r=>Get(r,"row").ToString()==best.ToString());
-                    var probability = Get(ranked,"probability");
-                    if (probability.ValueKind == JsonValueKind.Number) preference = $"　（模型偏好 {probability.GetDouble():P1}）";
-                }
-                text.Add("模型首选　"+ActionText(s,best)+preference);
-                if (Get(s,"status").ToString()=="unavailable") text.Add("分析不可用　"+Get(s,"reason"));
-            }
-            else text.Add("记录缺口　"+Get(s,"data","reason")+Get(s,"reason"));
-            detail.Text=string.Join("\n",text);
+
+            RenderStepDetail(s, leftCol, rightCol);
         }
-        focusFloor = FloorTrend.Add(trend, FloorTrend.Read(steps, finalFloor), outcome, Select);
-        floors.ItemSelected += f => Select(Array.FindIndex(steps,s=>Get(s,"floor").ToString()==floorKeys[(int)f]));
-        phase.ItemSelected += i => Select(phase.GetItemId((int)i));
-        picker.ItemSelected += i => Select(picker.GetItemId((int)i));
-        previous.Pressed += ()=>Select(current-1); next.Pressed += ()=>Select(current+1);
+
+        shopButton.Pressed += () =>
+        {
+            if (current < 0) return;
+            var shopSteps = steps.Where((s, idx) =>
+                phases[idx] == "商店" &&
+                Get(s, "floor").ToString() == Get(steps[current], "floor").ToString() &&
+                Get(s, "segment").ToString() == Get(steps[current], "segment").ToString()).ToArray();
+            ShopReviewView.Open(screen, theme!, shopSteps);
+        };
+
+        mapButton.Pressed += () =>
+        {
+            if (current < 0) return;
+            var step = steps[current];
+            var actual = Items(Get(step, "actual", "rows"));
+            HistoryMap.Open(screen, theme!, step,
+                actual.Length == 1 ? ActionText(step, actual[0]) : "未确认",
+                ActionText(step, Get(step, "recommendedRow")));
+        };
+
+        focusFloor = FloorTrend.Add(trendHolder, FloorTrend.Read(steps, finalFloor), outcome, Select);
+        floors.ItemSelected += f => Select(Array.FindIndex(steps, s => Get(s, "floor").ToString() == floorKeys[(int)f]));
+        phase.ItemSelected += idx => Select(phase.GetItemId((int)idx));
+        picker.ItemSelected += idx => Select(picker.GetItemId((int)idx));
+        previous.Pressed += () => Select(current - 1);
+        next.Pressed += () => Select(current + 1);
+        prevDiff.Pressed += () =>
+        {
+            int target = diffIndexes.LastOrDefault(d => d < current, -1);
+            if (target >= 0) Select(target);
+        };
+        nextDiff.Pressed += () =>
+        {
+            int target = diffIndexes.FirstOrDefault(d => d > current, -1);
+            if (target >= 0) Select(target);
+        };
+
         Select(0);
+    }
+
+    private static void RenderStepDetail(JsonElement s, VBoxContainer leftCol, VBoxContainer rightCol)
+    {
+        ClearChildren(leftCol);
+        ClearChildren(rightCol);
+
+        var actual = Get(s, "actual");
+        var actualRows = Items(Get(actual, "rows"));
+        var playerRowSet = new HashSet<int>();
+        foreach (var r in actualRows)
+            if (r.ValueKind == JsonValueKind.Number && r.TryGetInt32(out int idx))
+                playerRowSet.Add(idx);
+
+        var best = Get(s, "recommendedRow");
+        int bestRow = best.ValueKind == JsonValueKind.Number && best.TryGetInt32(out int b) ? b : -1;
+
+        // ===== LEFT COLUMN: PUBLIC STATE =====
+        var leftHead = new HBoxContainer();
+        leftHead.AddThemeConstantOverride("separation", 8);
+        leftCol.AddChild(leftHead);
+        leftHead.AddChild(ReviewTheme.MakeLabel("当时局面", 16, ReviewTheme.Gold));
+
+        if (Get(s, "estimatedPwin") is { ValueKind: JsonValueKind.Number } pwin && pwin.TryGetDouble(out double pv))
+            leftHead.AddChild(ReviewTheme.MakePill($"局面胜率 {pv:P1}", ReviewTheme.Aqua, 12));
+        if (Get(s, "observationSource").ToString() == "verified_combat_replay")
+            leftHead.AddChild(ReviewTheme.MakePill("战斗录像还原", ReviewTheme.ModelPurple, 12));
+
+        var view = Get(s, "publicView");
+        var statsFlow = new HFlowContainer();
+        statsFlow.AddThemeConstantOverride("h_separation", 8);
+        statsFlow.AddThemeConstantOverride("v_separation", 6);
+        leftCol.AddChild(statsFlow);
+
+        if (Get(view, "energy").ValueKind == JsonValueKind.Number)
+            statsFlow.AddChild(ReviewTheme.MakePill($"能量 {Get(view, "energy")}", ReviewTheme.EnergyOrange, 13));
+        if (Get(view, "hp").ValueKind == JsonValueKind.Number)
+        {
+            var maxHp = Get(view, "maxHp");
+            string hpText = maxHp.ValueKind == JsonValueKind.Number ? $"生命 {Get(view, "hp")}/{maxHp}" : $"生命 {Get(view, "hp")}";
+            statsFlow.AddChild(ReviewTheme.MakePill(hpText, ReviewTheme.HpRed, 13));
+        }
+        if (Get(view, "block").ValueKind == JsonValueKind.Number)
+            statsFlow.AddChild(ReviewTheme.MakePill($"格挡 {Get(view, "block")}", ReviewTheme.BlockBlue, 13));
+        if (Get(view, "gold").ValueKind == JsonValueKind.Number)
+            statsFlow.AddChild(ReviewTheme.MakePill($"金币 {Get(view, "gold")}", ReviewTheme.Gold, 13));
+
+        // Enemies
+        var enemies = Items(Get(view, "enemies"));
+        if (enemies.Length > 0)
+        {
+            leftCol.AddChild(ReviewTheme.MakeLabel("场上敌人", 13, ReviewTheme.Muted));
+            foreach (var enemy in enemies)
+            {
+                string model = Get(enemy, "model").ToString();
+                string name = Loc("monsters", model + ".name", model);
+                var eCard = ReviewTheme.MakeCard(ReviewTheme.CardInnerBg, ReviewTheme.CardBorder, padH: 10, padV: 6);
+                var eRow = new HBoxContainer();
+                eRow.AddThemeConstantOverride("separation", 8);
+                eCard.AddChild(eRow);
+
+                var eName = ReviewTheme.MakeLabel($"{name} #{Get(enemy, "target")}", 14, ReviewTheme.Cream);
+                eName.SizeFlagsHorizontal = Control.SizeFlags.ExpandFill;
+                eRow.AddChild(eName);
+
+                if (Get(enemy, "hp").ValueKind == JsonValueKind.Number)
+                    eRow.AddChild(ReviewTheme.MakePill($"HP {Get(enemy, "hp")}", ReviewTheme.HpRed, 12));
+                if (Get(enemy, "block").ValueKind == JsonValueKind.Number && Get(enemy, "block").GetInt32() > 0)
+                    eRow.AddChild(ReviewTheme.MakePill($"格挡 {Get(enemy, "block")}", ReviewTheme.BlockBlue, 12));
+
+                foreach (var intent in Items(Get(enemy, "intents")))
+                {
+                    string ik = Get(intent, "kind").ToString();
+                    var ic = ik is "Attack" or "MultiAttack" ? ReviewTheme.DisagreeRed
+                        : ik == "Defend" ? ReviewTheme.BlockBlue
+                        : ReviewTheme.EnergyOrange;
+                    eRow.AddChild(ReviewTheme.MakePill(IntentText(intent), ic, 12));
+                }
+                leftCol.AddChild(eCard);
+            }
+        }
+
+        // Hand cards
+        var hand = Items(Get(view, "hand"));
+        if (hand.Length > 0)
+        {
+            var rows = Items(Get(s, "rows"));
+            var playedInsts = new HashSet<string>();
+            foreach (int r in playerRowSet)
+                if ((uint)r < rows.Length && Get(rows[r], "instance").ValueKind == JsonValueKind.Number)
+                    playedInsts.Add(Get(rows[r], "instance").ToString());
+            string recInst = (uint)bestRow < rows.Length && Get(rows[bestRow], "instance").ValueKind == JsonValueKind.Number
+                ? Get(rows[bestRow], "instance").ToString() : "";
+
+            leftCol.AddChild(ReviewTheme.MakeLabel($"当前手牌（{hand.Length} 张）", 13, ReviewTheme.Muted));
+            var handFlow = new HFlowContainer();
+            handFlow.AddThemeConstantOverride("h_separation", 6);
+            handFlow.AddThemeConstantOverride("v_separation", 6);
+            leftCol.AddChild(handFlow);
+
+            for (int idx = 0; idx < hand.Length; idx++)
+            {
+                string inst = Get(hand[idx], "instance").ToString();
+                bool isMine = inst.Length > 0 && playedInsts.Contains(inst);
+                bool isRec = inst.Length > 0 && inst == recInst;
+                Color accent = isMine && isRec ? ReviewTheme.AgreeGreen
+                    : isMine ? ReviewTheme.PlayerBlue
+                    : isRec ? ReviewTheme.ModelPurple
+                    : ReviewTheme.Cream;
+                Color? bg = isMine || isRec ? null : ReviewTheme.CardInnerBg;
+                handFlow.AddChild(ReviewTheme.MakePill($"{idx + 1}. {Card(hand[idx])}", accent, 13, bg));
+            }
+        }
+
+        // Candidates (card select / reward)
+        var candidates = Items(Get(s, "candidates"));
+        if (candidates.Length > 0)
+        {
+            leftCol.AddChild(ReviewTheme.MakeLabel("候选牌", 13, ReviewTheme.Muted));
+            var candFlow = new HFlowContainer();
+            candFlow.AddThemeConstantOverride("h_separation", 6);
+            candFlow.AddThemeConstantOverride("v_separation", 6);
+            leftCol.AddChild(candFlow);
+            foreach (var c in candidates)
+            {
+                string title = Loc("cards", Get(c, "card") + ".title", Get(c, "card").ToString());
+                candFlow.AddChild(ReviewTheme.MakePill(title, ReviewTheme.Cream, 13, ReviewTheme.CardInnerBg));
+            }
+        }
+
+        // ===== RIGHT COLUMN: DECISION COMPARISON & TOP-K =====
+        var rightHead = new HBoxContainer();
+        rightHead.AddThemeConstantOverride("separation", 8);
+        rightCol.AddChild(rightHead);
+        rightHead.AddChild(ReviewTheme.MakeLabel("决策对比", 16, ReviewTheme.Gold));
+
+        if (Get(s, "step").ValueKind != JsonValueKind.Number)
+        {
+            rightHead.AddChild(ReviewTheme.MakePill("记录缺口", ReviewTheme.DisagreeRed, 12));
+            string reason = Get(s, "data", "reason").ToString() + Get(s, "reason").ToString();
+            rightCol.AddChild(ReviewTheme.MakeLabel(reason.Length > 0 ? reason : "该处存在采集或存档断层。", 14, ReviewTheme.Muted, wrap: true));
+            return;
+        }
+
+        if (IsAgreement(s))
+            rightHead.AddChild(ReviewTheme.MakePill("与模型一致", ReviewTheme.AgreeGreen, 12));
+        else if (IsDisagreement(s))
+            rightHead.AddChild(ReviewTheme.MakePill("存在分歧", ReviewTheme.DisagreeRed, 12));
+        else if (Get(s, "status").ToString() == "unavailable")
+            rightHead.AddChild(ReviewTheme.MakePill("分析不可用", ReviewTheme.EnergyOrange, 12));
+
+        var chosen = actualRows.Select(row => ActionText(s, row)).ToArray();
+        string mineText = chosen.Length > 0
+            ? string.Join("、", chosen)
+            : Get(actual, "status").ToString() == "confirmed_selection" ? "空选" : "未确认";
+        string recText = ActionText(s, best);
+
+        var compareCard = ReviewTheme.MakeCard(ReviewTheme.CardInnerBg, ReviewTheme.CardBorder, padH: 12, padV: 10);
+        var compareBox = new VBoxContainer();
+        compareBox.AddThemeConstantOverride("separation", 8);
+        compareCard.AddChild(compareBox);
+        rightCol.AddChild(compareCard);
+
+        var mineRow = new HBoxContainer();
+        mineRow.AddThemeConstantOverride("separation", 8);
+        mineRow.AddChild(ReviewTheme.MakePill("我的操作", ReviewTheme.PlayerBlue, 12));
+        mineRow.AddChild(ReviewTheme.MakeLabel(mineText, 15, ReviewTheme.Cream, wrap: true));
+        compareBox.AddChild(mineRow);
+
+        var recRow = new HBoxContainer();
+        recRow.AddThemeConstantOverride("separation", 8);
+        recRow.AddChild(ReviewTheme.MakePill("模型首选", ReviewTheme.ModelPurple, 12));
+        recRow.AddChild(ReviewTheme.MakeLabel(recText, 15, ReviewTheme.Cream, wrap: true));
+        compareBox.AddChild(recRow);
+
+        if (Get(s, "guardEvent") is { ValueKind: JsonValueKind.String } ge && ge.GetString() is { Length: > 0 } guardName)
+        {
+            string guardReason = Get(s, "guardReason").ToString();
+            compareBox.AddChild(ReviewTheme.MakeLabel(
+                $"UXGuard 修正：{guardName}" + (guardReason.Length > 0 ? $" · {guardReason}" : ""),
+                12, ReviewTheme.EnergyOrange, wrap: true));
+        }
+
+        if (Get(s, "status").ToString() == "unavailable")
+        {
+            rightCol.AddChild(ReviewTheme.MakeLabel("不可用原因：" + Get(s, "reason"), 13, ReviewTheme.EnergyOrange, wrap: true));
+        }
+
+        // Top-K model ranking bars
+        var ranking = Items(Get(s, "ranking"));
+        if (ranking.Length > 0)
+        {
+            rightCol.AddChild(ReviewTheme.MakeLabel($"模型偏好分布（前 {Math.Min(5, ranking.Length)} 项）", 13, ReviewTheme.Muted));
+            var shownRows = new HashSet<int>();
+            foreach (var r in ranking.Take(5))
+            {
+                var rowEl = Get(r, "row");
+                int rowIdx = rowEl.ValueKind == JsonValueKind.Number && rowEl.TryGetInt32(out int ri) ? ri : -1;
+                double prob = Get(r, "probability").ValueKind == JsonValueKind.Number ? Get(r, "probability").GetDouble() : 0;
+                shownRows.Add(rowIdx);
+                rightCol.AddChild(ReviewTheme.MakeProbabilityRow(
+                    ActionText(s, rowEl), prob, playerRowSet.Contains(rowIdx), rowIdx == bestRow));
+            }
+
+            // If player's choice was outside Top-5, show it too so the gap is visible
+            foreach (int pr in playerRowSet.Where(r => !shownRows.Contains(r)))
+            {
+                var match = ranking.FirstOrDefault(x => Get(x, "row").TryGetInt32(out int ri) && ri == pr);
+                if (match.ValueKind == JsonValueKind.Object)
+                {
+                    double prob = Get(match, "probability").ValueKind == JsonValueKind.Number ? Get(match, "probability").GetDouble() : 0;
+                    rightCol.AddChild(ReviewTheme.MakeProbabilityRow(
+                        ActionText(s, Get(match, "row")), prob, isPlayer: true, isRecommended: pr == bestRow));
+                }
+            }
+        }
     }
 }
