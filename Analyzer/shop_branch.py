@@ -29,31 +29,18 @@ class Unsupported(ValueError):
     pass
 
 
-# Verified v114 relics that trigger on card/gold/potion/merchant hooks while owned in a shop.
-SHOP_ACTIVE_RELICS = {
-    "BOWLER_HAT",
-    "DRAGON_FRUIT",
-    "FROZEN_EGG",
-    "GHOST_SEED",
-    "LUCKY_FYSH",
-    "MEMBERSHIP_CARD",
-    "MOLTEN_EGG",
-    "TOXIC_EGG",
-}
-# Verified v114 shop relics with non-trivial pickup effects (AfterObtained) that need native settlement.
+# Verified v114 shop relics whose pickup requires RNG or a deck-selection/enchantment UI prompt.
 PICKUP_SPECIAL_RELICS = {
-    "BELT_BUCKLE",
-    "CALLING_BELL",
     "CAULDRON",
     "DOLLYS_MIRROR",
+    "FROZEN_EGG",
     "GNARLED_HAMMER",
     "KIFUDA",
-    "LEES_WAFFLE",
-    "OLD_COIN",
+    "MOLTEN_EGG",
     "ORRERY",
-    "POTION_BELT",
     "PUNCH_DAGGER",
     "ROYAL_STAMP",
+    "TOXIC_EGG",
     "WAR_PAINT",
     "WHETSTONE",
 }
@@ -123,8 +110,6 @@ def transition(frame, index, vocab, costs, *, remove=None):
     owned = {vocab.name("relic", int(x[R.RELIC_ID])) for x in tables[T.RELICS] if x[R.ZONE] == ItemZone.OWNED}
     if "THE_COURIER" in owned and verb == Verb.CHOOSE_OPTION and options[target, O.REF_TABLE] >= 0:
         raise Unsupported("送货员补货需要独立的商店随机状态")
-    if owned & SHOP_ACTIVE_RELICS:
-        raise Unsupported("持有遗物会影响购物结算，暂不支持独立推演")
     if (
         frame.sr_rows > 0
         or any((frame.pub_rows or ())[1:])
@@ -189,12 +174,28 @@ def transition(frame, index, vocab, costs, *, remove=None):
                 gain = MAX_HP_RELICS[relic_name]
                 seat[S.MAX_HP] += gain
                 seat[S.HP] += gain
-            elif relic_name in PICKUP_SPECIAL_RELICS or relic_name in SHOP_ACTIVE_RELICS or relic_name == "THE_COURIER":
-                raise Unsupported("该遗物的获得效果需要原生结算")
+            elif relic_name == "LEES_WAFFLE":
+                seat[S.MAX_HP] += 7
+                seat[S.HP] = seat[S.MAX_HP]
+            elif relic_name == "POTION_BELT":
+                seat[S.POTION_SLOTS] += 2
+            elif relic_name == "MEMBERSHIP_CARD":
+                for idx_opt, opt in enumerate(options):
+                    if idx_opt != target and (int(opt[O.FLAGS]) & int(F.STOCKED)) and opt[O.PRICE] > 0:
+                        discounted = int(opt[O.PRICE]) // 2
+                        opt[O.PRICE] = discounted
+                        costs[idx_opt] = discounted
+            elif relic_name in PICKUP_SPECIAL_RELICS:
+                raise Unsupported("该遗物的获得效果需要随机状态或选牌弹窗结算")
             row[R.ZONE], row[R.POS] = ItemZone.OWNED, len(owned)
         elif table == T.CARDS:
             row[C.ZONE], row[C.POS] = 6, -1
             seat[S.DECK_COUNT] += 1
+            if "LUCKY_FYSH" in owned:
+                seat[S.GOLD] += 15
+                if "DRAGON_FRUIT" in owned:
+                    seat[S.MAX_HP] += 1
+                    seat[S.HP] += 1
         seat[S.GOLD] -= offer[O.PRICE]
         offer[O.FLAGS] &= ~int(F.STOCKED | F.LOCKED)
         offer[O.PRICE] = offer[O.REF_TABLE] = offer[O.REF_ROW] = -1

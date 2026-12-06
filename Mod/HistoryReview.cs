@@ -215,7 +215,9 @@ internal sealed class HistoryReader(Node screen, NButton button, string journal,
     {
         if (body == null) return;
         ClearChildren(body);
-        var steps = report.GetProperty("steps").EnumerateArray().ToArray();
+        var steps = report.GetProperty("steps").EnumerateArray()
+            .Where(s => Get(s, "actual", "status").ToString() != "room_declined")
+            .ToArray();
         if (steps.Length == 0)
         {
             ShowStatus("没有可浏览的步骤。", ReviewTheme.Muted);
