@@ -26,6 +26,8 @@ internal class Program
         JournalTest.Verify();
         VerifyHistoryMatch();
         VerifyFloorTrend();
+        VerifyStepClassification();
+        VerifyRealReportsRegression();
         foreach (var reportPath in args.Skip(1))
         {
             using var json = System.Text.Json.JsonDocument.Parse(File.ReadAllBytes(reportPath));
@@ -60,6 +62,154 @@ internal class Program
         if (!data.Select(f => f.Estimate).SequenceEqual(new double?[] { 0.7, null, 0.8, null, null, null })
             || !data.Select(f => f.FirstStep).SequenceEqual(new[] { 0, 2, 3, 4, 6, -1 }))
             throw new Exception("Invalid floor estimates or navigation targets");
+    }
+
+    static void VerifyStepClassification()
+    {
+        using var json = System.Text.Json.JsonDocument.Parse("""
+            [
+              {
+                "step": 1, "segment": "s1", "floor": 2, "kind": "Reward", "status": "analyzed",
+                "agreesWithFirst": false, "recommendedRow": 1,
+                "actual": {"status": "confirmed", "rows": [0], "label": "GoldReward"},
+                "rows": [
+                  {"index": 0, "verb": 11, "kind": "Reward", "label": "GoldReward"},
+                  {"index": 1, "verb": 11, "kind": "Reward", "label": "CardReward"},
+                  {"index": 2, "verb": 13, "kind": "None", "label": "Proceed"}
+                ]
+              },
+              {
+                "step": 2, "segment": "s1", "floor": 2, "kind": "Reward", "status": "analyzed",
+                "agreesWithFirst": true, "recommendedRow": 0,
+                "actual": {"status": "confirmed", "rows": [0], "label": "CardReward"},
+                "rows": [
+                  {"index": 0, "verb": 11, "kind": "Reward", "label": "CardReward"},
+                  {"index": 1, "verb": 13, "kind": "None", "label": "Proceed"}
+                ]
+              },
+              {
+                "step": 3, "segment": "s1", "floor": 2, "kind": "Reward", "status": "analyzed",
+                "agreesWithFirst": false, "recommendedRow": 0,
+                "actual": {"status": "confirmed", "rows": [1], "label": "Proceed"},
+                "rows": [
+                  {"index": 0, "verb": 11, "kind": "Reward", "label": "PotionReward"},
+                  {"index": 1, "verb": 13, "kind": "None", "label": "Proceed"}
+                ]
+              },
+              {
+                "step": 4, "segment": "s1", "floor": 2, "kind": "Reward", "status": "analyzed",
+                "agreesWithFirst": true, "recommendedRow": 1,
+                "actual": {"status": "confirmed", "rows": [1], "label": "Proceed"},
+                "rows": [
+                  {"index": 0, "verb": 11, "kind": "Reward", "label": "RelicReward"},
+                  {"index": 1, "verb": 13, "kind": "None", "label": "Proceed"}
+                ]
+              },
+              {
+                "step": 5, "segment": "s1", "floor": 2, "kind": "Map", "status": "analyzed",
+                "agreesWithFirst": true, "recommendedRow": 0, "estimatedPwin": 0.65,
+                "actual": {"status": "confirmed", "rows": [0], "label": "(0, 1)"},
+                "rows": [
+                  {"index": 0, "verb": 6, "kind": "MapNode", "label": "(0, 1)"}
+                ]
+              }
+            ]
+            """);
+        var steps = json.RootElement.EnumerateArray().ToArray();
+        var phases = StepFormatter.Phases(steps);
+
+        // Step 0: GoldReward before CardReward -> equivalent order, not disagreement, hidden as trivial
+        if (!StepFormatter.IsRewardOrderEquivalent(steps, 0) || StepFormatter.IsDisagreement(steps, 0))
+            throw new Exception("Gold-before-Card reward order should be treated as equivalent");
+        if (!StepFormatter.IsTrivialOutOfCombatStep(steps, 0, phases[0]))
+            throw new Exception("Routine GoldReward claim should be hidden by default");
+
+        // Step 1: Opening CardReward -> trivial
+        if (!StepFormatter.IsTrivialOutOfCombatStep(steps, 1, phases[1]))
+            throw new Exception("Routine CardReward opener should be hidden by default");
+
+        // Step 2: Player Proceeds while model wants PotionReward -> real disagreement, never hidden
+        if (!StepFormatter.IsDisagreement(steps, 2) || StepFormatter.IsTrivialOutOfCombatStep(steps, 2, phases[2]))
+            throw new Exception("Skipped PotionReward disagreement must be preserved");
+
+        // Step 3: Both Proceed while RelicReward remains -> must NOT be hidden
+        if (StepFormatter.IsTrivialOutOfCombatStep(steps, 3, phases[3]))
+            throw new Exception("Proceed with unclaimed RelicReward must NOT be hidden");
+
+        // Step 4: Single-option Map -> trivial for step list, but FloorTrend on rawSteps still keeps estimate
+        if (!StepFormatter.IsTrivialOutOfCombatStep(steps, 4, phases[4]))
+            throw new Exception("Single-option Map should be trivial in step list");
+        var trend = FloorTrend.Read(steps, 2);
+        if (trend[1].Estimate is not double est || Math.Abs(est - 0.65) > 1e-6)
+            throw new Exception("FloorTrend on rawSteps lost single-option Map estimate");
+    }
+
+    static void VerifyRealReportsRegression()
+    {
+        string appData = Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData);
+        string steamRoot = Path.Combine(appData, "SlayTheSpire2", "steam");
+        if (!Directory.Exists(steamRoot)) return;
+
+        var reports = Directory.EnumerateFiles(steamRoot, "*.json", SearchOption.AllDirectories)
+            .Where(p => p.Contains($"{Path.DirectorySeparatorChar}spire-review{Path.DirectorySeparatorChar}reports{Path.DirectorySeparatorChar}")
+                     && !Path.GetFileName(p).StartsWith("combat-")
+                     && !Path.GetFileName(p).StartsWith("shop-"))
+            .OrderByDescending(File.GetLastWriteTimeUtc)
+            .Take(3)
+            .ToArray();
+
+        foreach (var path in reports)
+        {
+            using var doc = System.Text.Json.JsonDocument.Parse(File.ReadAllBytes(path));
+            var root = doc.RootElement;
+            if (!root.TryGetProperty("mode", out var m) || m.GetString() != "inference") continue;
+            if (!root.TryGetProperty("steps", out var stepsEl) || stepsEl.ValueKind != System.Text.Json.JsonValueKind.Array) continue;
+
+            var rawSteps = stepsEl.EnumerateArray()
+                .Where(s => StepFormatter.Get(s, "actual", "status").ToString() != "room_declined")
+                .ToArray();
+            if (rawSteps.Length == 0) continue;
+
+            var rawPhases = StepFormatter.Phases(rawSteps);
+            int maxFloor = rawSteps
+                .Select(s => s.TryGetProperty("floor", out var f) && f.ValueKind == System.Text.Json.JsonValueKind.Number ? f.GetInt32() : 0)
+                .DefaultIfEmpty(0).Max();
+
+            // 1. FloorTrend continuity check against all floors that have a confirmed Map estimate
+            var trend = FloorTrend.Read(rawSteps, maxFloor);
+            int estimatedFloors = trend.Count(f => f.Estimate.HasValue);
+            for (int fl = 1; fl <= maxFloor; fl++)
+            {
+                bool hasConfirmedMap = rawSteps.Any(s =>
+                    StepFormatter.Get(s, "floor").ToString() == fl.ToString() &&
+                    StepFormatter.Get(s, "kind").ToString() == "Map" &&
+                    StepFormatter.Get(s, "status").ToString() == "analyzed" &&
+                    StepFormatter.Get(s, "actual", "status").ToString() == "confirmed" &&
+                    StepFormatter.Get(s, "estimatedPwin").ValueKind == System.Text.Json.JsonValueKind.Number);
+                if (hasConfirmedMap && !trend[fl - 1].Estimate.HasValue)
+                    throw new Exception($"FloorTrend lost confirmed Map estimate on floor {fl} in {Path.GetFileName(path)}");
+            }
+
+            // 2. Combat vs Macro diff & trivial filter sanity check
+            int combatDiffs = 0, macroDiffs = 0, hiddenTrivial = 0;
+            for (int i = 0; i < rawSteps.Length; i++)
+            {
+                bool trivial = StepFormatter.IsTrivialOutOfCombatStep(rawSteps, i, rawPhases[i]);
+                if (trivial)
+                {
+                    if (StepFormatter.IsDisagreement(rawSteps, i))
+                        throw new Exception($"Disagreement step #{i} was erroneously marked trivial in {Path.GetFileName(path)}");
+                    hiddenTrivial++;
+                    continue;
+                }
+                if (StepFormatter.IsDisagreement(rawSteps, i))
+                {
+                    if (StepFormatter.IsCombatStep(rawSteps[i], rawPhases[i])) combatDiffs++;
+                    else macroDiffs++;
+                }
+            }
+            Console.WriteLine($"Real report regression OK [{Path.GetFileName(path)}]: floors={maxFloor} ({estimatedFloors} est), combatDiff={combatDiffs}, macroDiff={macroDiffs}, hiddenTrivial={hiddenTrivial}");
+        }
     }
 
     static void VerifyHistoryMatch()
