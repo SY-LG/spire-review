@@ -1,11 +1,85 @@
+using System.Collections.Concurrent;
 using System.Text.Json;
 using Godot;
+using MegaCrit.Sts2.Core.Logging;
 using static SpireReview.StepFormatter;
 
 namespace SpireReview;
 
 internal static class ShopReviewView
 {
+    private static readonly ConcurrentDictionary<string, Task<JsonElement>> ActiveShopJobs = new(StringComparer.OrdinalIgnoreCase);
+    private static readonly SemaphoreSlim AutoQueueLock = new(1, 1);
+
+    private static bool TryLoadValidCache(string cachePath, out JsonElement cached)
+    {
+        cached = default;
+        if (!File.Exists(cachePath)) return false;
+        try
+        {
+            using var doc = JsonDocument.Parse(File.ReadAllBytes(cachePath));
+            if (Get(doc.RootElement, "shelfSchema").TryGetInt32(out int ver) && ver >= 2)
+            {
+                cached = doc.RootElement.Clone();
+                return true;
+            }
+        }
+        catch { }
+        return false;
+    }
+
+    internal static Task<JsonElement> GetOrStartShopReplay(string shopSave, string character, string cachePath, JsonElement? openingShelf)
+    {
+        return ActiveShopJobs.GetOrAdd(cachePath, key => Task.Run(async () =>
+        {
+            await AutoQueueLock.WaitAsync();
+            try
+            {
+                if (TryLoadValidCache(key, out var existing))
+                    return existing;
+                return CombatReplayView.ExecuteShopReplay(shopSave, character, key, openingShelf);
+            }
+            finally
+            {
+                AutoQueueLock.Release();
+                ActiveShopJobs.TryRemove(key, out _);
+            }
+        }));
+    }
+
+    internal static void EnsureBackgroundShopReplays(string journalPath, string runId, string character, JsonElement[] rawSteps)
+    {
+        string? reviewDir = Path.GetDirectoryName(journalPath);
+        if (string.IsNullOrEmpty(reviewDir) || string.IsNullOrEmpty(runId)) return;
+
+        var seenFloors = new HashSet<int>();
+        foreach (var s in rawSteps)
+        {
+            if (Get(s, "kind").ToString() != "Shop") continue;
+            if (!int.TryParse(Get(s, "floor").ToString(), out int floorNum) || floorNum <= 0) continue;
+            if (!seenFloors.Add(floorNum)) continue;
+
+            var branch = Get(s, "shopBranch");
+            if (Get(branch, "status").ToString() == "complete") continue;
+
+            string? shopSave = Recorder.FindArchivedShop(journalPath, runId, floorNum);
+            if (shopSave == null) continue;
+
+            string cachePath = Path.Combine(reviewDir, "reports", $"shop-{runId}-f{floorNum}.json");
+            if (TryLoadValidCache(cachePath, out var cached) && Get(cached, "status").ToString() == "complete")
+                continue;
+
+            var shelf = Get(s, "shopOpening");
+            if (shelf.ValueKind != JsonValueKind.Object) shelf = Get(s, "shopSnapshot");
+            JsonElement? shelfClone = shelf.ValueKind == JsonValueKind.Object ? shelf.Clone() : null;
+
+            _ = GetOrStartShopReplay(shopSave, character, cachePath, shelfClone).ContinueWith(t =>
+            {
+                if (t.IsFaulted && t.Exception != null)
+                    Log.Warn($"SpireReview auto shop replay f{floorNum} skipped: {t.Exception.GetBaseException().Message}");
+            }, TaskScheduler.Default);
+        }
+    }
     internal static void Open(Node host, Theme theme, string journalPath, string runId, string character, JsonElement[] steps)
     {
         if (steps.Length == 0) return;
@@ -170,15 +244,8 @@ internal static class ShopReviewView
         string shopCachePath = Path.Combine(Path.GetDirectoryName(journalPath)!, "reports", $"shop-{runId}-f{floorNum}.json");
 
         JsonElement branch = Get(first, "shopBranch");
-        if (File.Exists(shopCachePath))
-        {
-            try
-            {
-                using var cachedDoc = JsonDocument.Parse(File.ReadAllBytes(shopCachePath));
-                branch = cachedDoc.RootElement.Clone();
-            }
-            catch { }
-        }
+        if (TryLoadValidCache(shopCachePath, out var cachedBranch))
+            branch = cachedBranch;
 
         void PopulateBranch(JsonElement activeBranch)
         {
@@ -257,26 +324,48 @@ internal static class ShopReviewView
 
             if (Get(activeBranch, "status").ToString() != "complete" && shopSave != null)
             {
-                var runBtn = ReviewTheme.MakeAccentButton("使用后台原生引擎完整推演", ReviewTheme.ModelPurple);
-                runBtn.Pressed += async () =>
+                JsonElement? shelfArg = shelf.ValueKind == JsonValueKind.Object ? shelf.Clone() : null;
+                bool alreadyRunning = ActiveShopJobs.TryGetValue(shopCachePath, out var inflightTask);
+                var runBtn = ReviewTheme.MakeAccentButton(
+                    alreadyRunning ? "后台正在自动推演本层商店..." : "使用后台原生引擎完整推演",
+                    ReviewTheme.ModelPurple);
+                runBtn.Disabled = alreadyRunning;
+
+                async Task AttachTask(Task<JsonElement> task)
                 {
-                    runBtn.Disabled = true;
-                    runBtn.Text = "正在后台引擎中推演（约 1~3 秒）...";
                     try
                     {
-                        var nativeResult = await Task.Run(() => CombatReplayView.ExecuteShopReplay(shopSave, character, shopCachePath));
-                        if (GodotObject.IsInstanceValid(rightList))
-                            PopulateBranch(nativeResult);
+                        var nativeResult = await task;
+                        Callable.From(() =>
+                        {
+                            if (GodotObject.IsInstanceValid(rightList))
+                                PopulateBranch(nativeResult);
+                        }).CallDeferred();
                     }
                     catch (Exception ex)
                     {
-                        if (GodotObject.IsInstanceValid(runBtn))
+                        Callable.From(() =>
                         {
-                            runBtn.Disabled = false;
-                            runBtn.Text = "重试后台引擎推演";
-                            rightList.AddChild(ReviewTheme.MakeLabel("引擎推演失败：" + ex.Message, 12, ReviewTheme.DisagreeRed, wrap: true));
-                        }
+                            if (GodotObject.IsInstanceValid(runBtn))
+                            {
+                                runBtn.Disabled = false;
+                                runBtn.Text = "重试后台引擎推演";
+                                rightList.AddChild(ReviewTheme.MakeLabel("引擎推演失败：" + ex.Message, 12, ReviewTheme.DisagreeRed, wrap: true));
+                            }
+                        }).CallDeferred();
                     }
+                }
+
+                if (alreadyRunning && inflightTask != null)
+                {
+                    _ = AttachTask(inflightTask);
+                }
+
+                runBtn.Pressed += () =>
+                {
+                    runBtn.Disabled = true;
+                    runBtn.Text = "正在后台引擎中推演（约 1~3 秒）...";
+                    _ = AttachTask(GetOrStartShopReplay(shopSave, character, shopCachePath, shelfArg));
                 };
                 rightList.AddChild(runBtn);
             }

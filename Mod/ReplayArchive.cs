@@ -1,9 +1,10 @@
 using System.Text.Json;
 using Godot;
 using HarmonyLib;
+using MegaCrit.Sts2.Core.Entities.Merchant;
 using MegaCrit.Sts2.Core.Logging;
+using MegaCrit.Sts2.Core.Multiplayer.Game;
 using MegaCrit.Sts2.Core.Multiplayer.Replay;
-using MegaCrit.Sts2.Core.Nodes.Screens.Shops;
 using MegaCrit.Sts2.Core.Runs;
 using MegaCrit.Sts2.Core.Saves;
 
@@ -36,11 +37,12 @@ public static partial class Recorder
         }
     }
 
-    [HarmonyPatch(typeof(NMerchantInventory), nameof(NMerchantInventory.Open))]
+    [HarmonyPatch(typeof(MerchantSynchronizer), nameof(MerchantSynchronizer.OnMerchantEntered))]
     private static class ArchiveShopOpeningSave
     {
-        static void Prefix()
+        static void Prefix(List<MerchantInventory>? inventories)
         {
+            if (inventories != null) return; // Fake merchant uses custom inventories
             if (!ReviewConfig.Current.ArchiveShopSnapshots || writer == null || string.IsNullOrEmpty(currentRunId) || string.IsNullOrEmpty(currentReviewDir))
                 return;
             try
@@ -52,7 +54,7 @@ public static partial class Recorder
                 string destDir = Path.Combine(currentReviewDir, "shops", currentRunId);
                 Directory.CreateDirectory(destDir);
                 string dest = Path.Combine(destDir, $"floor{floor}.run.json");
-                if (File.Exists(dest)) return; // Preserve true shop-entry snapshot before any purchases
+                if (File.Exists(dest)) return; // Preserve true pre-RNG shop-entry snapshot before MerchantInventory is generated
                 var save = run.ToSave(null);
                 byte[] bytes = JsonSerializer.SerializeToUtf8Bytes(save, JsonSerializationUtility.GetTypeInfo<SerializableRun>());
                 File.WriteAllBytes(dest, bytes);

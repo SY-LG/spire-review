@@ -364,6 +364,7 @@ internal sealed class HistoryReader(Node screen, NButton button, string journal,
         int combatCompared = combatAgrees + combatDiffs;
         int macroCompared = macroAgrees + macroDiffs;
         string modelFile = Get(report, "model", "file").ToString();
+        ShopReviewView.EnsureBackgroundShopReplays(journal, id, character, rawSteps);
 
         var summaryRow = new HBoxContainer();
         summaryRow.AddThemeConstantOverride("separation", 8);

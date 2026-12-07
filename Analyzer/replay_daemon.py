@@ -1,6 +1,7 @@
 """Unified persistent warm headless STS2 worker pool + cached PyTorch model daemon."""
 import argparse
 import base64
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 import ctypes
 import hashlib
@@ -355,6 +356,10 @@ class BatchTurnJob:
         self.stage = "loading_model"
         self.error: str | None = None
         self.t_start = time.monotonic()
+        self.t_work_start: float | None = None
+        self.done_work_units = 0.0
+        self.recent_completions: deque[tuple[float, float]] = deque(maxlen=16)
+        self.combat_turn_counts: dict[tuple[int, int], int] = {}
 
         self.pending_turns: list[tuple[int, int, int]] = []
         self.needed_combats: set[tuple[int, int]] = set()
@@ -368,11 +373,49 @@ class BatchTurnJob:
         self.model_sha = ""
         self.active_subworkers = 0
 
+    def _turn_weight(self, turn_num: int) -> float:
+        return 1.0 + 0.35 * max(0, int(turn_num) - 1)
+
+    def _baseline_weight(self, combat_key: tuple[int, int]) -> float:
+        max_t = self.combat_turn_counts.get(combat_key, 4)
+        return 0.6 + 0.35 * max(1, max_t)
+
+    def _record_completion(self, weight: float):
+        now = time.monotonic()
+        if self.t_work_start is None:
+            self.t_work_start = now
+        self.done_work_units += weight
+        self.recent_completions.append((now, weight))
+
     def status_dict(self) -> dict:
         with self.lock:
-            elapsed = time.monotonic() - self.t_start
-            rate = self.done_tasks / max(elapsed, 0.1)
-            eta = int(max(0, self.total_tasks - self.done_tasks) / max(rate, 0.01)) if self.running else 0
+            now = time.monotonic()
+            rem_units = sum(self._turn_weight(tn) for _, _, tn in self.pending_turns)
+            rem_units += sum(
+                self._baseline_weight(cb_key)
+                for cb_key in self.needed_combats
+                if self.baseline_state.get(cb_key, "none") == "none"
+            )
+            # Estimate active in-flight tasks at half weight so ETA doesn't jump down early
+            rem_units += 0.5 * self.active_subworkers * 1.6
+            if not self.running:
+                eta = 0
+            elif self.t_work_start is None or self.done_work_units <= 0.0:
+                prior_rate = max(0.3, 0.45 * self.max_workers * (self.time_scale / 24.0))
+                eta = int(round(rem_units / prior_rate))
+            else:
+                rate = None
+                if len(self.recent_completions) >= 4:
+                    dt_win = self.recent_completions[-1][0] - self.recent_completions[0][0]
+                    if dt_win >= 1.5:
+                        # Sum work units after the oldest sample timestamp in the sliding window
+                        win_units = sum(w for _, w in list(self.recent_completions)[1:])
+                        if win_units > 0:
+                            rate = win_units / dt_win
+                if rate is None:
+                    work_elapsed = max(now - self.t_work_start, 0.5)
+                    rate = self.done_work_units / work_elapsed
+                eta = int(round(max(0.0, rem_units) / max(rate, 0.05)))
             diffs = sum(1 for r in self.turn_results.values() if r.get("isDiff") and r.get("status", "ok") == "ok")
             if not self.running and self.error is None:
                 pct = 100.0
@@ -516,6 +559,9 @@ class BatchTurnJob:
 
             # Scale pool up to max_workers (reusing any already-warmed worker-0 immediately!)
             self.daemon.scale_pool(self.max_workers, self.time_scale)
+            with self.cv:
+                self.combat_turn_counts = {k: max(v) for k, v in combat_turns.items() if v}
+                self.t_work_start = time.monotonic()
 
             def subworker():
                 while True:
@@ -549,6 +595,7 @@ class BatchTurnJob:
                                     self.baseline_state[(fl, cb)] = "failed"
                             with self.cv:
                                 self.done_tasks += 1
+                                self._record_completion(self._baseline_weight((fl, cb)))
                                 self.last_floor, self.last_turn, self.stage = fl, 0, "baseline"
                                 self.cv.notify_all()
                         elif kind == "skip_no_baseline":
@@ -591,11 +638,13 @@ class BatchTurnJob:
                                 with self.cv:
                                     self.turn_results[(fl, cb, tn)] = rec
                                     self.done_tasks += 1
+                                    self._record_completion(self._turn_weight(tn))
                                     self.last_floor, self.last_turn, self.stage = fl, tn, "turn"
                                     self._write_snapshot("running")
                             except Exception:
                                 with self.cv:
                                     self.done_tasks += 1
+                                    self._record_completion(self._turn_weight(tn))
                                     self.last_floor, self.last_turn, self.stage = fl, tn, "turn"
                     finally:
                         with self.cv:
@@ -803,9 +852,13 @@ class WarmReplayDaemon:
         return res
 
     def run_shop_job(self, save_path: Path, model_path: Path,
-                     output_path: Path | None = None, time_scale: float | None = None):
+                     output_path: Path | None = None, time_scale: float | None = None,
+                     opening_shelf: dict | None = None):
+        payload = {"type": "run_shop", "save": str(save_path.resolve())}
+        if isinstance(opening_shelf, dict):
+            payload["openingShelf"] = opening_shelf
         return self._run_interactive_job(
-            {"type": "run_shop", "save": str(save_path.resolve())},
+            payload,
             model_path, output_path, time_scale=time_scale,
         )
 
@@ -873,6 +926,7 @@ def serve(args):
                         Path(req["model"]),
                         Path(req["output"]) if req.get("output") else None,
                         time_scale=ts,
+                        opening_shelf=req.get("openingShelf"),
                     )
                     resp = {"ok": True, "result": res}
                 elif cmd == "batch_start":

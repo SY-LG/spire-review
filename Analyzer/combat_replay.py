@@ -89,6 +89,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("mcr", nargs="?", type=Path, help="Path to native combat .mcr file")
     parser.add_argument("--shop-save", type=Path, help="Path to archived shop SerializableRun .run.json")
+    parser.add_argument("--opening-shelf", type=Path, help="Optional path to recorded shopOpening JSON for shelf verification/alignment")
     parser.add_argument("--batch-report", type=Path, help="Start/watch unified-pool batch turn analysis for a report JSON")
     parser.add_argument("--batch-prioritize", type=str, help="Prioritize floor:combat[:turn] in active batch job")
     parser.add_argument("--workers", type=int, default=2, help="Max parallel workers for batch turn analysis (1-6)")
@@ -174,12 +175,19 @@ def main():
         parser.error("--model is required unless --warmup is set")
 
     if args.shop_save:
+        opening_shelf = None
+        if args.opening_shelf and args.opening_shelf.is_file():
+            try:
+                opening_shelf = json.loads(args.opening_shelf.read_text(encoding="utf-8"))
+            except Exception:
+                opening_shelf = None
         resp = _send_request(port, {
             "cmd": "run_shop",
             "save": str(args.shop_save.resolve()),
             "model": str(args.model.resolve()),
             "output": str(args.output.resolve()) if args.output else None,
             "timeScale": ts,
+            "openingShelf": opening_shelf,
         })
         if not resp.get("ok"):
             sys.exit(resp.get("error", "Warm shop replay failed"))

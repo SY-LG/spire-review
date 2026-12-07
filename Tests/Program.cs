@@ -293,7 +293,7 @@ internal class Program
         {
             harmony.PatchAll(typeof(Recorder).Assembly);
             foreach (var m in harmony.GetPatchedMethods()) Console.WriteLine($"{m.DeclaringType?.Name}.{m.Name}");
-            if (harmony.GetPatchedMethods().Count() != 38) throw new Exception("Incomplete patch set");
+            if (harmony.GetPatchedMethods().Count() != 39) throw new Exception("Incomplete patch set");
             SpireAdvisor.Game.SelectionCapture.Install(harmony);
             SpireAdvisor.Game.IntentTracker.Install(harmony);
             SpireAdvisor.Game.DrawKnowledgeTracker.Install(harmony);
