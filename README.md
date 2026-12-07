@@ -54,8 +54,8 @@
 - `D:\Programs\Steam\steamapps\common\Slay the Spire 2\mods\SpireReview\`（由 `.\build.ps1` 自动部署）
   - `SpireReview.dll`：Mod 主程序集
   - `SpireReview.json`：v0.114 标准清单（声明 `STS2-RitsuLib >= 0.6.0` 与 `min_game_version: 0.114.0`）
-  - `history-local.json`：本机环境回退配置（`python`、分析脚本、权重目录、游戏目录）
-  - `vocab/`：`vocab.json` 与 `catalog.json`
+  - `history-local.json`：仅开发期使用的本机环境回退配置（由 `build.ps1` 生成，记录 `python`、分析脚本、权重与游戏目录）。运行期环境解析优先级为：`1. RitsuLib 运行期设置` → `2. 自动探测 SpireAdvisor` → `3. history-local.json`；正式公开发布时不随包分发该文件，保持安装目录完全只读纯净。
+  - `vocab/`：`vocab.json`（实体到整数 ID 词表，带 `vocab_hash` 校验）与 `catalog.json`（卡牌/遗物/药水/怪物静态属性表，带 `catalog_hash` 校验），供录制决策帧时编码器只读使用。
 
 ### 4. 运行期数据、报告与日志目录
 
