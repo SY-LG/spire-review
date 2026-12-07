@@ -117,22 +117,75 @@ internal static class ModelTakeover
         public object? EndState { get; set; }
     }
 
-    private static object SnapshotState(Player player, CombatState? state) => new
+    private static object SnapshotCard(CardModel c) => new
     {
-        hp = player.Creature.CurrentHp,
-        maxHp = player.Creature.MaxHp,
-        block = player.Creature.Block,
-        energy = player.PlayerCombatState?.Energy ?? 0,
-        enemies = (state?.Enemies ?? []).Select(e => new
-        {
-            target = e.CombatId,
-            model = e.ModelId.Entry,
-            hp = e.CurrentHp,
-            maxHp = e.MaxHp,
-            block = e.Block,
-            alive = e.IsAlive
-        }).ToArray()
+        card = c.Id.Entry,
+        level = c.CurrentUpgradeLevel,
+        cost = c.EnergyCost.CostsX ? -999 : c.EnergyCost.GetWithModifiers(MegaCrit.Sts2.Core.Entities.Cards.CostModifiers.All),
+        enchant = c.Enchantment?.Id.Entry ?? "",
+        enchantAmount = c.Enchantment?.Amount ?? 0
     };
+
+    private static object SnapshotPower(PowerModel p) => new
+    {
+        id = p.Id.Entry,
+        amount = p.Amount
+    };
+
+    private static object SnapshotState(Player player, CombatState? state)
+    {
+        var pcs = player.PlayerCombatState;
+        return new
+        {
+            hp = player.Creature.CurrentHp,
+            maxHp = player.Creature.MaxHp,
+            block = player.Creature.Block,
+            energy = pcs?.Energy ?? 0,
+            gold = player.Gold,
+            stars = pcs?.Stars ?? 0,
+            orbCapacity = pcs?.OrbQueue?.Capacity ?? 0,
+            orbs = (pcs?.OrbQueue?.Orbs ?? []).Select(o => new
+            {
+                id = o.Id.Entry,
+                passive = (int)o.PassiveVal,
+                evoke = (int)o.EvokeVal
+            }).ToArray(),
+            powers = player.Creature.Powers.OrderBy(p => p.Id.Entry, StringComparer.Ordinal).Select(SnapshotPower).ToArray(),
+            relics = player.Relics.Select(r => new
+            {
+                id = r.Id.Entry,
+                counter = r.ShowCounter ? r.DisplayAmount : -1,
+                status = r.Status.ToString(),
+                usedUp = r.IsUsedUp
+            }).ToArray(),
+            potions = player.PotionSlots.Select(p => p?.Id.Entry ?? "").ToArray(),
+            allies = (state?.Allies ?? []).Where(a => a != player.Creature).Select(a => new
+            {
+                model = a.ModelId.Entry,
+                hp = a.CurrentHp,
+                maxHp = a.MaxHp,
+                block = a.Block,
+                alive = a.IsAlive,
+                powers = a.Powers.OrderBy(p => p.Id.Entry, StringComparer.Ordinal).Select(SnapshotPower).ToArray()
+            }).ToArray(),
+            enemies = (state?.Enemies ?? []).Select(e => new
+            {
+                target = e.CombatId,
+                model = e.ModelId.Entry,
+                hp = e.CurrentHp,
+                maxHp = e.MaxHp,
+                block = e.Block,
+                alive = e.IsAlive,
+                powers = e.Powers.OrderBy(p => p.Id.Entry, StringComparer.Ordinal).Select(SnapshotPower).ToArray()
+            }).ToArray(),
+            // Strictly ordered piles (order difference in drawPile counts as a distinct state)
+            drawPile = (pcs?.DrawPile?.Cards ?? []).Select(SnapshotCard).ToArray(),
+            hand = (pcs?.Hand?.Cards ?? []).Select(SnapshotCard).ToArray(),
+            discardPile = (pcs?.DiscardPile?.Cards ?? []).Select(SnapshotCard).ToArray(),
+            exhaustPile = (pcs?.ExhaustPile?.Cards ?? []).Select(SnapshotCard).ToArray(),
+            deck = PileType.Deck.GetPile(player).Cards.Select(SnapshotCard).ToArray()
+        };
+    }
 
     private static FrameSource GetFrameSource(int resetFlags)
     {
@@ -228,7 +281,7 @@ internal static class ModelTakeover
                 activeResetFlags = root.TryGetProperty("resetFlags", out var rf) && rf.ValueKind == JsonValueKind.Number
                     ? rf.GetInt32() : 134216475;
                 activeFromTurn = root.TryGetProperty("fromTurn", out var ft) && ft.ValueKind == JsonValueKind.Number
-                    ? Math.Max(1, ft.GetInt32()) : 1;
+                    ? Math.Max(0, ft.GetInt32()) : 1;
                 activeMaxTurns = root.TryGetProperty("maxTurns", out var mt) && mt.ValueKind == JsonValueKind.Number
                     ? Math.Max(0, mt.GetInt32()) : 0;
 
@@ -316,7 +369,8 @@ internal static class ModelTakeover
     {
         combatWon = false;
         combatEnded = false;
-        replayingPrefix = fromTurn > 1;
+        bool baselineOnly = fromTurn == 0;
+        replayingPrefix = baselineOnly || fromTurn > 1;
         pendingChoices.Clear();
 
         try { await setup; }
@@ -343,6 +397,94 @@ internal static class ModelTakeover
         int startHp = player.Creature.CurrentHp;
         int maxHp = player.Creature.MaxHp;
         var startPotions = player.PotionSlots.Where(p => p != null).Select(p => p!.Id.Entry).ToList();
+
+        // Pure player baseline recording mode (fromTurn == 0): replay full .mcr and snapshot post-turn state at each turn boundary
+        if (baselineOnly)
+        {
+            var baselinePostTurns = new Dictionary<int, object>();
+            int expectedTurn = 1;
+            int lastStartedTurn = 1;
+            foreach (var entry in recordedEvents)
+            {
+                if (combatEnded || !CombatManager.Instance.IsInProgress) break;
+                switch (entry.eventType)
+                {
+                    case CombatReplayEventType.GameAction:
+                        var action = entry.action!.ToGameAction(player);
+                        if (action.ActionType == GameActionType.CombatPlayPhaseOnly)
+                        {
+                            ulong turnStart = Time.GetTicksMsec();
+                            while (player.PlayerCombatState?.TurnNumber != expectedTurn ||
+                                   run.ActionQueueSynchronizer.CombatState != ActionSynchronizerCombatState.PlayPhase)
+                            {
+                                if (combatEnded || !CombatManager.Instance.IsInProgress || Time.GetTicksMsec() - turnStart > 30000)
+                                    break;
+                                await tree.ToSignal(tree, SceneTree.SignalName.ProcessFrame);
+                            }
+                            if (combatEnded || !CombatManager.Instance.IsInProgress) break;
+                            int nowTurn = player.PlayerCombatState?.TurnNumber ?? expectedTurn;
+                            if (nowTurn > 1 && !baselinePostTurns.ContainsKey(nowTurn - 1))
+                            {
+                                // Only wait for idle at the exact boundary of a brand-new turn before any actions of nowTurn are enqueued
+                                ulong settleStart = Time.GetTicksMsec();
+                                while (!combatEnded && CombatManager.Instance.IsInProgress &&
+                                       (run.ActionExecutor.CurrentlyRunningAction != null || !run.ActionQueueSet.IsEmpty) &&
+                                       Time.GetTicksMsec() - settleStart < 5000)
+                                    await tree.ToSignal(tree, SceneTree.SignalName.ProcessFrame);
+                                baselinePostTurns[nowTurn - 1] = new
+                                {
+                                    combatEnded = false,
+                                    victory = false,
+                                    state = SnapshotState(player, CombatManager.Instance.DebugOnlyGetState())
+                                };
+                            }
+                            lastStartedTurn = nowTurn;
+                        }
+                        run.ActionQueueSet.EnqueueWithoutSynchronizing(action);
+                        if (entry.action is NetEndPlayerTurnAction end)
+                            expectedTurn = end.turnNumber + 1;
+                        break;
+                    case CombatReplayEventType.HookAction:
+                        run.ActionQueueSet.EnqueueWithoutSynchronizing(run.ActionQueueSynchronizer.GetHookActionForId(
+                            entry.hookId!.Value, player.NetId, entry.gameActionType!.Value));
+                        break;
+                    case CombatReplayEventType.ResumeAction:
+                        run.ActionQueueSet.ResumeActionWithoutSynchronizing(entry.actionId!.Value);
+                        break;
+                    case CombatReplayEventType.PlayerChoice:
+                        run.PlayerChoiceSynchronizer.ReceiveReplayChoice(player, entry.choiceId!.Value, entry.playerChoiceResult!.Value);
+                        break;
+                }
+            }
+            ulong baseEndWait = Time.GetTicksMsec();
+            while (!combatEnded && CombatManager.Instance.IsInProgress && Time.GetTicksMsec() - baseEndWait < 15000)
+                await tree.ToSignal(tree, SceneTree.SignalName.ProcessFrame);
+
+            int endTurnKey = Math.Max(lastStartedTurn, expectedTurn - 1);
+            if (!baselinePostTurns.ContainsKey(endTurnKey))
+            {
+                baselinePostTurns[endTurnKey] = new
+                {
+                    combatEnded = combatEnded,
+                    victory = combatWon || (player.Creature.CurrentHp > 0 && combatEnded),
+                    state = SnapshotState(player, CombatManager.Instance.DebugOnlyGetState())
+                };
+            }
+            replayingPrefix = false;
+            var baseResult = new
+            {
+                status = "baseline_completed",
+                victory = combatWon || (player.Creature.CurrentHp > 0 && combatEnded),
+                startHp,
+                maxHp,
+                finalHp = player.Creature.CurrentHp,
+                baselinePostTurns = baselinePostTurns.OrderBy(kv => kv.Key).ToDictionary(kv => kv.Key.ToString(), kv => kv.Value)
+            };
+            Directory.CreateDirectory(Path.GetDirectoryName(outputPath)!);
+            File.WriteAllText(outputPath, JsonSerializer.Serialize(baseResult, new JsonSerializerOptions { WriteIndented = true }), new UTF8Encoding(false));
+            Log.Info($"ModelTakeover baseline completed turns={baselinePostTurns.Count} hp={player.Creature.CurrentHp}");
+            return;
+        }
 
         // If taking over from a later turn (fromTurn > 1), replay the recorded prefix faithfully first
         if (fromTurn > 1)
@@ -693,6 +835,12 @@ internal static class ModelTakeover
             stepsCount = step,
             startPotions,
             potionsUsed,
+            postTurnState = new
+            {
+                combatEnded = combatEnded,
+                victory = combatWon || (finalHp > 0 && combatEnded),
+                state = SnapshotState(player, finalState)
+            },
             turns = turns.OrderBy(kv => kv.Key).Select(kv => new
             {
                 turn = kv.Value.Turn,

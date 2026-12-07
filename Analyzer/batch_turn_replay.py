@@ -368,11 +368,27 @@ def main():
                 print(f"PROGRESS {done_tasks}/{total_tasks} {fl} {tn} {diffs_so_far} {eta} {stage}",
                       file=sys.stderr, flush=True)
 
+        def replace_broken_slot(broken: HeadlessWorkerSlot) -> HeadlessWorkerSlot:
+            sid = broken.slot_id
+            broken.close()
+            new_slot = HeadlessWorkerSlot(sid, game_copy, engine, infer_lock, reset_flags, args.time_scale)
+            with progress_lock:
+                if broken in slots:
+                    slots.remove(broken)
+                slots.append(new_slot)
+            return new_slot
+
         def run_baseline(fl: int, cb: int, mcr: Path):
             sl = acquire_slot()
             try:
                 res = sl.run_task(mcr, from_turn=0, max_turns=0)
                 baselines[(fl, cb)] = res.get("baselinePostTurns") or {}
+            except Exception as exc:
+                print(f"WARN baseline floor={fl} combat={cb} failed: {exc}", file=sys.stderr, flush=True)
+                try:
+                    sl = replace_broken_slot(sl)
+                except Exception:
+                    pass
             finally:
                 release_slot(sl)
                 report_progress(fl, 0, "baseline")
@@ -405,6 +421,12 @@ def main():
                 }
                 with progress_lock:
                     turn_results.append(rec)
+            except Exception as exc:
+                print(f"WARN turn floor={fl} combat={cb} turn={tn} failed: {exc}", file=sys.stderr, flush=True)
+                try:
+                    sl = replace_broken_slot(sl)
+                except Exception:
+                    pass
             finally:
                 release_slot(sl)
                 report_progress(fl, tn, "turn")
