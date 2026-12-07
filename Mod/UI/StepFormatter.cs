@@ -1,6 +1,7 @@
 using System.Text.Json;
 using System.Text.RegularExpressions;
 using MegaCrit.Sts2.Core.Localization;
+using MegaCrit.Sts2.Core.Localization.DynamicVars;
 using MegaCrit.Sts2.Core.Models;
 using static SpireReview.ReviewI18n;
 
@@ -45,7 +46,7 @@ internal static class StepFormatter
         catch { return StripMarkup(loc.GetRawText()); }
     }
 
-    private static string? FormatLoc(string table, string key, EventModel? ev = null, RelicModel? relic = null)
+    private static string? FormatLoc(string table, string key, EventModel? ev = null, RelicModel? relic = null, JsonElement? eventVars = null)
     {
         var loc = LocString.GetIfExists(table, key);
         if (loc == null) return null;
@@ -54,6 +55,16 @@ internal static class StepFormatter
             loc.Add("IsMultiplayer", false);
             ev?.DynamicVars.AddTo(loc);
             relic?.DynamicVars.AddTo(loc);
+            if (eventVars is { ValueKind: JsonValueKind.Object } evObj)
+            {
+                foreach (var prop in evObj.EnumerateObject())
+                {
+                    if (prop.Value.ValueKind == JsonValueKind.Number && prop.Value.TryGetDecimal(out decimal dec))
+                        loc.Add(new DynamicVar(prop.Name, dec));
+                    else if (prop.Value.ValueKind == JsonValueKind.String)
+                        loc.Add(prop.Name, prop.Value.GetString() ?? "");
+                }
+            }
             return StripMarkup(loc.GetFormattedText());
         }
         catch
@@ -157,7 +168,7 @@ internal static class StepFormatter
         return Loc("cards", key + ".title", key) + (level.Length > 0 && level != "0" ? "+" + level : "");
     }
 
-    private static (string Title, string Desc) ResolveEventOption(string label)
+    private static (string Title, string Desc) ResolveEventOption(string label, JsonElement? eventVars = null)
     {
         int pageIdx = label.IndexOf(".pages.", StringComparison.Ordinal);
         int optIdx = label.IndexOf(".options.", StringComparison.Ordinal);
@@ -168,10 +179,10 @@ internal static class StepFormatter
         // 1. Try events / ancients localization tables directly with EventModel DynamicVars
         foreach (string table in new[] { "events", "ancients" })
         {
-            var title = FormatLoc(table, label + ".title", ev);
+            var title = FormatLoc(table, label + ".title", ev, eventVars: eventVars);
             if (!string.IsNullOrEmpty(title))
             {
-                var desc = FormatLoc(table, label + ".description", ev) ?? "";
+                var desc = FormatLoc(table, label + ".description", ev, eventVars: eventVars) ?? "";
                 return (title, desc);
             }
         }
@@ -182,16 +193,16 @@ internal static class StepFormatter
             var relic = FindRelic(optId);
             if (relic != null)
             {
-                var title = FormatLoc("relics", optId + ".title", ev, relic) ?? optId;
-                var desc = FormatLoc("relics", optId + ".description", ev, relic) ?? "";
+                var title = FormatLoc("relics", optId + ".title", ev, relic, eventVars) ?? optId;
+                var desc = FormatLoc("relics", optId + ".description", ev, relic, eventVars) ?? "";
                 return (title, desc);
             }
             foreach (string table in new[] { "relics", "cards", "potions", "events", "ancients" })
             {
-                var title = FormatLoc(table, optId + ".title", ev);
+                var title = FormatLoc(table, optId + ".title", ev, eventVars: eventVars);
                 if (!string.IsNullOrEmpty(title))
                 {
-                    var desc = FormatLoc(table, optId + ".description", ev) ?? "";
+                    var desc = FormatLoc(table, optId + ".description", ev, eventVars: eventVars) ?? "";
                     return (title, desc);
                 }
             }
@@ -274,6 +285,18 @@ internal static class StepFormatter
                 name = T($"药水槽 {potion + 1}", $"Potion Slot {potion + 1}");
             else if (name.Length > 0)
                 name = ItemName(name);
+        }
+
+        if (Get(row, "kind").ToString() == "Reward" && Get(row, "source").TryGetInt32(out int rewIdx))
+        {
+            var rewItem = Items(Get(s, "publicView", "rewards"))
+                .FirstOrDefault(r => Get(r, "index").TryGetInt32(out int ri) && ri == rewIdx);
+            if (rewItem.ValueKind == JsonValueKind.Object)
+            {
+                string detail = RewardItemDetail(rewItem);
+                if (detail.Length > 0)
+                    name = detail;
+            }
         }
 
         if (Get(s, "kind").ToString() == "Shop" && Get(row, "price").ValueKind == JsonValueKind.Number)
@@ -468,6 +491,84 @@ internal static class StepFormatter
         return nextLabel is "Skip" or "SKIP";
     }
 
+    internal static string RewardItemDetail(JsonElement reward)
+    {
+        string type = Get(reward, "type").ToString();
+        if (type == "Gold")
+            return T($"金币 +{Get(reward, "amount")}", $"Gold +{Get(reward, "amount")}");
+        if (type == "Potion")
+        {
+            string pid = Get(reward, "item").ToString();
+            string pname = pid.Length > 0 ? Loc("potions", pid + ".title", pid) : T("药水", "Potion");
+            return T($"药水：{pname}", $"Potion: {pname}");
+        }
+        if (type == "Relic")
+        {
+            string rid = Get(reward, "item").ToString();
+            string rname = rid.Length > 0 ? RelicTitle(rid) : T("遗物", "Relic");
+            return T($"遗物：{rname}", $"Relic: {rname}");
+        }
+        if (type == "Card")
+        {
+            var cards = Items(Get(reward, "cards"));
+            if (cards.Length > 0)
+                return T("卡牌奖励：", "Card Reward: ") + string.Join(" / ", cards.Select(Card));
+            return T("卡牌奖励", "Card Reward");
+        }
+        return ItemName(type);
+    }
+
+    internal static bool IsProceedAfterSkippedCardReward(JsonElement[] steps, int index)
+    {
+        var s = steps[index];
+        if (!IsDisagreement(s) || Get(s, "kind").ToString() != "Reward") return false;
+        var rows = Items(Get(s, "rows"));
+        var actualRows = Items(Get(s, "actual", "rows"));
+        if (Get(s, "actual", "status").ToString() != "confirmed" || actualRows.Length != 1) return false;
+        if (!actualRows[0].TryGetInt32(out int aIdx) || (uint)aIdx >= rows.Length) return false;
+        if (!Get(s, "recommendedRow").TryGetInt32(out int rIdx) || (uint)rIdx >= rows.Length) return false;
+
+        // Player chose Proceed while model wants to re-open a CardReward that was already opened and skipped earlier on this floor.
+        if (Get(rows[aIdx], "verb").ToString() != "13") return false;
+        if (Get(rows[rIdx], "label").ToString() is not ("CardReward" or "SpecialCardReward")) return false;
+
+        string seg = Get(s, "segment").ToString();
+        string fl = Get(s, "floor").ToString();
+        for (int i = index - 1; i >= 0; i--)
+        {
+            var prev = steps[i];
+            if (Get(prev, "segment").ToString() != seg || Get(prev, "floor").ToString() != fl) break;
+            string pk = Get(prev, "kind").ToString();
+            if (pk is not ("Reward" or "CardReward")) break;
+            if (pk != "CardReward") continue;
+            var pRows = Items(Get(prev, "rows"));
+            var pChosen = Items(Get(prev, "actual", "rows"));
+            if (Get(prev, "actual", "status").ToString() == "confirmed" && pChosen.Length == 1 &&
+                pChosen[0].TryGetInt32(out int pi) && (uint)pi < pRows.Length &&
+                Get(pRows[pi], "label").ToString() is "Skip" or "SKIP")
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static HashSet<(string Segment, int Floor)> equivalentShopFloors = new();
+
+    internal static void SetEquivalentShopFloors(IEnumerable<(string Segment, int Floor)> floors)
+    {
+        equivalentShopFloors = new HashSet<(string, int)>(floors);
+    }
+
+    internal static bool IsShopOutcomeEquivalent(JsonElement s)
+    {
+        if (equivalentShopFloors.Count == 0) return false;
+        string kind = Get(s, "kind").ToString();
+        if (kind is not ("Shop" or "CardSelect" or "Reward" or "CardReward")) return false;
+        if (!int.TryParse(Get(s, "floor").ToString(), out int fl)) return false;
+        return equivalentShopFloors.Contains((Get(s, "segment").ToString(), fl));
+    }
+
     internal static bool IsDisagreement(JsonElement s) =>
         Get(s, "status").ToString() == "analyzed" &&
         Get(s, "agreesWithFirst").ValueKind == JsonValueKind.False &&
@@ -476,7 +577,9 @@ internal static class StepFormatter
     internal static bool IsDisagreement(JsonElement[] steps, int index) =>
         IsDisagreement(steps[index]) &&
         !IsRewardOrderEquivalent(steps, index) &&
-        !IsRedundantCardRewardPreview(steps, index);
+        !IsRedundantCardRewardPreview(steps, index) &&
+        !IsProceedAfterSkippedCardReward(steps, index) &&
+        !IsShopOutcomeEquivalent(steps[index]);
 
     internal static bool IsAgreement(JsonElement s) =>
         Get(s, "status").ToString() == "analyzed" &&
@@ -485,7 +588,8 @@ internal static class StepFormatter
     internal static bool IsAgreement(JsonElement[] steps, int index) =>
         IsAgreement(steps[index]) ||
         IsRewardOrderEquivalent(steps, index) ||
-        IsRedundantCardRewardPreview(steps, index);
+        IsRedundantCardRewardPreview(steps, index) ||
+        IsShopOutcomeEquivalent(steps[index]);
 
     internal static bool IsCombatStep(JsonElement s, string phase) =>
         Get(s, "kind").ToString() == "Combat" || phase == T("战斗过程", "Combat");
@@ -562,6 +666,8 @@ internal static class StepFormatter
     {
         if (Get(s, "kind").ToString() != "Event") return null;
         var rows = Items(Get(s, "rows"));
+        var eventVars = Get(s, "publicView", "eventVars");
+        JsonElement? varsArg = eventVars.ValueKind == JsonValueKind.Object ? eventVars : null;
         var options = new List<(int, string, string)>();
         string? eventId = null;
         string? pagePrefix = null;
@@ -577,20 +683,20 @@ internal static class StepFormatter
             if (optIdx > 0 && pagePrefix == null)
                 pagePrefix = label[..optIdx];
 
-            var (optTitle, optDesc) = ResolveEventOption(label);
+            var (optTitle, optDesc) = ResolveEventOption(label, varsArg);
             options.Add((i, optTitle, optDesc));
         }
         if (options.Count == 0) return null;
 
         var ev = eventId != null ? FindEvent(eventId) : null;
         string eventTitle = eventId != null
-            ? FormatLoc("events", eventId + ".title", ev)
-                ?? FormatLoc("ancients", eventId + ".title", ev)
+            ? FormatLoc("events", eventId + ".title", ev, eventVars: varsArg)
+                ?? FormatLoc("ancients", eventId + ".title", ev, eventVars: varsArg)
                 ?? eventId
             : T("事件", "Event");
         string pageDesc = pagePrefix != null
-            ? FormatLoc("events", pagePrefix + ".description", ev)
-                ?? FormatLoc("ancients", pagePrefix + ".description", ev)
+            ? FormatLoc("events", pagePrefix + ".description", ev, eventVars: varsArg)
+                ?? FormatLoc("ancients", pagePrefix + ".description", ev, eventVars: varsArg)
                 ?? ""
             : "";
         return (eventTitle, pageDesc, options.ToArray());

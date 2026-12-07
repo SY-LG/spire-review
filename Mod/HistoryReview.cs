@@ -328,6 +328,7 @@ internal sealed class HistoryReader(Node screen, NButton button, string journal,
         }
 
         var rawPhases = Phases(rawSteps);
+        StepFormatter.SetEquivalentShopFloors(ShopReviewView.ComputeEquivalentShopFloors(journal, id, rawSteps));
         var keptIndices = new List<int>(rawSteps.Length);
         int hiddenTrivial = 0;
         for (int idx = 0; idx < rawSteps.Length; idx++)
@@ -811,7 +812,7 @@ internal sealed class HistoryReader(Node screen, NButton button, string journal,
                 rawPhases[idx] == ReviewI18n.T("商店", "Shop") &&
                 Get(s, "floor").ToString() == Get(steps[current], "floor").ToString() &&
                 Get(s, "segment").ToString() == Get(steps[current], "segment").ToString()).ToArray();
-            ShopReviewView.Open(screen, theme!, journal, id, character, shopSteps);
+            ShopReviewView.Open(screen, theme!, journal, id, character, shopSteps, rawSteps);
         };
 
         replayButton.Pressed += () =>
@@ -1057,6 +1058,35 @@ internal sealed class HistoryReader(Node screen, NButton button, string journal,
             }
         }
 
+        // Reward items snapshot (when viewing Reward screen)
+        var rewardItems = Items(Get(view, "rewards"));
+        if (rewardItems.Length > 0)
+        {
+            var rewCard = ReviewTheme.MakeCard(ReviewTheme.CardInnerBg, ReviewTheme.CardBorder, padH: 10, padV: 8);
+            leftCol.AddChild(rewCard);
+            var rewBox = new VBoxContainer();
+            rewBox.AddThemeConstantOverride("separation", 5);
+            rewCard.AddChild(rewBox);
+            rewBox.AddChild(ReviewTheme.MakeLabel(ReviewI18n.T("当前待领奖励", "Available Rewards"), 13, ReviewTheme.Gold));
+            var rewFlow = new HFlowContainer();
+            rewFlow.AddThemeConstantOverride("h_separation", 6);
+            rewFlow.AddThemeConstantOverride("v_separation", 5);
+            rewBox.AddChild(rewFlow);
+            foreach (var ri in rewardItems)
+            {
+                bool blocked = Get(ri, "blocked").ValueKind == JsonValueKind.True;
+                string label = RewardItemDetail(ri) + (blocked ? ReviewI18n.T("（药水栏已满）", " (Belt Full)") : "");
+                Color col = Get(ri, "type").ToString() switch
+                {
+                    "Gold" => ReviewTheme.Gold,
+                    "Relic" => ReviewTheme.ModelPurple,
+                    "Potion" => blocked ? ReviewTheme.Muted : ReviewTheme.Aqua,
+                    _ => ReviewTheme.Cream
+                };
+                rewFlow.AddChild(ReviewTheme.MakePill(label, col, 12));
+            }
+        }
+
         // Orbs (Defect)
         var orbs = Items(Get(view, "orbs"));
         int orbCap = Get(view, "orbCapacity").ValueKind == JsonValueKind.Number ? Get(view, "orbCapacity").GetInt32() : 0;
@@ -1260,6 +1290,8 @@ internal sealed class HistoryReader(Node screen, NButton button, string journal,
             rightHead.AddChild(ReviewTheme.MakePill(ReviewI18n.T("等价牌一致", "Equivalent Card"), ReviewTheme.AgreeGreen, 12));
         else if (IsRewardOrderEquivalent(allSteps, stepIndex))
             rightHead.AddChild(ReviewTheme.MakePill(ReviewI18n.T("奖励顺序等价", "Reward Order Equivalent"), ReviewTheme.AgreeGreen, 12));
+        else if (IsShopOutcomeEquivalent(s))
+            rightHead.AddChild(ReviewTheme.MakePill(ReviewI18n.T("商店终态一致", "Shop Outcome Equivalent"), ReviewTheme.AgreeGreen, 12));
         else if (IsAgreement(allSteps, stepIndex))
             rightHead.AddChild(ReviewTheme.MakePill(ReviewI18n.T("与模型一致", "Agreed"), ReviewTheme.AgreeGreen, 12));
         else if (IsDisagreement(allSteps, stepIndex))

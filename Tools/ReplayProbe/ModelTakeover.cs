@@ -1204,13 +1204,26 @@ internal static class ModelTakeover
             LocalContext.NetId = savedLocalNetId;
         }
 
+        var finalState = new
+        {
+            gold = player.Gold,
+            hp = player.Creature.CurrentHp,
+            maxHp = player.Creature.MaxHp,
+            relics = player.Relics.Select(r => r.Id.Entry).OrderBy(x => x, StringComparer.Ordinal).ToArray(),
+            potions = player.Potions.Select(p => p.Id.Entry).OrderBy(x => x, StringComparer.Ordinal).ToArray(),
+            deck = PileType.Deck.GetPile(player).Cards
+                .Select(c => $"{c.Id.Entry}:{c.CurrentUpgradeLevel}:{c.Enchantment?.Id.Entry ?? ""}:{c.Enchantment?.Amount ?? 0}")
+                .OrderBy(x => x, StringComparer.Ordinal)
+                .ToArray()
+        };
         var result = new
         {
             status,
             source = "native_worker",
-            shelfSchema = 2,
+            shelfSchema = 3,
             reason = stopReason,
             finalGold = player.Gold,
+            finalState,
             steps
         };
         Directory.CreateDirectory(Path.GetDirectoryName(outputPath)!);

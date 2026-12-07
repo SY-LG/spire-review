@@ -18,7 +18,7 @@ internal static class ShopReviewView
         try
         {
             using var doc = JsonDocument.Parse(File.ReadAllBytes(cachePath));
-            if (Get(doc.RootElement, "shelfSchema").TryGetInt32(out int ver) && ver >= 2)
+            if (Get(doc.RootElement, "shelfSchema").TryGetInt32(out int ver) && ver >= 3)
             {
                 cached = doc.RootElement.Clone();
                 return true;
@@ -26,6 +26,97 @@ internal static class ShopReviewView
         }
         catch { }
         return false;
+    }
+
+    internal static bool IsFinalStateEquivalent(JsonElement[] rawSteps, string segment, int floorNum, JsonElement branch)
+    {
+        if (branch.ValueKind != JsonValueKind.Object) return false;
+        if (Get(branch, "status").ToString() != "complete") return false;
+        var mState = Get(branch, "finalState");
+        if (mState.ValueKind != JsonValueKind.Object) return false;
+
+        // Locate the first step immediately after leaving this shop on the same segment to read player's exact post-shop state.
+        int lastShopIdx = -1;
+        for (int i = 0; i < rawSteps.Length; i++)
+        {
+            var st = rawSteps[i];
+            if (Get(st, "segment").ToString() == segment &&
+                int.TryParse(Get(st, "floor").ToString(), out int fl) && fl == floorNum &&
+                Get(st, "kind").ToString() == "Shop")
+            {
+                lastShopIdx = i;
+            }
+        }
+        if (lastShopIdx < 0) return false;
+
+        JsonElement pView = default;
+        for (int i = lastShopIdx + 1; i < rawSteps.Length; i++)
+        {
+            var st = rawSteps[i];
+            if (Get(st, "segment").ToString() != segment) break;
+            if (Get(st, "kind").ToString() == "Shop") continue;
+            var pv = Get(st, "publicView");
+            if (pv.ValueKind == JsonValueKind.Object &&
+                Get(pv, "gold").ValueKind == JsonValueKind.Number &&
+                Get(pv, "deck").ValueKind == JsonValueKind.Array &&
+                Get(pv, "relics").ValueKind == JsonValueKind.Array)
+            {
+                pView = pv;
+                break;
+            }
+        }
+        if (pView.ValueKind != JsonValueKind.Object) return false;
+
+        if (!Get(mState, "gold").TryGetInt32(out int mGold) || !Get(pView, "gold").TryGetInt32(out int pGold) || mGold != pGold)
+            return false;
+        if (Get(mState, "hp").TryGetInt32(out int mHp) && Get(pView, "hp").TryGetInt32(out int pHp) && mHp != pHp)
+            return false;
+        if (Get(mState, "maxHp").TryGetInt32(out int mMaxHp) && Get(pView, "maxHp").TryGetInt32(out int pMaxHp) && mMaxHp != pMaxHp)
+            return false;
+
+        var mRelics = Items(Get(mState, "relics")).Select(x => x.ToString()).OrderBy(x => x, StringComparer.Ordinal).ToArray();
+        var pRelics = Items(Get(pView, "relics")).Select(x => Get(x, "id").ToString()).OrderBy(x => x, StringComparer.Ordinal).ToArray();
+        if (!mRelics.SequenceEqual(pRelics)) return false;
+
+        var mPotions = Items(Get(mState, "potions")).Select(x => x.ToString()).OrderBy(x => x, StringComparer.Ordinal).ToArray();
+        var pPotions = Items(Get(pView, "potions")).Select(x => x.ToString()).Where(x => x.Length > 0).OrderBy(x => x, StringComparer.Ordinal).ToArray();
+        if (!mPotions.SequenceEqual(pPotions)) return false;
+
+        var mDeck = Items(Get(mState, "deck")).Select(x => x.ToString()).OrderBy(x => x, StringComparer.Ordinal).ToArray();
+        var pDeckList = new List<string>();
+        foreach (var c in Items(Get(pView, "deck")))
+        {
+            string cid = Get(c, "card").ToString();
+            int lvl = Get(c, "level").TryGetInt32(out int lv) ? lv : 0;
+            string ench = Get(c, "enchant").ToString();
+            int enchAmt = Get(c, "enchantAmount").TryGetInt32(out int ea) ? ea : 0;
+            int cnt = Get(c, "count").TryGetInt32(out int cn) && cn > 0 ? cn : 1;
+            string key = $"{cid}:{lvl}:{ench}:{enchAmt}";
+            for (int k = 0; k < cnt; k++) pDeckList.Add(key);
+        }
+        pDeckList.Sort(StringComparer.Ordinal);
+        return mDeck.SequenceEqual(pDeckList);
+    }
+
+    internal static HashSet<(string Segment, int Floor)> ComputeEquivalentShopFloors(string journalPath, string runId, JsonElement[] rawSteps)
+    {
+        var result = new HashSet<(string, int)>();
+        string? reviewDir = Path.GetDirectoryName(journalPath);
+        if (string.IsNullOrEmpty(reviewDir) || string.IsNullOrEmpty(runId)) return result;
+
+        var seen = new HashSet<(string, int)>();
+        foreach (var s in rawSteps)
+        {
+            if (Get(s, "kind").ToString() != "Shop") continue;
+            string seg = Get(s, "segment").ToString();
+            if (!int.TryParse(Get(s, "floor").ToString(), out int floorNum) || floorNum <= 0) continue;
+            if (!seen.Add((seg, floorNum))) continue;
+
+            string cachePath = Path.Combine(reviewDir, "reports", $"shop-{runId}-f{floorNum}.json");
+            if (TryLoadValidCache(cachePath, out var cached) && IsFinalStateEquivalent(rawSteps, seg, floorNum, cached))
+                result.Add((seg, floorNum));
+        }
+        return result;
     }
 
     internal static Task<JsonElement> GetOrStartShopReplay(string shopSave, string character, string cachePath)
@@ -76,7 +167,7 @@ internal static class ShopReviewView
             }, TaskScheduler.Default);
         }
     }
-    internal static void Open(Node host, Theme theme, string journalPath, string runId, string character, JsonElement[] steps)
+    internal static void Open(Node host, Theme theme, string journalPath, string runId, string character, JsonElement[] steps, JsonElement[]? allRawSteps = null)
     {
         if (steps.Length == 0) return;
         var first = steps.FirstOrDefault(s => Get(s, "kind").ToString() == "Shop");
@@ -187,38 +278,6 @@ internal static class ShopReviewView
         leftList.AddThemeConstantOverride("separation", 6);
         leftScroll.AddChild(leftList);
 
-        foreach (var s in steps)
-        {
-            var actualRows = Items(Get(s, "actual", "rows"));
-            string mine = Get(s, "actual", "status").ToString() is "confirmed" or "confirmed_selection"
-                ? string.Join("、", actualRows.Select(row => ActionText(s, row)))
-                : "未确认";
-            string rec = ActionText(s, Get(s, "recommendedRow"));
-            bool diff = IsDisagreement(s);
-            bool same = IsAgreement(s);
-
-            var itemCard = ReviewTheme.MakeCard(
-                ReviewTheme.CardInnerBg,
-                diff ? new Color(ReviewTheme.DisagreeRed.R, ReviewTheme.DisagreeRed.G, ReviewTheme.DisagreeRed.B, 0.45f)
-                    : same ? new Color(ReviewTheme.AgreeGreen.R, ReviewTheme.AgreeGreen.G, ReviewTheme.AgreeGreen.B, 0.35f)
-                    : ReviewTheme.CardBorder,
-                padH: 10, padV: 7);
-            var itemBox = new VBoxContainer();
-            itemBox.AddThemeConstantOverride("separation", 3);
-            itemCard.AddChild(itemBox);
-
-            var head = new HBoxContainer();
-            head.AddThemeConstantOverride("separation", 8);
-            head.AddChild(ReviewTheme.MakePill($"{Get(s, "publicView", "gold")} 金", ReviewTheme.Gold, 12));
-            head.AddChild(ReviewTheme.MakeLabel(mine, 14, ReviewTheme.Cream, wrap: true));
-            if (diff) head.AddChild(ReviewTheme.MakePill("分歧", ReviewTheme.DisagreeRed, 11));
-            else if (same) head.AddChild(ReviewTheme.MakePill("一致", ReviewTheme.AgreeGreen, 11));
-            itemBox.AddChild(head);
-
-            itemBox.AddChild(ReviewTheme.MakeLabel($"当时模型首选：{rec}", 12, ReviewTheme.Muted, wrap: true));
-            leftList.AddChild(itemCard);
-        }
-
         // Right column: Model independent shop branch
         var rightCard = ReviewTheme.MakeCard(padH: 14, padV: 12);
         rightCard.SizeFlagsHorizontal = Control.SizeFlags.ExpandFill;
@@ -236,6 +295,7 @@ internal static class ShopReviewView
         rightList.AddThemeConstantOverride("separation", 6);
         rightScroll.AddChild(rightList);
 
+        string shopSegment = Get(first, "segment").ToString();
         string? shopSave = Recorder.FindArchivedShop(journalPath, runId, floorNum);
         string shopCachePath = Path.Combine(Path.GetDirectoryName(journalPath)!, "reports", $"shop-{runId}-f{floorNum}.json");
 
@@ -243,8 +303,52 @@ internal static class ShopReviewView
         if (TryLoadValidCache(shopCachePath, out var cachedBranch))
             branch = cachedBranch;
 
+        bool initialEq = allRawSteps != null && IsFinalStateEquivalent(allRawSteps, shopSegment, floorNum, branch);
+
+        void PopulateLeft(bool finalEq)
+        {
+            foreach (var ch in leftList.GetChildren()) { leftList.RemoveChild(ch); ch.QueueFree(); }
+            foreach (var s in steps)
+            {
+                var actualRows = Items(Get(s, "actual", "rows"));
+                string mine = Get(s, "actual", "status").ToString() is "confirmed" or "confirmed_selection"
+                    ? string.Join("、", actualRows.Select(row => ActionText(s, row)))
+                    : "未确认";
+                string rec = ActionText(s, Get(s, "recommendedRow"));
+                bool rawDiff = IsDisagreement(s);
+                bool diff = rawDiff && !finalEq;
+                bool orderEq = rawDiff && finalEq;
+                bool same = IsAgreement(s);
+
+                var itemCard = ReviewTheme.MakeCard(
+                    ReviewTheme.CardInnerBg,
+                    diff ? new Color(ReviewTheme.DisagreeRed.R, ReviewTheme.DisagreeRed.G, ReviewTheme.DisagreeRed.B, 0.45f)
+                        : (same || orderEq) ? new Color(ReviewTheme.AgreeGreen.R, ReviewTheme.AgreeGreen.G, ReviewTheme.AgreeGreen.B, 0.35f)
+                        : ReviewTheme.CardBorder,
+                    padH: 10, padV: 7);
+                var itemBox = new VBoxContainer();
+                itemBox.AddThemeConstantOverride("separation", 3);
+                itemCard.AddChild(itemBox);
+
+                var head = new HBoxContainer();
+                head.AddThemeConstantOverride("separation", 8);
+                head.AddChild(ReviewTheme.MakePill($"{Get(s, "publicView", "gold")} 金", ReviewTheme.Gold, 12));
+                head.AddChild(ReviewTheme.MakeLabel(mine, 14, ReviewTheme.Cream, wrap: true));
+                if (diff) head.AddChild(ReviewTheme.MakePill("分歧", ReviewTheme.DisagreeRed, 11));
+                else if (orderEq) head.AddChild(ReviewTheme.MakePill("终态一致", ReviewTheme.AgreeGreen, 11));
+                else if (same) head.AddChild(ReviewTheme.MakePill("一致", ReviewTheme.AgreeGreen, 11));
+                itemBox.AddChild(head);
+
+                itemBox.AddChild(ReviewTheme.MakeLabel($"当时模型首选：{rec}", 12, ReviewTheme.Muted, wrap: true));
+                leftList.AddChild(itemCard);
+            }
+        }
+        PopulateLeft(initialEq);
+
         void PopulateBranch(JsonElement activeBranch)
         {
+            bool eq = allRawSteps != null && IsFinalStateEquivalent(allRawSteps, shopSegment, floorNum, activeBranch);
+            PopulateLeft(eq);
             foreach (var ch in rightList.GetChildren()) { rightList.RemoveChild(ch); ch.QueueFree(); }
             if (activeBranch.ValueKind != JsonValueKind.Object)
             {
@@ -305,7 +409,9 @@ internal static class ShopReviewView
                             Get(Items(Get(s, "rows"))[n], "verb").ToString() == "13"));
                     string remaining = Get(leave, "publicView", "gold").ToString();
                     var summary = ReviewTheme.MakePill(
-                        $"离店余额对比 · 我 {(remaining.Length > 0 ? remaining : "未确认")} 金 ／ 模型 {Get(simulated[^1], "gold")} 金",
+                        eq
+                            ? $"离店终态完全一致（金币/血量/遗物/药水/牌组） · 余额 {Get(simulated[^1], "gold")} 金"
+                            : $"离店余额对比 · 我 {(remaining.Length > 0 ? remaining : "未确认")} 金 ／ 模型 {Get(simulated[^1], "gold")} 金",
                         ReviewTheme.AgreeGreen, 13);
                     rightList.AddChild(summary);
                 }

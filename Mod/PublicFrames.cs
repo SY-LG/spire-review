@@ -223,7 +223,7 @@ public static partial class Recorder
             Write("decision_frame", ticket, new { step, choice, prompt = scan.Selection?.Prompt.Serial,
                 capturePoint = usingPotion != null ? "before_potion_use" : executing == null ? null : "before_payment", executionView = executing != null || usingPotion != null ? View() : null,
                 uiOnly = scan.UiOnly, autoIndex = scan.AutoIndex, kind = d.Kind.ToString(), input = verb.ToString(),
-                roomView = (room != null || selectionIds != null) ? RoomView() : null,
+                roomView = (room != null || selectionIds != null) ? RoomView(d) : null,
                 instance, target, rows, observations, inputIndex, candidates, roomInput = room != null || (selectionIds != null && !MegaCrit.Sts2.Core.Combat.CombatManager.Instance.IsInProgress), selectionIds,
                 singleOffer = opening?.Kind == CardSelectKind.ChooseACard, skipAllowed = opening?.CanSkip,
                 minSelect = scan.Selection?.Context.MinSelect, maxSelect = scan.Selection?.Context.MaxSelect,

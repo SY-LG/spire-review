@@ -3,6 +3,7 @@ using MegaCrit.Sts2.Core.Entities.CardRewardAlternatives;
 using MegaCrit.Sts2.Core.Entities.Merchant;
 using MegaCrit.Sts2.Core.Entities.RestSite;
 using MegaCrit.Sts2.Core.Events;
+using MegaCrit.Sts2.Core.Localization.DynamicVars;
 using MegaCrit.Sts2.Core.Map;
 using MegaCrit.Sts2.Core.Models;
 using MegaCrit.Sts2.Core.Multiplayer.Game;
@@ -11,7 +12,9 @@ using MegaCrit.Sts2.Core.Nodes.RestSite;
 using MegaCrit.Sts2.Core.Nodes.Rooms;
 using MegaCrit.Sts2.Core.Nodes.Screens.CardSelection;
 using MegaCrit.Sts2.Core.Rewards;
+using MegaCrit.Sts2.Core.Rooms;
 using MegaCrit.Sts2.Core.Runs;
+using SpireAdvisor.Decisions;
 using SpireHost.Driver;
 
 namespace SpireReview;
@@ -35,12 +38,63 @@ public static partial class Recorder
         }
     }
 
-    private static object? RoomView()
+    private static object? RoomView(Decision? d = null)
     {
         var run = RunManager.Instance.DebugOnlyGetState();
         if (run == null) return null;
         var player = run.Players[0];
-        return new { room = run.CurrentRoom?.RoomType.ToString(), hp = player.Creature.CurrentHp, maxHp = player.Creature.MaxHp, gold = player.Gold };
+
+        Dictionary<string, object>? eventVars = null;
+        if (d?.Kind == DecisionKind.Event && run.CurrentRoom is EventRoom evRoom && evRoom.LocalMutableEvent is { } evModel)
+        {
+            eventVars = new Dictionary<string, object>();
+            foreach (var kv in evModel.DynamicVars)
+            {
+                if (kv.Value is StringVar sv)
+                    eventVars[kv.Key] = sv.StringValue ?? "";
+                else
+                    eventVars[kv.Key] = kv.Value.BaseValue;
+            }
+        }
+
+        object[]? rewards = null;
+        if (d?.Kind == DecisionKind.Reward && d.Context is RewardContext rc && rc.Set != null)
+        {
+            var list = new List<object>();
+            for (int i = 0; i < rc.Set.Rewards.Count; i++)
+            {
+                var r = rc.Set.Rewards[i];
+                if (r.SuccessfullySelected) continue;
+                bool blocked = !RoomDecisions.IsTakeEffective(r, player, run);
+                if (r is GoldReward gr)
+                    list.Add(new { index = i, type = "Gold", amount = gr.Amount, blocked });
+                else if (r is PotionReward pr)
+                    list.Add(new { index = i, type = "Potion", item = pr.Potion?.Id.Entry ?? "", blocked });
+                else if (r is RelicReward rr)
+                    list.Add(new { index = i, type = "Relic", item = rr.Relic?.Id.Entry ?? "", blocked });
+                else if (r is CardReward cr)
+                    list.Add(new
+                    {
+                        index = i,
+                        type = "Card",
+                        cards = cr.Cards.Select(c => new { card = c.Id.Entry, level = c.CurrentUpgradeLevel }).ToArray(),
+                        blocked
+                    });
+                else
+                    list.Add(new { index = i, type = r.GetType().Name, blocked });
+            }
+            rewards = list.ToArray();
+        }
+
+        return new
+        {
+            room = run.CurrentRoom?.RoomType.ToString(),
+            hp = player.Creature.CurrentHp,
+            maxHp = player.Creature.MaxHp,
+            gold = player.Gold,
+            eventVars,
+            rewards
+        };
     }
 
     private static string? RoomLabel(LegalAction row) => row.Source.Object switch

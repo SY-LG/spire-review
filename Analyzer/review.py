@@ -631,6 +631,39 @@ def analyze(events, engine=None, *, shop_branches=False):
                     if dest is not None:
                         pending_map = step, act, dest, row
             step.update(actual=player, rows=d["rows"])
+            if room and len(steps) >= 2:
+                prev_s = steps[-2]
+                cur_sig = (segment, event.get("floor"), d["kind"],
+                           tuple((r.get("verb"), r.get("kind"), r.get("label"), r.get("price")) for r in d["rows"]))
+                prev_sig = (prev_s.get("segment"), prev_s.get("floor"), prev_s.get("kind"),
+                            tuple((r.get("verb"), r.get("kind"), r.get("label"), r.get("price")) for r in (prev_s.get("rows") or ())))
+                if prev_sig == cur_sig:
+                    prev_act = prev_s.get("actual") or {}
+                    prev_rows = prev_act.get("rows") or []
+                    prev_is_proceed = (
+                        prev_act.get("status") == "confirmed"
+                        and len(prev_rows) == 1
+                        and 0 <= prev_rows[0] < len(prev_s.get("rows") or ())
+                        and (prev_s["rows"][prev_rows[0]].get("verb") == 13)
+                    )
+                    cur_rows = player.get("rows") or []
+                    cur_is_proceed = (
+                        player.get("status") == "confirmed"
+                        and len(cur_rows) == 1
+                        and 0 <= cur_rows[0] < len(d["rows"])
+                        and (d["rows"][cur_rows[0]].get("verb") == 13)
+                    )
+                    if prev_is_proceed and (cur_is_proceed or player.get("status") == "unmatched_input"):
+                        # Duplicate frame captured during room-exit transition after Proceed; skip so cycle_ban is not triggered.
+                        steps.pop()
+                        last_step = d["step"]
+                        continue
+                    if prev_act.get("status") == "unmatched_input" and player.get("status") == "unmatched_input":
+                        steps.pop()
+                        last_step = d["step"]
+                        continue
+                    if prev_act.get("status") == "unmatched_input" and player.get("status") == "confirmed":
+                        steps.pop(-2)
             if d.get("roomView"):
                 step["publicView"] = d["roomView"]
             trace = actions.get((segment, event.get("action")), [])
