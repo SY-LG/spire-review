@@ -93,8 +93,8 @@ internal static class RitsuSettings
                     Txt("提前在后台启动静音无窗口引擎并缓存模型，可将后续单场重打压至 5~8 秒。", "Pre-warm the muted headless engine and model cache for ~5-8s replays."))
                 .AddChoice("idle_minutes", Txt("空闲自动退出时间", "Idle Auto-Shutdown"), idleBinding, idleChoices,
                     Txt("后台引擎长时间无任务时自动关闭释放内存；关闭游戏时也会自动退出。", "Automatically stop the worker after inactivity (also exits when the game closes)."))
-                .AddChoice("deep_workers", Txt("深度回合分析并发 Worker 数", "Deep Turn Analysis Workers"), workersBinding, workerCountChoices,
-                    Txt("批量分析整局回合级分歧时同时运行的无头引擎数（共享同一份模型权重，数量越多越快，每个约占 400~600MB 内存）。", "Parallel headless engine workers for full-run turn-level diff analysis (shares one loaded model)."))
+                .AddChoice("deep_workers", Txt("后台最大并发 Worker 数", "Max Background Workers"), workersBinding, workerCountChoices,
+                    Txt("统一 Worker 池上限：平时预热仅常驻 1 个引擎，进行深度回合分析时按需扩容至该上限并共享同一份模型权重，结束后自动缩容回 1 个；单场接管与商店推演始终最高优先级抢占。", "Unified worker pool cap: keeps 1 warm worker at idle, scales up during deep turn analysis (sharing 1 loaded model), and shrinks back to 1 when done. Interactive replays always preempt batch jobs."))
                 .AddChoice("worker_time_scale", Txt("后台引擎加速倍率 (time_scale)", "Worker Time Scale"), timeScaleBinding, timeScaleChoices,
                     Txt("控制无头引擎播放动画与结算的倍速。倍率越高重打越快（24x 约比 8x 快 1.8 倍）。", "Speed multiplier for headless engine replay (24x is ~1.8x faster than 8x).")))
             .AddSection("environment", section => section

@@ -12,9 +12,6 @@ internal static class TurnDiffView
     private sealed class JobState
     {
         public Task<JsonElement> Task { get; set; } = null!;
-        public StreamWriter? Stdin { get; set; }
-        public readonly object StdinLock = new();
-        public List<string> PendingCommands { get; } = new();
         public double Percent { get; set; }
         public string Message { get; set; } = "";
         public string? Error { get; set; }
@@ -92,30 +89,55 @@ internal static class TurnDiffView
             st.Listeners.Add(onChanged);
     }
 
-    private static void SendPriorityCommand(string journalPath, string reportPath, string runId, string character, string command, Action onStateChanged)
+    private static void SendPriorityCommand(string journalPath, string reportPath, string runId, string character, string targetSpec, Action onStateChanged)
     {
         string cachePath = CachePath(journalPath, runId);
         if (!jobs.TryGetValue(cachePath, out var st) || st.Done)
             StartBackground(journalPath, reportPath, runId, character, onStateChanged);
-        st = jobs[cachePath];
-        lock (st.StdinLock)
+        _ = Task.Run(() =>
         {
-            if (st.Stdin != null)
+            try
             {
-                try { st.Stdin.WriteLine(command); st.Stdin.Flush(); } catch { }
+                var env = EnvironmentResolver.Resolve();
+                if (string.IsNullOrEmpty(env.PythonPath) || string.IsNullOrEmpty(env.CombatReplayScript)) return;
+                // Brief wait if daemon is just starting up
+                for (int attempt = 0; attempt < 10; attempt++)
+                {
+                    var info = new ProcessStartInfo(env.PythonPath)
+                    {
+                        UseShellExecute = false,
+                        CreateNoWindow = true,
+                        RedirectStandardOutput = true,
+                        RedirectStandardError = true
+                    };
+                    info.Environment["PYTHONUTF8"] = "1";
+                    info.ArgumentList.Add(env.CombatReplayScript);
+                    info.ArgumentList.Add("--batch-prioritize");
+                    info.ArgumentList.Add(targetSpec);
+                    info.ArgumentList.Add("--output");
+                    info.ArgumentList.Add(cachePath);
+                    info.ArgumentList.Add("--game");
+                    info.ArgumentList.Add(env.GameDir);
+                    info.ArgumentList.Add("--parent-pid");
+                    info.ArgumentList.Add(System.Environment.ProcessId.ToString());
+                    using var proc = Process.Start(info);
+                    if (proc == null) return;
+                    string outTxt = proc.StandardOutput.ReadToEnd();
+                    proc.WaitForExit(10000);
+                    if (proc.ExitCode == 0 && outTxt.Contains("true", StringComparison.OrdinalIgnoreCase))
+                        return;
+                    Thread.Sleep(400);
+                }
             }
-            else
-            {
-                st.PendingCommands.Add(command);
-            }
-        }
+            catch { }
+        });
     }
 
     internal static void PrioritizeTurn(string journalPath, string reportPath, string runId, string character, int floor, int combat, int turn, Action onStateChanged) =>
-        SendPriorityCommand(journalPath, reportPath, runId, character, $"PRIORITIZE_TURN {floor} {combat} {turn}", onStateChanged);
+        SendPriorityCommand(journalPath, reportPath, runId, character, $"{floor}:{combat}:{turn}", onStateChanged);
 
     internal static void PrioritizeCombat(string journalPath, string reportPath, string runId, string character, int floor, int combat, Action onStateChanged) =>
-        SendPriorityCommand(journalPath, reportPath, runId, character, $"PRIORITIZE_COMBAT {floor} {combat}", onStateChanged);
+        SendPriorityCommand(journalPath, reportPath, runId, character, $"{floor}:{combat}", onStateChanged);
 
     internal static void StartBackground(string journalPath, string reportPath, string runId, string character, Action onStateChanged)
     {
@@ -153,7 +175,7 @@ internal static class TurnDiffView
         {
             try
             {
-                var res = ExecuteBatch(state, reportPath, character, cachePath, workers, timeScale, (pct, msg) =>
+                var res = ExecuteBatch(reportPath, character, cachePath, workers, timeScale, (pct, msg) =>
                 {
                     state.Percent = pct;
                     state.Message = msg;
@@ -171,14 +193,6 @@ internal static class TurnDiffView
                 state.Done = true;
                 NotifyAll();
                 throw;
-            }
-            finally
-            {
-                lock (state.StdinLock)
-                {
-                    try { state.Stdin?.Close(); } catch { }
-                    state.Stdin = null;
-                }
             }
         });
         jobs[cachePath] = state;
@@ -301,24 +315,23 @@ internal static class TurnDiffView
         SyncView();
     }
 
-    private static JsonElement ExecuteBatch(JobState state, string reportPath, string character, string cachePath,
+    private static JsonElement ExecuteBatch(string reportPath, string character, string cachePath,
         int workers, int timeScale, Action<double, string> onProgress)
     {
         var env = EnvironmentResolver.Resolve();
         if (string.IsNullOrEmpty(env.PythonPath) || string.IsNullOrEmpty(env.ModelsDir) || string.IsNullOrEmpty(env.CombatReplayScript))
             throw new InvalidDataException(T("未找到推理环境或模型权重，请在 Mod 设置中检查。", "Inference environment or models not found."));
-        string batchScript = Path.Combine(Path.GetDirectoryName(env.CombatReplayScript)!, "batch_turn_replay.py");
-        if (!File.Exists(batchScript))
-            throw new FileNotFoundException($"Missing {batchScript}");
         string? modelFile = Directory.EnumerateFiles(env.ModelsDir, $"{character}-*.pt").FirstOrDefault();
         if (modelFile == null)
             throw new FileNotFoundException(T($"未找到 {character} 的默认权重", $"Missing checkpoint for {character}"));
+
+        int idleMins = ReviewConfig.Current.WorkerIdleMinutes;
+        string idleSec = (idleMins <= 0 ? 86400 : idleMins * 60).ToString();
 
         var info = new ProcessStartInfo(env.PythonPath)
         {
             UseShellExecute = false,
             CreateNoWindow = true,
-            RedirectStandardInput = true,
             RedirectStandardOutput = true,
             RedirectStandardError = true,
             StandardOutputEncoding = Encoding.UTF8,
@@ -326,7 +339,9 @@ internal static class TurnDiffView
         };
         info.Environment["PYTHONUTF8"] = "1";
         info.Environment["PYTHONUNBUFFERED"] = "1";
-        info.ArgumentList.Add(batchScript);
+        info.Environment["SPIRE_REVIEW_TIME_SCALE"] = timeScale.ToString();
+        info.ArgumentList.Add(env.CombatReplayScript);
+        info.ArgumentList.Add("--batch-report");
         info.ArgumentList.Add(reportPath);
         info.ArgumentList.Add("--model");
         info.ArgumentList.Add(modelFile);
@@ -338,18 +353,12 @@ internal static class TurnDiffView
         info.ArgumentList.Add(timeScale.ToString());
         info.ArgumentList.Add("--output");
         info.ArgumentList.Add(cachePath);
+        info.ArgumentList.Add("--parent-pid");
+        info.ArgumentList.Add(System.Environment.ProcessId.ToString());
+        info.ArgumentList.Add("--idle-timeout");
+        info.ArgumentList.Add(idleSec);
 
-        using var proc = Process.Start(info) ?? throw new IOException("Failed to launch batch_turn_replay.py");
-        lock (state.StdinLock)
-        {
-            state.Stdin = proc.StandardInput;
-            foreach (var cmd in state.PendingCommands)
-            {
-                try { state.Stdin.WriteLine(cmd); } catch { }
-            }
-            try { state.Stdin.Flush(); } catch { }
-            state.PendingCommands.Clear();
-        }
+        using var proc = Process.Start(info) ?? throw new IOException("Failed to launch combat_replay.py --batch-report");
 
         var stdoutTask = proc.StandardOutput.ReadToEndAsync();
         var errLines = new List<string>();

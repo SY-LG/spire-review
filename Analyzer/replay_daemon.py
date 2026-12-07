@@ -1,6 +1,7 @@
-"""Persistent warm headless STS2 worker + cached PyTorch model daemon for fast combat replays."""
+"""Unified persistent warm headless STS2 worker pool + cached PyTorch model daemon."""
 import argparse
 import base64
+from concurrent.futures import ThreadPoolExecutor
 import ctypes
 import hashlib
 import json
@@ -22,6 +23,7 @@ PROBE_DIR = REPO / "Tools" / "ReplayProbe"
 PROBE_NAME = "SpireReviewReplayProbe"
 
 sys.path.insert(0, str(VENDOR / "server"))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 WORKER_SCRIPT = """extends SceneTree
 func _initialize():
@@ -155,7 +157,6 @@ def ensure_sandbox(game_dir: Path) -> Path:
         try:
             shutil.copy2(src_dll, dst_dll)
         except PermissionError:
-            # Another running worker already has this DLL mapped; proceed if bytes match or size matches
             if not dst_dll.is_file() or dst_dll.stat().st_size != src_dll.stat().st_size:
                 raise
     src_json = PROBE_DIR / f"{PROBE_NAME}.json"
@@ -179,84 +180,27 @@ def ensure_sandbox(game_dir: Path) -> Path:
     return game_copy
 
 
-class WarmReplayDaemon:
-    def __init__(self, game_dir: Path, dotnet: str, parent_pid: int, idle_timeout: float):
-        self.game_dir = game_dir
-        self.dotnet = dotnet
-        self.parent_pid = parent_pid
-        self.idle_timeout = idle_timeout
-        self.lock = threading.Lock()
-        self.last_activity = time.monotonic()
-        self.models = {}  # str(model_path) -> (engine, model_sha, reset_flags)
+class WorkerSlot:
+    """One persistent muted headless Godot worker managed by the unified pool."""
 
-        self.worker_proc = None
-        self.worker_sock = None
-        self.worker_rfile = None
-        self.worker_wfile = None
-        self.worker_tmp = None
-        self.game_copy = None
+    def __init__(self, slot_id: int, game_copy: Path, time_scale: float):
+        self.slot_id = slot_id
+        self.game_copy = game_copy
+        self.time_scale = time_scale
+        self.game_key = f"pool_w{slot_id}"
+        self.alive = False
 
         self.listen_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         self.listen_sock.bind(("127.0.0.1", 0))
         self.listen_sock.listen(1)
-        self.listen_sock.settimeout(30.0)
-        self.worker_port = self.listen_sock.getsockname()[1]
+        self.listen_sock.settimeout(45.0)
+        self.port = self.listen_sock.getsockname()[1]
 
-    def get_engine(self, model_path: Path):
-        key = str(model_path.resolve())
-        if key not in self.models:
-            from infer import AdvisorEngine, load_model, resolve_device
-            model = load_model(model_path.resolve(), device=resolve_device("cpu"), vocab_dir=VENDOR / "vocab")
-            engine = AdvisorEngine.from_loaded_model(model, ux_guard=True, allow_auto_switch=False)
-            sha = hashlib.sha256(model_path.read_bytes()).hexdigest()
-            self.models[key] = (engine, sha, int(model.reset_flags))
-        return self.models[key]
-
-    def _stop_worker(self):
-        if self.worker_wfile:
-            try:
-                self.worker_wfile.write('{"type":"quit"}\n')
-                self.worker_wfile.flush()
-            except OSError:
-                pass
-        for obj in (self.worker_rfile, self.worker_wfile, self.worker_sock):
-            if obj:
-                try:
-                    obj.close()
-                except OSError:
-                    pass
-        self.worker_rfile = self.worker_wfile = self.worker_sock = None
-        if self.worker_proc:
-            try:
-                if self.worker_proc.poll() is None:
-                    self.worker_proc.terminate()
-                self.worker_proc.wait(timeout=5)
-            except Exception:
-                try:
-                    self.worker_proc.kill()
-                except Exception:
-                    pass
-            self.worker_proc = None
-        if self.worker_tmp:
-            try:
-                self.worker_tmp.cleanup()
-            except Exception:
-                pass
-            self.worker_tmp = None
-
-    def _ensure_worker(self):
-        if self.worker_proc and self.worker_proc.poll() is None and self.worker_sock:
-            return
-        self._stop_worker()
-        if self.game_copy is None:
-            ensure_probe_built(self.game_dir, self.dotnet)
-            self.game_copy = ensure_sandbox(self.game_dir)
-
-        self.worker_tmp = tempfile.TemporaryDirectory(prefix="SpireReviewWorker-")
-        tmp = Path(self.worker_tmp.name)
-        userdir = tmp / "roaming" / "SpireReviewWorker"
+        self.tmp = tempfile.TemporaryDirectory(prefix=f"SpireReviewPoolW{slot_id}-")
+        tmp_path = Path(self.tmp.name)
+        userdir = tmp_path / "roaming" / "SpireReviewWorker"
         settings = userdir / "default" / "1" / "settings.save"
-        settings.parent.mkdir(parents=True)
+        settings.parent.mkdir(parents=True, exist_ok=True)
         settings.write_text(json.dumps({
             "schema_version": 8,
             "mod_settings": {"mods_enabled": True},
@@ -265,138 +209,638 @@ class WarmReplayDaemon:
             "volume_bgm": 0.0,
             "volume_ambience": 0.0,
         }), encoding="utf-8")
-        log_path = tmp / "worker_engine.log"
+
         env = dict(
             os.environ,
             APPDATA=str(userdir.parent),
-            LOCALAPPDATA=str(tmp / "local"),
+            LOCALAPPDATA=str(tmp_path / "local"),
             SPIRE_REVIEW_REPLAY_USERDIR=userdir.as_posix(),
-            SPIRE_REVIEW_WORKER_SERVER=f"127.0.0.1:{self.worker_port}",
+            SPIRE_REVIEW_WORKER_SERVER=f"127.0.0.1:{self.port}",
+            SPIRE_REVIEW_TIME_SCALE=str(self.time_scale),
         )
         env.pop("SPIRE_REVIEW_EXECUTION_FRAMES", None)
         env.pop("SPIRE_REVIEW_MODEL_SERVER", None)
-        command = [
-            str(self.game_copy / "SlayTheSpire2.exe"),
+
+        cmd = [
+            str(game_copy / "SlayTheSpire2.exe"),
             "--headless",
             "--audio-driver", "Dummy",
             "--force-steam=off",
-            "--path", str(self.game_copy),
-            "--log-file", str(log_path),
-            "--script", str(self.game_copy / "probe_worker.gd"),
+            "--path", str(game_copy),
+            "--log-file", str(tmp_path / "worker.log"),
+            "--script", str(game_copy / "probe_worker.gd"),
         ]
-        self.worker_proc = subprocess.Popen(
-            command, cwd=self.game_copy, env=env,
+        self.proc = subprocess.Popen(
+            cmd, cwd=game_copy, env=env,
             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
             creationflags=_NO_WINDOW, startupinfo=_hidden_startupinfo(),
         )
         conn, _ = self.listen_sock.accept()
         conn.settimeout(90.0)
-        self.worker_sock = conn
-        self.worker_rfile = conn.makefile("r", encoding="utf-8")
-        self.worker_wfile = conn.makefile("w", encoding="utf-8")
-        ready_line = self.worker_rfile.readline()
-        if not ready_line or json.loads(ready_line).get("type") != "ready":
-            self._stop_worker()
-            raise RuntimeError("Headless worker failed to signal ready")
+        self.sock = conn
+        self.rfile = conn.makefile("r", encoding="utf-8")
+        self.wfile = conn.makefile("w", encoding="utf-8")
+        ready = self.rfile.readline()
+        if not ready or json.loads(ready).get("type") != "ready":
+            self.close()
+            raise RuntimeError(f"Worker slot {slot_id} failed to signal ready")
+        self.alive = True
 
-    def warmup(self, model_path: Path | None = None):
-        with self.lock:
-            self.last_activity = time.monotonic()
-            if model_path and model_path.is_file():
-                self.get_engine(model_path)
-            self._ensure_worker()
-
-    def _run_worker_job(self, job_payload: dict, model_path: Path, output_path: Path | None = None):
-        with self.lock:
-            self.last_activity = time.monotonic()
-            t0 = time.monotonic()
-            engine, model_sha, reset_flags = self.get_engine(model_path)
-            engine.reset_game("takeover")
-            self._ensure_worker()
-
-            out_tmp = Path(self.worker_tmp.name) / f"out_{int(time.time() * 1000)}.json"
-            payload = dict(job_payload, output=str(out_tmp), resetFlags=reset_flags)
-            try:
-                self.worker_wfile.write(json.dumps(payload) + "\n")
-                self.worker_wfile.flush()
-
-                while True:
-                    line = self.worker_rfile.readline()
-                    if not line:
-                        self._stop_worker()
-                        raise RuntimeError("Headless worker disconnected during job")
-                    msg = json.loads(line)
-                    mtype = msg.get("type")
-                    if mtype == "infer":
-                        try:
-                            frame_bytes = base64.b64decode(msg["frame"])
-                            prev_action = msg.get("prevAction")
-                            req_id = int(msg.get("step", 0))
+    def execute(self, job_payload: dict, engine, infer_lock: threading.Lock, reset_flags: int) -> dict:
+        out_tmp = Path(self.tmp.name) / f"out_{int(time.time() * 1000)}_{self.slot_id}.json"
+        with infer_lock:
+            engine.reset_game(self.game_key)
+        payload = dict(job_payload, output=str(out_tmp), resetFlags=reset_flags)
+        try:
+            self.wfile.write(json.dumps(payload) + "\n")
+            self.wfile.flush()
+            while True:
+                line = self.rfile.readline()
+                if not line:
+                    raise RuntimeError(f"Worker slot {self.slot_id} disconnected during job")
+                msg = json.loads(line)
+                mtype = msg.get("type")
+                if mtype == "infer":
+                    try:
+                        frame_bytes = base64.b64decode(msg["frame"])
+                        prev_action = msg.get("prevAction")
+                        req_id = int(msg.get("step", 0))
+                        with infer_lock:
                             resp = engine.infer(
                                 req_id=req_id,
-                                game="takeover",
+                                game=self.game_key,
                                 frame_bytes=frame_bytes,
                                 prev_action=-1 if prev_action is None else int(prev_action),
                             )
                             if not resp.get("ok"):
                                 raise ValueError(resp.get("error", "inference failed"))
-                            chosen = engine.games["takeover"].pending_recommended
-                            actions = [a for a in resp["actions"] if not a["banned"]]
-                            actions.sort(key=lambda a: (a["row"] != chosen, -a["prob"]))
-                            prob = next((a["prob"] for a in actions if a["row"] == chosen), 0.0)
-                            reply = {
-                                "row": int(chosen),
-                                "pwin": float(resp["pwin"]),
-                                "prob": float(prob),
-                                "ranking": [int(a["row"]) for a in actions],
-                                "guardEvent": resp.get("ux_guard_event"),
-                            }
-                        except Exception as exc:
-                            reply = {"error": str(exc)}
-                        self.worker_wfile.write(json.dumps(reply) + "\n")
-                        self.worker_wfile.flush()
-                    elif mtype == "done":
-                        if not msg.get("ok"):
-                            raise RuntimeError(msg.get("error", "Worker job failed"))
-                        break
+                            chosen = engine.games[self.game_key].pending_recommended
+                        actions = [a for a in resp["actions"] if not a["banned"]]
+                        actions.sort(key=lambda a: (a["row"] != chosen, -a["prob"]))
+                        prob = next((a["prob"] for a in actions if a["row"] == chosen), 0.0)
+                        reply = {
+                            "row": int(chosen),
+                            "pwin": float(resp["pwin"]),
+                            "prob": float(prob),
+                            "ranking": [int(a["row"]) for a in actions],
+                            "guardEvent": resp.get("ux_guard_event"),
+                        }
+                    except Exception as exc:
+                        reply = {"error": str(exc)}
+                    self.wfile.write(json.dumps(reply) + "\n")
+                    self.wfile.flush()
+                elif mtype == "done":
+                    if not msg.get("ok"):
+                        raise RuntimeError(msg.get("error", "Worker job failed"))
+                    break
+        except Exception:
+            self.alive = False
+            raise
+
+        result = json.loads(out_tmp.read_text(encoding="utf-8-sig"))
+        out_tmp.unlink(missing_ok=True)
+        return result
+
+    def is_healthy(self) -> bool:
+        return self.alive and self.proc.poll() is None
+
+    def close(self):
+        self.alive = False
+        try:
+            self.wfile.write('{"type":"quit"}\n')
+            self.wfile.flush()
+        except Exception:
+            pass
+        for obj in (getattr(self, "rfile", None), getattr(self, "wfile", None),
+                    getattr(self, "sock", None), getattr(self, "listen_sock", None)):
+            if obj:
+                try:
+                    obj.close()
+                except Exception:
+                    pass
+        try:
+            if self.proc.poll() is None:
+                self.proc.terminate()
+            self.proc.wait(timeout=4)
+        except Exception:
+            try:
+                self.proc.kill()
             except Exception:
-                # Reset broken/timed-out worker socket immediately so subsequent jobs never hit "cannot read from timed out object"
-                self._stop_worker()
-                raise
+                pass
+        try:
+            self.tmp.cleanup()
+        except Exception:
+            pass
 
-            result = json.loads(out_tmp.read_text(encoding="utf-8-sig"))
-            out_tmp.unlink(missing_ok=True)
-            result["model"] = {
-                "file": model_path.name,
-                "sha256": model_sha,
-                "resetFlags": reset_flags,
+
+class BatchTurnJob:
+    """One active or completed full-run turn-level diff job running inside the unified worker pool."""
+
+    def __init__(self, daemon: "WarmReplayDaemon", report_path: Path, model_path: Path,
+                 output_path: Path, max_workers: int, time_scale: float):
+        self.daemon = daemon
+        self.report_path = report_path
+        self.model_path = model_path
+        self.output_path = output_path
+        self.max_workers = max(1, min(6, int(max_workers)))
+        self.time_scale = float(time_scale)
+
+        self.lock = threading.Lock()
+        self.cv = threading.Condition(self.lock)
+        self.running = True
+        self.done_tasks = 0
+        self.total_tasks = 1
+        self.last_floor = 0
+        self.last_turn = 0
+        self.stage = "loading_model"
+        self.error: str | None = None
+        self.t_start = time.monotonic()
+
+        self.pending_turns: list[tuple[int, int, int]] = []
+        self.needed_combats: set[tuple[int, int]] = set()
+        self.priority_combats: list[tuple[int, int]] = []
+        self.baseline_state: dict[tuple[int, int], str] = {}
+        self.baselines: dict[tuple[int, int], dict] = {}
+        self.turn_results: dict[tuple[int, int, int], dict] = {}
+        self.mcr_by_combat: dict[tuple[int, int], Path] = {}
+        self.total_combat_turns = 0
+        self.run_id = ""
+        self.model_sha = ""
+        self.active_subworkers = 0
+
+    def status_dict(self) -> dict:
+        with self.lock:
+            elapsed = time.monotonic() - self.t_start
+            rate = self.done_tasks / max(elapsed, 0.1)
+            eta = int(max(0, self.total_tasks - self.done_tasks) / max(rate, 0.01)) if self.running else 0
+            diffs = sum(1 for r in self.turn_results.values() if r.get("isDiff") and r.get("status", "ok") == "ok")
+            if not self.running and self.error is None:
+                pct = 100.0
+            elif self.stage == "loading_model":
+                pct = 3.0
+            elif self.stage == "starting_workers":
+                pct = 8.0
+            else:
+                pct = 8.0 + 92.0 * self.done_tasks / max(1, self.total_tasks)
+            return {
+                "running": self.running,
+                "done": self.done_tasks,
+                "total": self.total_tasks,
+                "percent": round(pct, 1),
+                "floor": self.last_floor,
+                "turn": self.last_turn,
+                "diffs": diffs,
+                "eta": eta,
+                "stage": self.stage,
+                "error": self.error,
             }
-            result["elapsedSeconds"] = round(time.monotonic() - t0, 2)
-            if output_path:
-                output_path.parent.mkdir(parents=True, exist_ok=True)
-                output_path.write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
-            self.last_activity = time.monotonic()
-            return result
 
-    def run_job(self, mcr_path: Path, model_path: Path, output_path: Path | None = None, from_turn: int = 1, max_turns: int = 0):
-        res = self._run_worker_job(
-            {"type": "run", "mcr": mcr_path.resolve().as_posix(), "fromTurn": max(1, int(from_turn)), "maxTurns": max(0, int(max_turns))},
-            model_path,
-            output_path,
+    def prioritize(self, floor: int, combat: int, turn: int = 0):
+        with self.cv:
+            if turn > 0:
+                key = (floor, combat, turn)
+                if key in self.pending_turns:
+                    self.pending_turns.remove(key)
+                    self.pending_turns.insert(0, key)
+            else:
+                matching = [k for k in self.pending_turns if k[0] == floor and k[1] == combat]
+                for k in reversed(matching):
+                    self.pending_turns.remove(k)
+                    self.pending_turns.insert(0, k)
+            if (floor, combat) in self.needed_combats and (floor, combat) not in self.priority_combats:
+                self.priority_combats.insert(0, (floor, combat))
+            self.cv.notify_all()
+
+    def _write_snapshot(self, final_status: str) -> dict:
+        ordered = [self.turn_results[k] for k in sorted(self.turn_results.keys())]
+        diff_cnt = sum(1 for r in ordered if r.get("isDiff") and r.get("status", "ok") == "ok")
+        eq_cnt = sum(1 for r in ordered if not r.get("isDiff") and r.get("status", "ok") == "ok")
+        payload = {
+            "runId": self.run_id,
+            "status": final_status,
+            "workers": self.max_workers,
+            "timeScale": self.time_scale,
+            "elapsedSeconds": round(time.monotonic() - self.t_start, 2),
+            "model": {"file": self.model_path.name, "sha256": self.model_sha},
+            "totalCombatTurns": self.total_combat_turns,
+            "checkedTurns": len(ordered),
+            "turnDiffCount": diff_cnt,
+            "equivalentTurnsSaved": eq_cnt,
+            "turns": ordered,
+        }
+        self.output_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp_out = self.output_path.with_suffix(".json.tmp")
+        tmp_out.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+        os.replace(tmp_out, self.output_path)
+        return payload
+
+    def _next_task(self):
+        while True:
+            for cb_key in list(self.priority_combats):
+                if self.baseline_state.get(cb_key, "none") == "none" and cb_key in self.needed_combats:
+                    self.baseline_state[cb_key] = "running"
+                    return ("baseline", cb_key[0], cb_key[1], 0)
+            for idx, (fl, cb, tn) in enumerate(self.pending_turns):
+                st = self.baseline_state.get((fl, cb), "none")
+                if st == "done":
+                    self.pending_turns.pop(idx)
+                    return ("turn", fl, cb, tn)
+                if st == "failed":
+                    self.pending_turns.pop(idx)
+                    return ("skip_no_baseline", fl, cb, tn)
+            for fl, cb, _ in self.pending_turns:
+                if self.baseline_state.get((fl, cb), "none") == "none":
+                    self.baseline_state[(fl, cb)] = "running"
+                    return ("baseline", fl, cb, 0)
+            if not self.pending_turns or self.active_subworkers == 0:
+                return None
+            self.cv.wait(timeout=1.0)
+
+    def run(self):
+        from batch_turn_replay import diff_post_turn_states
+        try:
+            report = json.loads(self.report_path.read_text(encoding="utf-8-sig"))
+            self.run_id = report["runId"]
+            replays_dir = self.report_path.parent.parent / "replays" / self.run_id
+
+            combat_turns: dict[tuple[int, int], set[int]] = {}
+            diff_turns_by_combat: dict[tuple[int, int], set[int]] = {}
+            for s in report.get("steps") or []:
+                if s.get("kind") != "Combat" or not s.get("turn"):
+                    continue
+                fl, cb, tn = int(s.get("floor") or 0), int(s.get("combat") or 0), int(s["turn"])
+                combat_turns.setdefault((fl, cb), set()).add(tn)
+                if (s.get("status") == "analyzed" and s.get("agreesWithFirst") is False
+                        and s.get("equivalentChoice") != "identical_card"):
+                    diff_turns_by_combat.setdefault((fl, cb), set()).add(tn)
+
+            self.total_combat_turns = sum(len(v) for v in combat_turns.values())
+            work_combats = []
+            for (fl, cb), dturns in sorted(diff_turns_by_combat.items()):
+                mcr = replays_dir / f"floor{fl}-combat{cb}.mcr"
+                if mcr.is_file():
+                    work_combats.append((fl, cb, mcr, sorted(dturns)))
+                    self.mcr_by_combat[(fl, cb)] = mcr
+
+            if self.output_path.is_file():
+                try:
+                    prev_doc = json.loads(self.output_path.read_text(encoding="utf-8-sig"))
+                    if prev_doc.get("runId") == self.run_id:
+                        for item in prev_doc.get("turns") or []:
+                            if item.get("status", "ok") == "ok" and "missing_baseline" not in (item.get("reasons") or []):
+                                self.turn_results[(int(item["floor"]), int(item["combat"]), int(item["turn"]))] = item
+                except Exception:
+                    pass
+
+            with self.cv:
+                self.pending_turns = [
+                    (fl, cb, tn)
+                    for fl, cb, _, dturns in work_combats
+                    for tn in dturns
+                    if (fl, cb, tn) not in self.turn_results
+                ]
+                self.needed_combats = {(fl, cb) for fl, cb, _ in self.pending_turns}
+                self.total_tasks = max(1, len(self.needed_combats) + len(self.pending_turns))
+
+            engine, self.model_sha, reset_flags = self.daemon.get_engine(self.model_path)
+
+            if not self.pending_turns:
+                with self.cv:
+                    self._write_snapshot("completed")
+                    self.running = False
+                    self.stage = "completed"
+                return
+
+            with self.cv:
+                self.stage = "starting_workers"
+
+            # Scale pool up to max_workers (reusing any already-warmed worker-0 immediately!)
+            self.daemon.scale_pool(self.max_workers, self.time_scale)
+
+            def subworker():
+                while True:
+                    with self.cv:
+                        task = self._next_task()
+                        if task is None:
+                            return
+                        self.active_subworkers += 1
+                    kind, fl, cb, tn = task
+                    mcr = self.mcr_by_combat[(fl, cb)]
+                    try:
+                        if kind == "baseline":
+                            ok = False
+                            for _ in range(2):
+                                try:
+                                    res = self.daemon.execute_in_pool(
+                                        {"type": "run", "mcr": mcr.resolve().as_posix(), "fromTurn": 0, "maxTurns": 0},
+                                        engine, reset_flags, high_priority=False, time_scale=self.time_scale,
+                                    )
+                                    bmap = res.get("baselinePostTurns") or {}
+                                    if bmap:
+                                        with self.cv:
+                                            self.baselines[(fl, cb)] = bmap
+                                            self.baseline_state[(fl, cb)] = "done"
+                                        ok = True
+                                        break
+                                except Exception:
+                                    pass
+                            if not ok:
+                                with self.cv:
+                                    self.baseline_state[(fl, cb)] = "failed"
+                            with self.cv:
+                                self.done_tasks += 1
+                                self.last_floor, self.last_turn, self.stage = fl, 0, "baseline"
+                                self.cv.notify_all()
+                        elif kind == "skip_no_baseline":
+                            with self.cv:
+                                self.turn_results[(fl, cb, tn)] = {
+                                    "floor": fl, "combat": cb, "turn": tn,
+                                    "status": "baseline_failed", "isDiff": False,
+                                    "reasons": ["baseline_failed"],
+                                    "playerHpAfter": None, "modelHpAfter": None, "modelActions": [],
+                                }
+                                self.done_tasks += 1
+                                self.last_floor, self.last_turn, self.stage = fl, tn, "turn"
+                                self._write_snapshot("running")
+                        else:
+                            try:
+                                res = self.daemon.execute_in_pool(
+                                    {"type": "run", "mcr": mcr.resolve().as_posix(), "fromTurn": tn, "maxTurns": 1},
+                                    engine, reset_flags, high_priority=False, time_scale=self.time_scale,
+                                )
+                                base_map = self.baselines.get((fl, cb)) or {}
+                                p_snap = base_map.get(str(tn))
+                                m_snap = res.get("postTurnState")
+                                if p_snap and m_snap:
+                                    is_diff, reasons = diff_post_turn_states(p_snap, m_snap)
+                                    st_str = "ok"
+                                else:
+                                    is_diff, reasons, st_str = False, ["baseline_missing_turn"], "baseline_failed"
+                                t_actions = []
+                                for te in res.get("turns") or []:
+                                    if int(te.get("turn", 0)) == tn:
+                                        t_actions = te.get("actions") or []
+                                        break
+                                rec = {
+                                    "floor": fl, "combat": cb, "turn": tn,
+                                    "status": st_str, "isDiff": is_diff, "reasons": reasons,
+                                    "playerHpAfter": (p_snap or {}).get("state", {}).get("hp") if p_snap else None,
+                                    "modelHpAfter": (m_snap or {}).get("state", {}).get("hp") if m_snap else None,
+                                    "modelActions": t_actions,
+                                }
+                                with self.cv:
+                                    self.turn_results[(fl, cb, tn)] = rec
+                                    self.done_tasks += 1
+                                    self.last_floor, self.last_turn, self.stage = fl, tn, "turn"
+                                    self._write_snapshot("running")
+                            except Exception:
+                                with self.cv:
+                                    self.done_tasks += 1
+                                    self.last_floor, self.last_turn, self.stage = fl, tn, "turn"
+                    finally:
+                        with self.cv:
+                            self.active_subworkers -= 1
+                            self.cv.notify_all()
+
+            with ThreadPoolExecutor(max_workers=self.max_workers) as pool:
+                futs = [pool.submit(subworker) for _ in range(self.max_workers)]
+                for f in futs:
+                    f.result()
+
+            with self.cv:
+                self._write_snapshot("completed")
+                self.running = False
+                self.stage = "completed"
+        except Exception as exc:
+            with self.cv:
+                self.error = str(exc)
+                self.running = False
+                self.stage = "error"
+        finally:
+            # Scale pool back down to 1 warm worker once batch finishes
+            self.daemon.shrink_pool_to(1)
+
+
+class WarmReplayDaemon:
+    def __init__(self, game_dir: Path, dotnet: str, parent_pid: int, idle_timeout: float):
+        self.game_dir = game_dir
+        self.dotnet = dotnet
+        self.parent_pid = parent_pid
+        self.idle_timeout = idle_timeout
+        self.last_activity = time.monotonic()
+
+        self.model_lock = threading.Lock()
+        self.infer_lock = threading.Lock()
+        self.models: dict[str, tuple] = {}
+
+        self.sandbox_lock = threading.Lock()
+        self.game_copy: Path | None = None
+
+        # Unified dynamic worker pool with interactive high-priority preemption
+        self.pool_lock = threading.Lock()
+        self.pool_cv = threading.Condition(self.pool_lock)
+        self.all_slots: list[WorkerSlot] = []
+        self.free_slots: list[WorkerSlot] = []
+        self.next_slot_id = 0
+        self.high_priority_waiters = 0
+        self.default_time_scale = float(os.environ.get("SPIRE_REVIEW_TIME_SCALE", "24.0") or "24.0")
+
+        self.batch_lock = threading.Lock()
+        self.batch_jobs: dict[str, BatchTurnJob] = {}
+
+    def _ensure_game_copy(self) -> Path:
+        with self.sandbox_lock:
+            if self.game_copy is None:
+                ensure_probe_built(self.game_dir, self.dotnet)
+                self.game_copy = ensure_sandbox(self.game_dir)
+            return self.game_copy
+
+    def get_engine(self, model_path: Path):
+        key = str(model_path.resolve())
+        with self.model_lock:
+            if key not in self.models:
+                from infer import AdvisorEngine, load_model, resolve_device
+                model = load_model(model_path.resolve(), device=resolve_device("cpu"), vocab_dir=VENDOR / "vocab")
+                engine = AdvisorEngine.from_loaded_model(model, ux_guard=True, allow_auto_switch=False)
+                sha = hashlib.sha256(model_path.read_bytes()).hexdigest()
+                self.models[key] = (engine, sha, int(model.reset_flags))
+            return self.models[key]
+
+    def _spawn_slot(self, time_scale: float) -> WorkerSlot:
+        gc = self._ensure_game_copy()
+        with self.pool_lock:
+            sid = self.next_slot_id
+            self.next_slot_id += 1
+        return WorkerSlot(sid, gc, time_scale)
+
+    def scale_pool(self, target_count: int, time_scale: float | None = None):
+        ts = float(time_scale) if time_scale and time_scale > 0 else self.default_time_scale
+        with self.pool_lock:
+            current = len(self.all_slots)
+        need = max(0, target_count - current)
+        if need <= 0:
+            return
+        with ThreadPoolExecutor(max_workers=need) as boot:
+            futs = [boot.submit(self._spawn_slot, ts) for _ in range(need)]
+            for f in futs:
+                try:
+                    sl = f.result()
+                    with self.pool_cv:
+                        self.all_slots.append(sl)
+                        self.free_slots.append(sl)
+                        self.pool_cv.notify_all()
+                except Exception:
+                    pass
+
+    def shrink_pool_to(self, keep_count: int = 1):
+        to_close: list[WorkerSlot] = []
+        with self.pool_cv:
+            # Never shrink while any batch job is still running
+            with self.batch_lock:
+                if any(j.running for j in self.batch_jobs.values()):
+                    return
+            while len(self.all_slots) > keep_count and self.free_slots:
+                sl = self.free_slots.pop()
+                if sl in self.all_slots:
+                    self.all_slots.remove(sl)
+                to_close.append(sl)
+        for sl in to_close:
+            sl.close()
+
+    def _acquire_slot(self, high_priority: bool, time_scale: float) -> WorkerSlot:
+        # Ensure at least 1 slot exists
+        with self.pool_lock:
+            empty = len(self.all_slots) == 0
+        if empty:
+            self.scale_pool(1, time_scale)
+
+        with self.pool_cv:
+            if high_priority:
+                self.high_priority_waiters += 1
+            try:
+                while True:
+                    if self.free_slots and (high_priority or self.high_priority_waiters == 0):
+                        sl = self.free_slots.pop(0)
+                        break
+                    self.pool_cv.wait(timeout=0.5)
+            finally:
+                if high_priority:
+                    self.high_priority_waiters -= 1
+                    self.pool_cv.notify_all()
+
+        if not sl.is_healthy():
+            sl.close()
+            with self.pool_lock:
+                if sl in self.all_slots:
+                    self.all_slots.remove(sl)
+            sl = self._spawn_slot(time_scale)
+            with self.pool_lock:
+                self.all_slots.append(sl)
+        return sl
+
+    def _release_slot(self, sl: WorkerSlot, time_scale: float):
+        if not sl.is_healthy():
+            sl.close()
+            with self.pool_lock:
+                if sl in self.all_slots:
+                    self.all_slots.remove(sl)
+            try:
+                sl = self._spawn_slot(time_scale)
+                with self.pool_cv:
+                    self.all_slots.append(sl)
+                    self.free_slots.append(sl)
+                    self.pool_cv.notify_all()
+            except Exception:
+                pass
+            return
+        with self.pool_cv:
+            self.free_slots.append(sl)
+            self.pool_cv.notify_all()
+
+    def execute_in_pool(self, job_payload: dict, engine, reset_flags: int,
+                        high_priority: bool = True, time_scale: float | None = None) -> dict:
+        self.last_activity = time.monotonic()
+        ts = float(time_scale) if time_scale and time_scale > 0 else self.default_time_scale
+        sl = self._acquire_slot(high_priority=high_priority, time_scale=ts)
+        try:
+            res = sl.execute(job_payload, engine, self.infer_lock, reset_flags)
+            self.last_activity = time.monotonic()
+            return res
+        finally:
+            self._release_slot(sl, ts)
+
+    def warmup(self, model_path: Path | None = None, time_scale: float | None = None):
+        self.last_activity = time.monotonic()
+        if time_scale and time_scale > 0:
+            self.default_time_scale = float(time_scale)
+        if model_path and model_path.is_file():
+            self.get_engine(model_path)
+        self.scale_pool(1, self.default_time_scale)
+
+    def _run_interactive_job(self, job_payload: dict, model_path: Path,
+                             output_path: Path | None = None, time_scale: float | None = None) -> dict:
+        t0 = time.monotonic()
+        engine, model_sha, reset_flags = self.get_engine(model_path)
+        result = self.execute_in_pool(job_payload, engine, reset_flags, high_priority=True, time_scale=time_scale)
+        result["model"] = {"file": model_path.name, "sha256": model_sha, "resetFlags": reset_flags}
+        result["elapsedSeconds"] = round(time.monotonic() - t0, 2)
+        if output_path:
+            output_path.parent.mkdir(parents=True, exist_ok=True)
+            output_path.write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
+        return result
+
+    def run_job(self, mcr_path: Path, model_path: Path, output_path: Path | None = None,
+                from_turn: int = 1, max_turns: int = 0, time_scale: float | None = None):
+        res = self._run_interactive_job(
+            {"type": "run", "mcr": mcr_path.resolve().as_posix(),
+             "fromTurn": max(0, int(from_turn)), "maxTurns": max(0, int(max_turns))},
+            model_path, output_path, time_scale=time_scale,
         )
         res["mcr"] = mcr_path.name
         return res
 
-    def run_shop_job(self, save_path: Path, model_path: Path, output_path: Path | None = None):
-        return self._run_worker_job({"type": "run_shop", "save": str(save_path.resolve())}, model_path, output_path)
+    def run_shop_job(self, save_path: Path, model_path: Path,
+                     output_path: Path | None = None, time_scale: float | None = None):
+        return self._run_interactive_job(
+            {"type": "run_shop", "save": str(save_path.resolve())},
+            model_path, output_path, time_scale=time_scale,
+        )
+
+    def start_batch(self, report_path: Path, model_path: Path, output_path: Path,
+                    max_workers: int, time_scale: float) -> dict:
+        self.last_activity = time.monotonic()
+        key = str(output_path.resolve())
+        with self.batch_lock:
+            existing = self.batch_jobs.get(key)
+            if existing and existing.running:
+                return existing.status_dict()
+            job = BatchTurnJob(self, report_path, model_path, output_path, max_workers, time_scale)
+            self.batch_jobs[key] = job
+            threading.Thread(target=job.run, daemon=True).start()
+            return job.status_dict()
+
+    def prioritize_batch(self, output_path: Path, floor: int, combat: int, turn: int = 0) -> bool:
+        key = str(output_path.resolve())
+        with self.batch_lock:
+            job = self.batch_jobs.get(key)
+        if not job:
+            return False
+        job.prioritize(floor, combat, turn)
+        return True
+
+    def get_batch_status(self, output_path: Path) -> dict | None:
+        key = str(output_path.resolve())
+        with self.batch_lock:
+            job = self.batch_jobs.get(key)
+        return job.status_dict() if job else None
 
     def shutdown(self):
-        with self.lock:
-            self._stop_worker()
-            try:
-                self.listen_sock.close()
-            except OSError:
-                pass
+        with self.pool_cv:
+            slots_copy = list(self.all_slots)
+            self.all_slots.clear()
+            self.free_slots.clear()
+        for sl in slots_copy:
+            sl.close()
 
 
 def serve(args):
@@ -410,11 +854,12 @@ def serve(args):
             try:
                 req = json.loads(raw.decode("utf-8"))
                 cmd = req.get("cmd", "run")
+                ts = req.get("timeScale")
                 if cmd == "ping":
-                    resp = {"ok": True, "pid": os.getpid()}
+                    resp = {"ok": True, "pid": os.getpid(), "workers": len(daemon.all_slots)}
                 elif cmd == "warmup":
                     mp = Path(req["model"]) if req.get("model") else None
-                    threading.Thread(target=daemon.warmup, args=(mp,), daemon=True).start()
+                    threading.Thread(target=daemon.warmup, args=(mp, ts), daemon=True).start()
                     resp = {"ok": True, "warming": True}
                 elif cmd == "shutdown":
                     resp = {"ok": True}
@@ -424,8 +869,29 @@ def serve(args):
                         Path(req["save"]),
                         Path(req["model"]),
                         Path(req["output"]) if req.get("output") else None,
+                        time_scale=ts,
                     )
                     resp = {"ok": True, "result": res}
+                elif cmd == "batch_start":
+                    st = daemon.start_batch(
+                        Path(req["report"]),
+                        Path(req["model"]),
+                        Path(req["output"]),
+                        max_workers=int(req.get("maxWorkers", 2)),
+                        time_scale=float(ts or daemon.default_time_scale),
+                    )
+                    resp = {"ok": True, "status": st}
+                elif cmd == "batch_prioritize":
+                    ok = daemon.prioritize_batch(
+                        Path(req["output"]),
+                        int(req["floor"]),
+                        int(req["combat"]),
+                        int(req.get("turn", 0)),
+                    )
+                    resp = {"ok": True, "prioritized": ok}
+                elif cmd == "batch_status":
+                    st = daemon.get_batch_status(Path(req["output"]))
+                    resp = {"ok": True, "status": st}
                 else:
                     res = daemon.run_job(
                         Path(req["mcr"]),
@@ -433,6 +899,7 @@ def serve(args):
                         Path(req["output"]) if req.get("output") else None,
                         from_turn=int(req.get("fromTurn", 1)),
                         max_turns=int(req.get("maxTurns", 0)),
+                        time_scale=ts,
                     )
                     resp = {"ok": True, "result": res}
             except Exception as exc:
@@ -462,20 +929,21 @@ def serve(args):
         try:
             while True:
                 if parent_handle:
-                    # Blocks up to 500ms, wakes up IMMEDIATELY (0ms latency) the instant parent game exits.
                     res = ctypes.windll.kernel32.WaitForSingleObject(parent_handle, 500)
-                    if res != 0x00000102:  # not WAIT_TIMEOUT -> parent exited
-                        daemon._stop_worker()
+                    if res != 0x00000102:
+                        daemon.shutdown()
                         server.shutdown()
                         return
                 else:
                     time.sleep(0.5)
                     if args.parent_pid > 0 and not pid_alive(args.parent_pid):
-                        daemon._stop_worker()
+                        daemon.shutdown()
                         server.shutdown()
                         return
-                if time.monotonic() - daemon.last_activity > args.idle_timeout:
-                    daemon._stop_worker()
+                with daemon.batch_lock:
+                    batch_busy = any(j.running for j in daemon.batch_jobs.values())
+                if not batch_busy and time.monotonic() - daemon.last_activity > args.idle_timeout:
+                    daemon.shutdown()
                     server.shutdown()
                     return
         finally:

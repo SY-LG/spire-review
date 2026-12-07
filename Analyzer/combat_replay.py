@@ -89,6 +89,10 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("mcr", nargs="?", type=Path, help="Path to native combat .mcr file")
     parser.add_argument("--shop-save", type=Path, help="Path to archived shop SerializableRun .run.json")
+    parser.add_argument("--batch-report", type=Path, help="Start/watch unified-pool batch turn analysis for a report JSON")
+    parser.add_argument("--batch-prioritize", type=str, help="Prioritize floor:combat[:turn] in active batch job")
+    parser.add_argument("--workers", type=int, default=2, help="Max parallel workers for batch turn analysis (1-6)")
+    parser.add_argument("--time-scale", type=float, default=0.0, help="Headless engine time_scale override")
     parser.add_argument("--warmup", action="store_true", help="Start daemon and warm up headless worker + model asynchronously")
     parser.add_argument("--model", type=Path, help="Path to character .pt checkpoint")
     parser.add_argument("--game", default=Path(r"D:\Programs\Steam\steamapps\common\Slay the Spire 2"), type=Path)
@@ -101,10 +105,65 @@ def main():
     args = parser.parse_args()
 
     port = ensure_daemon(args.game, args.dotnet, args.parent_pid, args.idle_timeout)
+    ts = args.time_scale if args.time_scale and args.time_scale > 0 else None
+
+    if args.batch_prioritize:
+        if not args.output:
+            parser.error("--output is required with --batch-prioritize")
+        parts = [int(x) for x in args.batch_prioritize.split(":")]
+        fl, cb = parts[0], parts[1]
+        tn = parts[2] if len(parts) >= 3 else 0
+        resp = _send_request(port, {
+            "cmd": "batch_prioritize",
+            "output": str(args.output.resolve()),
+            "floor": fl,
+            "combat": cb,
+            "turn": tn,
+        }, timeout=10.0)
+        if not resp.get("ok"):
+            sys.exit(resp.get("error", "Prioritize failed"))
+        print(json.dumps(resp))
+        return
+
+    if args.batch_report:
+        if not args.model or not args.output:
+            parser.error("--model and --output are required with --batch-report")
+        resp = _send_request(port, {
+            "cmd": "batch_start",
+            "report": str(args.batch_report.resolve()),
+            "model": str(args.model.resolve()),
+            "output": str(args.output.resolve()),
+            "maxWorkers": max(1, min(6, int(args.workers))),
+            "timeScale": ts,
+        }, timeout=15.0)
+        if not resp.get("ok"):
+            sys.exit(resp.get("error", "Batch start failed"))
+        last_line = ""
+        while True:
+            st_resp = _send_request(port, {
+                "cmd": "batch_status",
+                "output": str(args.output.resolve()),
+            }, timeout=10.0)
+            st = st_resp.get("status") if st_resp.get("ok") else None
+            if not st:
+                break
+            line = f"PROGRESS {st['done']}/{max(1, st['total'])} {st['floor']} {st['turn']} {st['diffs']} {st['eta']} {st['stage']}"
+            if line != last_line:
+                print(line, file=sys.stderr, flush=True)
+                last_line = line
+            if not st.get("running"):
+                if st.get("error"):
+                    sys.exit(st["error"])
+                break
+            time.sleep(0.6)
+        print(json.dumps({"status": "completed", "output": str(args.output.resolve())}))
+        return
+
     if args.warmup:
         resp = _send_request(port, {
             "cmd": "warmup",
             "model": str(args.model.resolve()) if args.model else None,
+            "timeScale": ts,
         }, timeout=10.0)
         if not resp.get("ok"):
             sys.exit(resp.get("error", "Warmup failed"))
@@ -120,6 +179,7 @@ def main():
             "save": str(args.shop_save.resolve()),
             "model": str(args.model.resolve()),
             "output": str(args.output.resolve()) if args.output else None,
+            "timeScale": ts,
         })
         if not resp.get("ok"):
             sys.exit(resp.get("error", "Warm shop replay failed"))
@@ -134,8 +194,9 @@ def main():
         "mcr": str(args.mcr.resolve()),
         "model": str(args.model.resolve()),
         "output": str(args.output.resolve()) if args.output else None,
-        "fromTurn": max(1, int(args.from_turn)),
+        "fromTurn": max(0, int(args.from_turn)),
         "maxTurns": max(0, int(args.max_turns)),
+        "timeScale": ts,
     })
     if not resp.get("ok"):
         sys.exit(resp.get("error", "Warm combat replay failed"))
