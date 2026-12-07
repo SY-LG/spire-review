@@ -235,7 +235,7 @@ internal sealed class HistoryReader(Node screen, NButton button, string journal,
         int hiddenTrivial = 0;
         for (int idx = 0; idx < rawSteps.Length; idx++)
         {
-            if (!showTrivialSteps && IsTrivialOutOfCombatStep(rawSteps[idx], rawPhases[idx]))
+            if (!showTrivialSteps && IsTrivialOutOfCombatStep(rawSteps, idx, rawPhases[idx]))
                 hiddenTrivial++;
             else
                 keptIndices.Add(idx);
@@ -243,19 +243,20 @@ internal sealed class HistoryReader(Node screen, NButton button, string journal,
         if (keptIndices.Count == 0)
             keptIndices.AddRange(Enumerable.Range(0, rawSteps.Length));
 
-        var steps = keptIndices.Select(idx => rawSteps[idx]).ToArray();
-        var phases = keptIndices.Select(idx => rawPhases[idx]).ToArray();
+        var rawIdxOf = keptIndices.ToArray();
+        var steps = rawIdxOf.Select(idx => rawSteps[idx]).ToArray();
+        var phases = rawIdxOf.Select(idx => rawPhases[idx]).ToArray();
 
         // Top summary strip: split combat vs macro stats
         int combatAgrees = 0, combatDiffs = 0, macroAgrees = 0, macroDiffs = 0;
         for (int idx = 0; idx < steps.Length; idx++)
         {
             bool isCombat = IsCombatStep(steps[idx], phases[idx]);
-            if (IsAgreement(steps[idx]))
+            if (IsAgreement(rawSteps, rawIdxOf[idx]))
             {
                 if (isCombat) combatAgrees++; else macroAgrees++;
             }
-            else if (IsDisagreement(steps[idx]))
+            else if (IsDisagreement(rawSteps, rawIdxOf[idx]))
             {
                 if (isCombat) combatDiffs++; else macroDiffs++;
             }
@@ -363,7 +364,7 @@ internal sealed class HistoryReader(Node screen, NButton button, string journal,
         foreach (var key in floorKeys)
             floors.AddItem(key.Length == 0 ? ReviewI18n.T("楼层未知", "Unknown") : ReviewI18n.T($"第 {key} 层", $"Floor {key}"));
 
-        int[] allDiffIndexes = Enumerable.Range(0, steps.Length).Where(i => IsDisagreement(steps[i])).ToArray();
+        int[] allDiffIndexes = Enumerable.Range(0, steps.Length).Where(i => IsDisagreement(rawSteps, rawIdxOf[i])).ToArray();
         int[] combatDiffIndexes = allDiffIndexes.Where(i => IsCombatStep(steps[i], phases[i])).ToArray();
         int[] macroDiffIndexes = allDiffIndexes.Where(i => !IsCombatStep(steps[i], phases[i])).ToArray();
         int[] CurrentDiffIndexes() => diffScope switch { 1 => combatDiffIndexes, 2 => macroDiffIndexes, _ => allDiffIndexes };
@@ -405,7 +406,7 @@ internal sealed class HistoryReader(Node screen, NButton button, string journal,
                     var turn = Get(e, "turn").ToString();
                     var battle = Get(e, "combat").ToString();
                     string location = phases[j] == ReviewI18n.T("战斗过程", "Combat") && turn.Length > 0 ? $" · 战{battle} 回合{turn}" : "";
-                    string mark = !IsDisagreement(e) ? ""
+                    string mark = !IsDisagreement(rawSteps, rawIdxOf[j]) ? ""
                         : IsCombatStep(e, phases[j]) ? ReviewI18n.T(" [局内分歧]", " [Combat Diff]")
                         : ReviewI18n.T(" [局外分歧]", " [Macro Diff]");
                     picker.AddItem($"#{j + 1} {Kind(e)}{location}{mark}", j);
@@ -437,7 +438,7 @@ internal sealed class HistoryReader(Node screen, NButton button, string journal,
             mapButton.Disabled = nodes.ValueKind != JsonValueKind.Array || nodes.GetArrayLength() == 0;
             mapButton.Text = mapButton.Disabled ? "无地图快照" : "查看当时地图";
 
-            RenderStepDetail(steps, i, leftCol, rightCol);
+            RenderStepDetail(rawSteps, rawIdxOf[i], leftCol, rightCol);
         }
 
         diffFilter.ItemSelected += idx =>
@@ -483,7 +484,13 @@ internal sealed class HistoryReader(Node screen, NButton button, string journal,
                 ActionText(step, Get(step, "recommendedRow")));
         };
 
-        focusFloor = FloorTrend.Add(trendHolder, FloorTrend.Read(steps, finalFloor), outcome, Select);
+        focusFloor = FloorTrend.Add(trendHolder, FloorTrend.Read(rawSteps, finalFloor), outcome, rawIdx =>
+        {
+            if ((uint)rawIdx >= rawSteps.Length) return;
+            string targetFloor = Get(rawSteps[rawIdx], "floor").ToString();
+            int visibleIdx = Array.FindIndex(steps, s => Get(s, "floor").ToString() == targetFloor);
+            if (visibleIdx >= 0) Select(visibleIdx);
+        });
         floors.ItemSelected += f => Select(Array.FindIndex(steps, s => Get(s, "floor").ToString() == floorKeys[(int)f]));
         phase.ItemSelected += idx => Select(phase.GetItemId((int)idx));
         picker.ItemSelected += idx => Select(picker.GetItemId((int)idx));
@@ -831,9 +838,11 @@ internal sealed class HistoryReader(Node screen, NButton button, string journal,
 
         if (IsIdenticalCardChoice(s))
             rightHead.AddChild(ReviewTheme.MakePill(ReviewI18n.T("等价牌一致", "Equivalent Card"), ReviewTheme.AgreeGreen, 12));
-        else if (IsAgreement(s))
+        else if (IsRewardOrderEquivalent(allSteps, stepIndex))
+            rightHead.AddChild(ReviewTheme.MakePill(ReviewI18n.T("奖励顺序等价", "Reward Order Equivalent"), ReviewTheme.AgreeGreen, 12));
+        else if (IsAgreement(allSteps, stepIndex))
             rightHead.AddChild(ReviewTheme.MakePill(ReviewI18n.T("与模型一致", "Agreed"), ReviewTheme.AgreeGreen, 12));
-        else if (IsDisagreement(s))
+        else if (IsDisagreement(allSteps, stepIndex))
         {
             rightHead.AddChild(ReviewTheme.MakePill(ReviewI18n.T("存在分歧", "Diff"), ReviewTheme.DisagreeRed, 12));
             int later = FindPlayedLaterInTurn(allSteps, stepIndex);

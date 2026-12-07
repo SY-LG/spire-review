@@ -352,14 +352,67 @@ internal static class StepFormatter
         return -1;
     }
 
+    internal static bool IsRewardOrderEquivalent(JsonElement[] steps, int index)
+    {
+        var s = steps[index];
+        if (Get(s, "kind").ToString() != "Reward" || Get(s, "status").ToString() != "analyzed" ||
+            Get(s, "agreesWithFirst").ValueKind != JsonValueKind.False)
+            return false;
+        var actual = Get(s, "actual");
+        var actualRows = Items(Get(actual, "rows"));
+        if (Get(actual, "status").ToString() != "confirmed" || actualRows.Length != 1) return false;
+        var rows = Items(Get(s, "rows"));
+        if (!actualRows[0].TryGetInt32(out int aIdx) || !Get(s, "recommendedRow").TryGetInt32(out int rIdx)) return false;
+        if ((uint)aIdx >= rows.Length || (uint)rIdx >= rows.Length) return false;
+        var aRow = rows[aIdx];
+        var rRow = rows[rIdx];
+        // Both player and model are claiming a reward item (verb 11/12, kind Reward), NOT clicking Proceed (13) or DiscardPotion (5).
+        string aVerb = Get(aRow, "verb").ToString();
+        string rVerb = Get(rRow, "verb").ToString();
+        if (aVerb is not ("11" or "12") || rVerb is not ("11" or "12")) return false;
+        if (Get(aRow, "kind").ToString() != "Reward" || Get(rRow, "kind").ToString() != "Reward") return false;
+
+        string recLabel = Get(rRow, "label").ToString();
+        if (string.IsNullOrEmpty(recLabel)) return false;
+
+        // Verify the player also claimed the model's preferred reward in a subsequent Reward step on the same floor/segment.
+        string seg = Get(s, "segment").ToString();
+        string fl = Get(s, "floor").ToString();
+        for (int j = index + 1; j < steps.Length; j++)
+        {
+            var nj = steps[j];
+            if (Get(nj, "segment").ToString() != seg || Get(nj, "floor").ToString() != fl)
+                break;
+            string njKind = Get(nj, "kind").ToString();
+            if (njKind == "Map") break;
+            if (njKind != "Reward") continue;
+            var na = Get(nj, "actual");
+            var naRows = Items(Get(na, "rows"));
+            if (Get(na, "status").ToString() != "confirmed" || naRows.Length != 1 || !naRows[0].TryGetInt32(out int ni))
+                continue;
+            var nrows = Items(Get(nj, "rows"));
+            if ((uint)ni >= nrows.Length) continue;
+            var nr = nrows[ni];
+            if (Get(nr, "verb").ToString() is "11" or "12" && Get(nr, "label").ToString() == recLabel)
+                return true;
+        }
+        return false;
+    }
+
     internal static bool IsDisagreement(JsonElement s) =>
         Get(s, "status").ToString() == "analyzed" &&
         Get(s, "agreesWithFirst").ValueKind == JsonValueKind.False &&
         !IsIdenticalCardChoice(s);
 
+    internal static bool IsDisagreement(JsonElement[] steps, int index) =>
+        IsDisagreement(steps[index]) && !IsRewardOrderEquivalent(steps, index);
+
     internal static bool IsAgreement(JsonElement s) =>
         Get(s, "status").ToString() == "analyzed" &&
         (Get(s, "agreesWithFirst").ValueKind == JsonValueKind.True || IsIdenticalCardChoice(s));
+
+    internal static bool IsAgreement(JsonElement[] steps, int index) =>
+        IsAgreement(steps[index]) || IsRewardOrderEquivalent(steps, index);
 
     internal static bool IsCombatStep(JsonElement s, string phase) =>
         Get(s, "kind").ToString() == "Combat" || phase == T("战斗过程", "Combat");
@@ -377,11 +430,12 @@ internal static class StepFormatter
         return FindRelic(label) != null;
     }
 
-    internal static bool IsTrivialOutOfCombatStep(JsonElement s, string phase)
+    internal static bool IsTrivialOutOfCombatStep(JsonElement[] rawSteps, int index, string phase)
     {
-        // Never hide combat steps, disagreements, or recorded gaps
+        var s = rawSteps[index];
+        // Never hide combat steps, real disagreements, or recorded gaps
         if (IsCombatStep(s, phase)) return false;
-        if (IsDisagreement(s)) return false;
+        if (IsDisagreement(rawSteps, index)) return false;
         if (Get(s, "step").ValueKind != JsonValueKind.Number) return false;
 
         var rows = Items(Get(s, "rows"));
@@ -393,21 +447,21 @@ internal static class StepFormatter
         string chosenVerb = chosenRow.ValueKind == JsonValueKind.Object ? Get(chosenRow, "verb").ToString() : "";
         string chosenLabel = chosenRow.ValueKind == JsonValueKind.Object ? Get(chosenRow, "label").ToString() : "";
 
-        // Single-option forced action (e.g., lone Proceed / Open Chest / single confirmation)
+        // Single-option forced action (e.g., lone Proceed / Open Chest / single-path Map)
         if (rows.Length == 1)
             return true;
 
         string kind = Get(s, "kind").ToString();
         if (kind == "Reward")
         {
-            // Routine gold claim agreed by both player and model
-            if (chosenVerb == "12" && chosenLabel == "GoldReward")
+            // Routine gold claim or opening card-reward screen (actual card pick happens in CardReward step)
+            if (chosenVerb is "11" or "12" && chosenLabel is "GoldReward" or "CardReward" or "SpecialCardReward")
                 return true;
             // Routine Proceed after rewards when no unclaimed relic remains (keep if a relic was skipped!)
             if (chosenVerb == "13")
             {
                 bool hasUnclaimedRelic = rows.Any(r =>
-                    Get(r, "verb").ToString() == "12" &&
+                    Get(r, "verb").ToString() is "11" or "12" &&
                     IsRelicRewardLabel(Get(r, "label").ToString()));
                 if (!hasUnclaimedRelic)
                     return true;
