@@ -104,7 +104,7 @@ internal static class CombatReplayView
     }
 
     internal static void Open(Node host, Theme theme, string journalPath, string runId, string character,
-        int floor, int combatIndex, string mcrPath, JsonElement[] playerCombatSteps, int focusTurn = 1)
+        int floor, int combatIndex, string mcrPath, JsonElement[] playerCombatSteps, int focusTurn = 1, int initialFromTurn = 1)
     {
         var (_, body, _) = ReviewTheme.CreateOverlay(
             host,
@@ -185,7 +185,7 @@ internal static class CombatReplayView
         if (fullBtn != null) fullBtn.Pressed += () => LoadMode(1);
         if (midBtn != null) midBtn.Pressed += () => LoadMode(focusTurn);
 
-        LoadMode(1);
+        LoadMode(initialFromTurn > 1 && initialFromTurn == focusTurn ? focusTurn : 1);
     }
 
     private static async void RunAsync(VBoxContainer body, Label statusLbl, string mcrPath, string character,

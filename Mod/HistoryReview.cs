@@ -505,8 +505,8 @@ internal sealed class HistoryReader(Node screen, NButton button, string journal,
             previous.Disabled = turnListIdx == 0;
             next.Disabled = turnListIdx + 1 == currentFloorTurns.Count;
 
-            // Left column: show opening public state of this turn
-            RenderStepDetail(rawSteps, info.FirstRawIdx, leftCol, rightCol);
+            // Left column: show opening public state of this turn (without single-step hand highlight)
+            RenderStepDetail(rawSteps, info.FirstRawIdx, leftCol, rightCol, highlightHandChoices: false);
             // Replace right column with Turn-level comparison & priority controls
             ClearChildren(rightCol);
 
@@ -779,10 +779,14 @@ internal sealed class HistoryReader(Node screen, NButton button, string journal,
         replayButton.Pressed += () =>
         {
             if (current < 0) return;
-            var cur = steps[current];
+            var cur = byTurnMode && (uint)currentTurnIdx < currentFloorTurns.Count
+                ? rawSteps[currentFloorTurns[currentTurnIdx].FirstRawIdx]
+                : steps[current];
             int fl = Get(cur, "floor").ValueKind == JsonValueKind.Number ? Get(cur, "floor").GetInt32() : 0;
             int cb = Get(cur, "combat").ValueKind == JsonValueKind.Number ? Get(cur, "combat").GetInt32() : 0;
-            int focusTurn = Get(cur, "turn").ValueKind == JsonValueKind.Number ? Get(cur, "turn").GetInt32() : 1;
+            int focusTurn = byTurnMode && (uint)currentTurnIdx < currentFloorTurns.Count
+                ? currentFloorTurns[currentTurnIdx].Turn
+                : (Get(cur, "turn").ValueKind == JsonValueKind.Number ? Get(cur, "turn").GetInt32() : 1);
             string? mcr = Recorder.FindArchivedReplay(journal, id, fl, cb);
             if (mcr == null) return;
             var combatSteps = rawSteps.Where(st =>
@@ -790,7 +794,7 @@ internal sealed class HistoryReader(Node screen, NButton button, string journal,
                 Get(st, "floor").ToString() == Get(cur, "floor").ToString() &&
                 Get(st, "combat").ToString() == Get(cur, "combat").ToString() &&
                 Get(st, "kind").ToString() is "Combat" or "CardSelect").ToArray();
-            CombatReplayView.Open(screen, theme!, journal, id, character, fl, cb, mcr, combatSteps, focusTurn);
+            CombatReplayView.Open(screen, theme!, journal, id, character, fl, cb, mcr, combatSteps, focusTurn, initialFromTurn: focusTurn);
         };
 
         mapButton.Pressed += () =>
@@ -859,13 +863,24 @@ internal sealed class HistoryReader(Node screen, NButton button, string journal,
                 Get(st, "floor").ToString() == fl.ToString() &&
                 Get(st, "combat").ToString() == cb.ToString() &&
                 Get(st, "turn").ToString() == tn.ToString());
-            if (targetIdx >= 0) Select(targetIdx);
+            if (targetIdx < 0)
+                targetIdx = Array.FindIndex(steps, st => Get(st, "floor").ToString() == fl.ToString());
+            if (targetIdx < 0) return;
+            Select(targetIdx);
+            int byTurnItemIdx = phase.GetItemIndex(ByTurnPhaseId);
+            if (byTurnItemIdx >= 0)
+            {
+                phase.Select(byTurnItemIdx);
+                EnterByTurnPhase(fl.ToString());
+                int matchIdx = currentFloorTurns.FindIndex(t => t.Floor == fl && t.Combat == cb && t.Turn == tn);
+                if (matchIdx >= 0) RenderByTurn(matchIdx);
+            }
         };
 
         Select(0);
     }
 
-    private void RenderStepDetail(JsonElement[] allSteps, int stepIndex, VBoxContainer leftCol, VBoxContainer rightCol)
+    private void RenderStepDetail(JsonElement[] allSteps, int stepIndex, VBoxContainer leftCol, VBoxContainer rightCol, bool highlightHandChoices = true)
     {
         var s = allSteps[stepIndex];
         ClearChildren(leftCol);
@@ -1121,8 +1136,8 @@ internal sealed class HistoryReader(Node screen, NButton button, string journal,
             for (int idx = 0; idx < hand.Length; idx++)
             {
                 string inst = Get(hand[idx], "instance").ToString();
-                bool isMine = inst.Length > 0 && playedInsts.Contains(inst);
-                bool isRec = inst.Length > 0 && inst == recInst;
+                bool isMine = highlightHandChoices && inst.Length > 0 && playedInsts.Contains(inst);
+                bool isRec = highlightHandChoices && inst.Length > 0 && inst == recInst;
                 Color accent = isMine && isRec ? ReviewTheme.AgreeGreen
                     : isMine ? ReviewTheme.PlayerBlue
                     : isRec ? ReviewTheme.ModelPurple
