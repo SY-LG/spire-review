@@ -469,7 +469,13 @@ internal static class StepFormatter
     internal static bool IsTrivialOutOfCombatStep(JsonElement[] rawSteps, int index, string phase)
     {
         var s = rawSteps[index];
-        // Never hide combat steps, real disagreements, or recorded gaps
+        // Harmless animation-transition gap on forced OpenChest click -> hide as trivial by default
+        if (Get(s, "kind").ToString() == "decision_gap" &&
+            Get(s, "data", "input").ToString() == "OpenChest" &&
+            Get(s, "data", "reason").ToString() == "busy")
+            return true;
+
+        // Never hide combat steps, real disagreements, or other recorded gaps
         if (IsCombatStep(s, phase)) return false;
         if (IsDisagreement(rawSteps, index)) return false;
         if (Get(s, "step").ValueKind != JsonValueKind.Number) return false;

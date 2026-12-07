@@ -1209,9 +1209,12 @@ internal sealed class HistoryReader(Node screen, NButton button, string journal,
 
         if (Get(s, "step").ValueKind != JsonValueKind.Number)
         {
-            rightHead.AddChild(ReviewTheme.MakePill("记录缺口", ReviewTheme.DisagreeRed, 12));
-            string reason = Get(s, "data", "reason").ToString() + Get(s, "reason").ToString();
-            rightCol.AddChild(ReviewTheme.MakeLabel(reason.Length > 0 ? reason : "该处存在采集或存档断层。", 14, ReviewTheme.Muted, wrap: true));
+            rightHead.AddChild(ReviewTheme.MakePill(ReviewI18n.T("记录缺口", "Gap"), ReviewTheme.DisagreeRed, 12));
+            string rawReason = Get(s, "data", "reason").ToString() + Get(s, "reason").ToString();
+            string reason = rawReason == "busy"
+                ? ReviewI18n.T("界面动画过渡期间触发操作（busy），通常不影响后续决策分析。", "Input occurred during UI transition animation (busy); subsequent decisions are unaffected.")
+                : rawReason.Length > 0 ? rawReason : ReviewI18n.T("该处存在采集或存档断层。", "A capture or save discontinuity occurred here.");
+            rightCol.AddChild(ReviewTheme.MakeLabel(reason, 14, ReviewTheme.Muted, wrap: true));
             return;
         }
 
