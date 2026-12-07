@@ -214,6 +214,10 @@ internal static class ReviewTheme
             titleBox.AddChild(subLabel);
         }
 
+        var headerActions = new HBoxContainer { Name = "HeaderActions" };
+        headerActions.AddThemeConstantOverride("separation", 8);
+        headerRow.AddChild(headerActions);
+
         var closeBtn = new Button { Text = ReviewI18n.T("✕ 关闭", "✕ Close"), CustomMinimumSize = new Vector2(88, 32) };
         closeBtn.Pressed += Close;
         headerRow.AddChild(closeBtn);

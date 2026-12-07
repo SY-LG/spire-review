@@ -361,24 +361,54 @@ internal sealed class HistoryReader(Node screen, NButton button, string journal,
         }
 
         Action<int, int, int>? jumpToTurnHandler = null;
-        if (!string.IsNullOrEmpty(cachedReportPath) && File.Exists(cachedReportPath))
+        if (overlay != null && GodotObject.IsInstanceValid(overlay) &&
+            overlay.FindChild("HeaderActions", true, false) is HBoxContainer headerActions)
         {
-            var cachedTurnSummary = TurnDiffView.TryReadSummary(journal, id);
-            var turnDiffBtn = ReviewTheme.MakeAccentButton(
-                cachedTurnSummary is { } ts
-                    ? ReviewI18n.T($"回合分歧 {ts.Diffs}/{ts.Total}", $"Turn Diff {ts.Diffs}/{ts.Total}")
-                    : ReviewI18n.T("深度回合分析", "Turn Diffs"),
-                ReviewTheme.ModelPurple);
-            turnDiffBtn.AddThemeFontSizeOverride("font_size", 12);
-            turnDiffBtn.Pressed += () => TurnDiffView.Open(
-                screen, theme!, journal, cachedReportPath!, id, character,
-                (fl, cb, tn) => jumpToTurnHandler?.Invoke(fl, cb, tn),
-                onFinished: () => Callable.From(() =>
+            ClearChildren(headerActions);
+            if (!string.IsNullOrEmpty(cachedReportPath) && File.Exists(cachedReportPath))
+            {
+                var turnDiffBtn = ReviewTheme.MakeAccentButton(ReviewI18n.T("★ 深度回合分析", "★ Turn Diffs"), ReviewTheme.ModelPurple);
+                turnDiffBtn.CustomMinimumSize = new Vector2(156, 32);
+
+                void RefreshTurnDiffBtn()
                 {
-                    if (overlay != null && GodotObject.IsInstanceValid(overlay) && cachedReport is { } r)
-                        RenderReport(r);
-                }).CallDeferred());
-            summaryRow.AddChild(turnDiffBtn);
+                    if (!GodotObject.IsInstanceValid(turnDiffBtn)) return;
+                    var summary = TurnDiffView.TryReadSummary(journal, id);
+                    if (summary is { } ts)
+                    {
+                        turnDiffBtn.Text = ReviewI18n.T($"★ 回合分歧 {ts.Diffs}/{ts.Total}", $"★ Turn Diff {ts.Diffs}/{ts.Total}");
+                        return;
+                    }
+                    var live = TurnDiffView.GetLiveState(journal, id);
+                    if (live.Running)
+                        turnDiffBtn.Text = ReviewI18n.T($"深度分析中 {live.Percent:F0}%", $"Analyzing {live.Percent:F0}%");
+                    else if (live.Error != null)
+                        turnDiffBtn.Text = ReviewI18n.T("深度分析失败（重试）", "Analysis Failed");
+                    else
+                        turnDiffBtn.Text = ReviewI18n.T("★ 深度回合分析", "★ Turn Diffs");
+                }
+
+                TurnDiffView.Subscribe(journal, id, RefreshTurnDiffBtn);
+                RefreshTurnDiffBtn();
+
+                turnDiffBtn.Pressed += () =>
+                {
+                    var summary = TurnDiffView.TryReadSummary(journal, id);
+                    var live = TurnDiffView.GetLiveState(journal, id);
+                    if (summary == null && !live.Running && live.Error == null)
+                    {
+                        // First click: start in background without blocking normal review
+                        TurnDiffView.StartBackground(journal, cachedReportPath!, id, character, RefreshTurnDiffBtn);
+                        return;
+                    }
+                    // Running, completed, or failed: open detail overlay (can be hidden anytime)
+                    TurnDiffView.Open(
+                        screen, theme!, journal, cachedReportPath!, id, character,
+                        (fl, cb, tn) => jumpToTurnHandler?.Invoke(fl, cb, tn),
+                        RefreshTurnDiffBtn);
+                };
+                headerActions.AddChild(turnDiffBtn);
+            }
         }
 
         var modelLbl = ReviewTheme.MakeLabel(modelFile, 12, ReviewTheme.Subtle);

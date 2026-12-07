@@ -9,7 +9,18 @@ namespace SpireReview;
 
 internal static class TurnDiffView
 {
-    private static readonly Dictionary<string, Task<JsonElement>> activeJobs = new();
+    private sealed class JobState
+    {
+        public Task<JsonElement> Task { get; set; } = null!;
+        public double Percent { get; set; }
+        public string Message { get; set; } = "";
+        public string? Error { get; set; }
+        public bool Done { get; set; }
+        public JsonElement? Result { get; set; }
+        public List<Action> Listeners { get; } = new();
+    }
+
+    private static readonly Dictionary<string, JobState> jobs = new();
 
     internal static string CachePath(string journalPath, string runId) =>
         Path.Combine(Path.GetDirectoryName(journalPath)!, "reports", $"turns-{runId}.json");
@@ -33,10 +44,86 @@ internal static class TurnDiffView
         }
     }
 
+    internal static (bool Running, double Percent, string Message, string? Error) GetLiveState(string journalPath, string runId)
+    {
+        string cachePath = CachePath(journalPath, runId);
+        if (jobs.TryGetValue(cachePath, out var st))
+            return (!st.Done, st.Percent, st.Message, st.Error);
+        return (false, 0, "", null);
+    }
+
+    internal static void Subscribe(string journalPath, string runId, Action onChanged)
+    {
+        string cachePath = CachePath(journalPath, runId);
+        if (jobs.TryGetValue(cachePath, out var st) && !st.Listeners.Contains(onChanged))
+            st.Listeners.Add(onChanged);
+    }
+
+    internal static void StartBackground(string journalPath, string reportPath, string runId, string character, Action onStateChanged)
+    {
+        string cachePath = CachePath(journalPath, runId);
+        int workers = Math.Clamp(ReviewConfig.Current.DeepReplayWorkers, 1, 6);
+
+        if (jobs.TryGetValue(cachePath, out var existing) && !existing.Done)
+        {
+            if (!existing.Listeners.Contains(onStateChanged))
+                existing.Listeners.Add(onStateChanged);
+            onStateChanged();
+            return;
+        }
+
+        var state = new JobState
+        {
+            Percent = 1,
+            Message = T($"正在后台启动 {workers} 个无头引擎...", $"Starting {workers} headless workers...")
+        };
+        state.Listeners.Add(onStateChanged);
+
+        void NotifyAll()
+        {
+            Callable.From(() =>
+            {
+                foreach (var cb in state.Listeners.ToArray())
+                {
+                    try { cb(); } catch { }
+                }
+            }).CallDeferred();
+        }
+
+        state.Task = Task.Run(() =>
+        {
+            try
+            {
+                var res = ExecuteBatch(reportPath, character, cachePath, workers, (pct, msg) =>
+                {
+                    state.Percent = pct;
+                    state.Message = msg;
+                    NotifyAll();
+                });
+                state.Percent = 100;
+                state.Result = res;
+                state.Done = true;
+                NotifyAll();
+                return res;
+            }
+            catch (Exception ex)
+            {
+                state.Error = ex.Message;
+                state.Done = true;
+                NotifyAll();
+                throw;
+            }
+        });
+        jobs[cachePath] = state;
+        onStateChanged();
+    }
+
     internal static void Open(Node host, Theme theme, string journalPath, string reportPath, string runId, string character,
-        Action<int, int, int> jumpToTurn, Action? onFinished = null)
+        Action<int, int, int> jumpToTurn, Action onStateChanged)
     {
         int workers = Math.Clamp(ReviewConfig.Current.DeepReplayWorkers, 1, 6);
+        string cachePath = CachePath(journalPath, runId);
+
         var (_, body, close) = ReviewTheme.CreateOverlay(
             host,
             T("整局深度回合分歧分析", "Full-Run Turn-Level Diff Analysis"),
@@ -46,7 +133,6 @@ internal static class TurnDiffView
             theme,
             layerOrder: 106);
 
-        string cachePath = CachePath(journalPath, runId);
         if (File.Exists(cachePath))
         {
             try
@@ -58,71 +144,75 @@ internal static class TurnDiffView
             catch { }
         }
 
+        // Ensure job is running (or retry if previous attempt failed)
+        if (!jobs.TryGetValue(cachePath, out var st) || (st.Done && st.Error != null))
+            StartBackground(journalPath, reportPath, runId, character, onStateChanged);
+
+        st = jobs[cachePath];
+
         var statusCard = ReviewTheme.MakeCard(padH: 20, padV: 24);
         var box = new VBoxContainer();
         box.AddThemeConstantOverride("separation", 12);
         statusCard.AddChild(box);
-        var statusLbl = ReviewTheme.MakeLabel(
-            T($"准备启动 {workers} 个后台无头引擎并发分析整局有分歧的战斗回合...",
-              $"Starting {workers} headless workers to analyze combat turns with step diffs..."),
-            15, ReviewTheme.Gold, wrap: true);
+        var statusLbl = ReviewTheme.MakeLabel(st.Message, 15, ReviewTheme.Gold, wrap: true);
         var bar = new ProgressBar
         {
             MinValue = 0,
             MaxValue = 100,
-            Value = 0,
+            Value = st.Percent,
             ShowPercentage = true,
             CustomMinimumSize = new Vector2(0, 24)
         };
+        var actionsRow = new HBoxContainer();
+        actionsRow.AddThemeConstantOverride("separation", 10);
+        var hideBtn = ReviewTheme.MakeAccentButton(T("后台运行（收起继续复盘）", "Run in Background (Hide)"), ReviewTheme.Aqua);
+        hideBtn.Pressed += close;
+        actionsRow.AddChild(hideBtn);
+
+        var retryBtn = ReviewTheme.MakeAccentButton(T("重新尝试", "Retry"), ReviewTheme.Gold);
+        retryBtn.Visible = false;
+        retryBtn.Pressed += () =>
+        {
+            close();
+            StartBackground(journalPath, reportPath, runId, character, onStateChanged);
+            Open(host, theme, journalPath, reportPath, runId, character, jumpToTurn, onStateChanged);
+        };
+        actionsRow.AddChild(retryBtn);
+
         box.AddChild(statusLbl);
         box.AddChild(bar);
+        box.AddChild(actionsRow);
         body.AddChild(statusCard);
 
-        RunAsync(body, statusLbl, bar, reportPath, character, cachePath, workers,
-            (fl, cb, tn) => { close(); jumpToTurn(fl, cb, tn); }, onFinished);
-    }
-
-    private static async void RunAsync(VBoxContainer body, Label statusLbl, ProgressBar bar,
-        string reportPath, string character, string cachePath, int workers,
-        Action<int, int, int> onJump, Action? onFinished)
-    {
-        void OnProgress(double pct, string msg)
+        void SyncView()
         {
-            Callable.From(() =>
-            {
-                if (GodotObject.IsInstanceValid(statusLbl)) statusLbl.Text = msg;
-                if (GodotObject.IsInstanceValid(bar)) bar.Value = Math.Clamp(pct, 0, 100);
-            }).CallDeferred();
-        }
-
-        if (!activeJobs.TryGetValue(cachePath, out var job))
-            activeJobs[cachePath] = job = Task.Run(() => ExecuteBatch(reportPath, character, cachePath, workers, OnProgress));
-
-        try
-        {
-            var data = await job;
-            onFinished?.Invoke();
             if (!GodotObject.IsInstanceValid(body)) return;
-            foreach (var child in body.GetChildren())
+            if (st.Done && st.Result is { } ready)
             {
-                body.RemoveChild(child);
-                child.QueueFree();
+                foreach (var child in body.GetChildren())
+                {
+                    body.RemoveChild(child);
+                    child.QueueFree();
+                }
+                RenderResults(body, ready, (fl, cb, tn) => { close(); jumpToTurn(fl, cb, tn); });
+                return;
             }
-            RenderResults(body, data, onJump);
-        }
-        catch (Exception ex)
-        {
-            if (GodotObject.IsInstanceValid(statusLbl))
+            if (st.Error != null)
             {
-                statusLbl.Text = T("深度回合分析失败 · ", "Turn diff analysis failed · ") + ex.Message;
-                statusLbl.AddThemeColorOverride("font_color", ReviewTheme.DisagreeRed);
+                if (GodotObject.IsInstanceValid(statusLbl))
+                {
+                    statusLbl.Text = T("深度回合分析失败 · ", "Turn diff analysis failed · ") + st.Error;
+                    statusLbl.AddThemeColorOverride("font_color", ReviewTheme.DisagreeRed);
+                }
+                if (GodotObject.IsInstanceValid(retryBtn)) retryBtn.Visible = true;
+                return;
             }
+            if (GodotObject.IsInstanceValid(statusLbl)) statusLbl.Text = st.Message;
+            if (GodotObject.IsInstanceValid(bar)) bar.Value = Math.Clamp(st.Percent, 0, 100);
         }
-        finally
-        {
-            if (activeJobs.TryGetValue(cachePath, out var pending) && ReferenceEquals(pending, job))
-                activeJobs.Remove(cachePath);
-        }
+
+        st.Listeners.Add(SyncView);
+        SyncView();
     }
 
     private static JsonElement ExecuteBatch(string reportPath, string character, string cachePath, int workers, Action<double, string> onProgress)

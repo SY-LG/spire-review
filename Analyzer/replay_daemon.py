@@ -141,17 +141,41 @@ def ensure_sandbox(game_dir: Path) -> Path:
             shutil.copytree(game_dir / name, game_copy / name)
 
     mods_dir = game_copy / "mods" / PROBE_NAME
-    if mods_dir.exists():
-        shutil.rmtree(mods_dir)
     mods_dir.mkdir(parents=True, exist_ok=True)
-    shutil.copy2(PROBE_DIR / "bin" / "Release" / "net9.0" / f"{PROBE_NAME}.dll", mods_dir)
-    shutil.copy2(PROBE_DIR / f"{PROBE_NAME}.json", mods_dir)
+    src_dll = PROBE_DIR / "bin" / "Release" / "net9.0" / f"{PROBE_NAME}.dll"
+    dst_dll = mods_dir / f"{PROBE_NAME}.dll"
+
+    def _same_file(a: Path, b: Path) -> bool:
+        if not a.is_file() or not b.is_file():
+            return False
+        sa, sb = a.stat(), b.stat()
+        return sa.st_size == sb.st_size and int(sa.st_mtime) == int(sb.st_mtime)
+
+    if not _same_file(src_dll, dst_dll):
+        try:
+            shutil.copy2(src_dll, dst_dll)
+        except PermissionError:
+            # Another running worker already has this DLL mapped; proceed if bytes match or size matches
+            if not dst_dll.is_file() or dst_dll.stat().st_size != src_dll.stat().st_size:
+                raise
+    src_json = PROBE_DIR / f"{PROBE_NAME}.json"
+    dst_json = mods_dir / f"{PROBE_NAME}.json"
+    if not _same_file(src_json, dst_json):
+        shutil.copy2(src_json, dst_json)
     vocab_dst = mods_dir / "vocab"
     vocab_dst.mkdir(exist_ok=True)
     for name in ("vocab.json", "catalog.json"):
-        shutil.copy2(VENDOR / "vocab" / name, vocab_dst)
+        s_v, d_v = VENDOR / "vocab" / name, vocab_dst / name
+        if not _same_file(s_v, d_v):
+            shutil.copy2(s_v, d_v)
 
-    (game_copy / "probe_worker.gd").write_text(WORKER_SCRIPT, encoding="utf-8")
+    worker_gd = game_copy / "probe_worker.gd"
+    if not worker_gd.is_file() or worker_gd.read_text(encoding="utf-8") != WORKER_SCRIPT:
+        worker_gd.write_text(WORKER_SCRIPT, encoding="utf-8")
+    override_cfg = game_copy / "override.cfg"
+    override_text = '[application]\nconfig/use_custom_user_dir=true\nconfig/custom_user_dir_name="SpireReviewWorker"\n'
+    if not override_cfg.is_file() or override_cfg.read_text(encoding="utf-8") != override_text:
+        override_cfg.write_text(override_text, encoding="utf-8")
     return game_copy
 
 
@@ -230,7 +254,7 @@ class WarmReplayDaemon:
 
         self.worker_tmp = tempfile.TemporaryDirectory(prefix="SpireReviewWorker-")
         tmp = Path(self.worker_tmp.name)
-        userdir = tmp / "roaming" / tmp.name
+        userdir = tmp / "roaming" / "SpireReviewWorker"
         settings = userdir / "default" / "1" / "settings.save"
         settings.parent.mkdir(parents=True)
         settings.write_text(json.dumps({
@@ -241,10 +265,6 @@ class WarmReplayDaemon:
             "volume_bgm": 0.0,
             "volume_ambience": 0.0,
         }), encoding="utf-8")
-        (self.game_copy / "override.cfg").write_text(
-            f'[application]\nconfig/use_custom_user_dir=true\nconfig/custom_user_dir_name="{tmp.name}"\n',
-            encoding="utf-8",
-        )
         log_path = tmp / "worker_engine.log"
         env = dict(
             os.environ,
