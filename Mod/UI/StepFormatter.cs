@@ -51,6 +51,7 @@ internal static class StepFormatter
         if (loc == null) return null;
         try
         {
+            loc.Add("IsMultiplayer", false);
             ev?.DynamicVars.AddTo(loc);
             relic?.DynamicVars.AddTo(loc);
             return StripMarkup(loc.GetFormattedText());
@@ -273,11 +274,15 @@ internal static class StepFormatter
             "Defend" => T("格挡", "Block"),
             "Buff" => T("增益", "Buff"),
             "Debuff" => T("减益", "Debuff"),
-            "Status" => T("状态牌", "Status"),
+            "DebuffStrong" => T("强力减益", "Strong Debuff"),
+            "Status" or "StatusCard" => T("塞状态牌", "Status Card"),
+            "CardDebuff" => T("卡牌减益", "Card Debuff"),
+            "DeathBlow" => T("致命一击", "Death Blow"),
             "Sleep" or "Stun" => T("眩晕/休眠", "Stunned"),
             "Escape" => T("逃跑", "Escape"),
             "Summon" => T("召唤", "Summon"),
             "Heal" => T("治疗", "Heal"),
+            "Hidden" => T("隐藏意图", "Hidden"),
             "Unknown" => T("未知意图", "Unknown"),
             _ => kind.Length > 0 ? kind : T("意图", "Intent")
         };
