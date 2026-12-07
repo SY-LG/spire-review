@@ -44,6 +44,7 @@ internal static class ModelTakeover
     private static string? activeOutputPath;
     private static int activeResetFlags = 134216475;
     private static int activeFromTurn = 1;
+    private static int activeMaxTurns = 0;
     private static FrameSource? cachedSource;
     private static int cachedResetFlags = -1;
 
@@ -228,6 +229,8 @@ internal static class ModelTakeover
                     ? rf.GetInt32() : 134216475;
                 activeFromTurn = root.TryGetProperty("fromTurn", out var ft) && ft.ValueKind == JsonValueKind.Number
                     ? Math.Max(1, ft.GetInt32()) : 1;
+                activeMaxTurns = root.TryGetProperty("maxTurns", out var mt) && mt.ValueKind == JsonValueKind.Number
+                    ? Math.Max(0, mt.GetInt32()) : 0;
 
                 currentRunDone = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
                 try
@@ -273,7 +276,7 @@ internal static class ModelTakeover
         {
             try
             {
-                await RunCore(setup, replay, recordedEvents, tree, workerWriter!, workerReader!, activeOutputPath!, activeResetFlags, activeFromTurn);
+                await RunCore(setup, replay, recordedEvents, tree, workerWriter!, workerReader!, activeOutputPath!, activeResetFlags, activeFromTurn, activeMaxTurns);
                 currentRunDone?.TrySetResult(true);
             }
             catch (Exception ex)
@@ -309,7 +312,7 @@ internal static class ModelTakeover
     }
 
     private static async Task RunCore(Task setup, CombatReplay replay, List<CombatReplayEvent> recordedEvents, SceneTree tree,
-        StreamWriter writer, StreamReader reader, string outputPath, int resetFlags, int fromTurn)
+        StreamWriter writer, StreamReader reader, string outputPath, int resetFlags, int fromTurn, int maxTurns = 0)
     {
         combatWon = false;
         combatEnded = false;
@@ -415,6 +418,8 @@ internal static class ModelTakeover
         int step = 0;
         int? prevAction = null;
         int safetyMaxSteps = 250;
+        int turnsCompleted = 0;
+        bool stoppedByTurnLimit = false;
         ulong overallStart = Time.GetTicksMsec();
         int consecutiveIdleFrames = 0;
 
@@ -635,14 +640,35 @@ internal static class ModelTakeover
                     }
                     await tree.ToSignal(tree, SceneTree.SignalName.ProcessFrame);
                 }
+                turnsCompleted++;
+                if (maxTurns > 0 && turnsCompleted >= maxTurns && !combatEnded && CombatManager.Instance.IsInProgress)
+                {
+                    // Wait until next turn's PlayPhase is settled so enemy damage & end-of-round effects are finalized
+                    ulong settleWait = Time.GetTicksMsec();
+                    while (!combatEnded && CombatManager.Instance.IsInProgress &&
+                           (run.ActionQueueSynchronizer.CombatState != ActionSynchronizerCombatState.PlayPhase ||
+                            run.ActionExecutor.CurrentlyRunningAction != null ||
+                            !run.ActionQueueSet.IsEmpty) &&
+                           Time.GetTicksMsec() - settleWait < 15000)
+                    {
+                        if (await TryHandlePendingChoice())
+                            continue;
+                        await tree.ToSignal(tree, SceneTree.SignalName.ProcessFrame);
+                    }
+                    stoppedByTurnLimit = !combatEnded;
+                    break;
+                }
             }
 
             await tree.ToSignal(tree, SceneTree.SignalName.ProcessFrame);
         }
 
-        ulong endWait = Time.GetTicksMsec();
-        while (!combatEnded && Time.GetTicksMsec() - endWait < 2000)
-            await tree.ToSignal(tree, SceneTree.SignalName.ProcessFrame);
+        if (!stoppedByTurnLimit)
+        {
+            ulong endWait = Time.GetTicksMsec();
+            while (!combatEnded && Time.GetTicksMsec() - endWait < 2000)
+                await tree.ToSignal(tree, SceneTree.SignalName.ProcessFrame);
+        }
 
         int finalHp = player.Creature.CurrentHp;
         var finalState = CombatManager.Instance.DebugOnlyGetState();
@@ -654,9 +680,10 @@ internal static class ModelTakeover
 
         var result = new
         {
-            status = combatEnded ? "completed" : "aborted",
+            status = combatEnded ? "completed" : stoppedByTurnLimit ? "turn_completed" : "aborted",
             victory = combatWon || (finalHp > 0 && combatEnded),
             fromTurn,
+            maxTurns,
             takeoverStartHp,
             startHp,
             maxHp,

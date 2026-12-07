@@ -60,7 +60,7 @@ def resolve_report(journal, models):
     def matches(path):
         try:
             report = json.loads(path.read_bytes())
-            return (report.get("reportSchema") == 3
+            return (report.get("reportSchema") == 4
                     and report.get("runId") == run_id and report.get("character") == character
                     and report.get("mode") == "inference" and (report.get("model") or {}).get("sha256") == key
                     and isinstance(report.get("steps"), list))

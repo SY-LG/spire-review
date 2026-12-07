@@ -78,6 +78,36 @@ internal static class StepFormatter
         catch { return null; }
     }
 
+    internal static string PowerName(string powerId)
+    {
+        if (string.IsNullOrEmpty(powerId)) return "";
+        try
+        {
+            var power = ModelDb.AllPowers.FirstOrDefault(p => p.Id.Entry == powerId);
+            if (power != null)
+            {
+                string title = StripMarkup(power.Title.GetFormattedText());
+                if (title.Length > 0) return title;
+            }
+        }
+        catch { }
+        return Loc("powers", powerId + ".title", powerId);
+    }
+
+    internal static string HandCardLabel(JsonElement card)
+    {
+        string baseName = Card(card);
+        string costStr = "";
+        var costEl = Get(card, "cost");
+        if (costEl.ValueKind == JsonValueKind.String)
+            costStr = $"[{costEl.GetString()}] ";
+        else if (costEl.ValueKind == JsonValueKind.Number && costEl.TryGetInt32(out int cost))
+            costStr = cost < 0 ? "[-] " : $"[{cost}] ";
+        string ench = Get(card, "enchant").ToString();
+        string enchMark = ench.Length > 0 ? " ✦" : "";
+        return costStr + baseName + enchMark;
+    }
+
     internal static string MonsterName(string modelId)
     {
         if (string.IsNullOrEmpty(modelId)) return "";
@@ -184,10 +214,11 @@ internal static class StepFormatter
             "PotionReward" => T("药水奖励", "Potion Reward"),
             "RelicReward" => T("遗物奖励", "Relic Reward"),
             "SpecialCardReward" => T("特殊卡牌奖励", "Special Card Reward"),
-            "HEAL" => T("休息回复", "Rest"),
-            "SMITH" => T("锻造升级", "Smith"),
-            "DIG" => T("挖掘遗物", "Dig"),
-            "LIFT" => T("举重", "Lift"),
+            "Skip" or "SKIP" => FormatLoc("card_reward_ui", "OPTION_SKIP.name") ?? T("跳过", "Skip"),
+            "Reroll" or "REROLL" => FormatLoc("card_reward_ui", "OPTION_REROLL.name") ?? T("重掷", "Reroll"),
+            "Sacrifice" or "SACRIFICE" => FormatLoc("card_reward_ui", "OPTION_SACRIFICE.name") ?? T("献祭", "Sacrifice"),
+            "HEAL" or "SMITH" or "DIG" or "LIFT" or "CLONE" or "COOK" or "EVOLVE" or "HATCH" or "KINDLE" or "MEND" or "RESTORE" =>
+                FormatLoc("rest_site_ui", $"OPTION_{id}.name") ?? id,
             "TOKE" => T("移除卡牌", "Toke"),
             "RECALL" => T("回忆", "Recall"),
             _ => ""

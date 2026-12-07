@@ -564,6 +564,9 @@ internal sealed class HistoryReader(Node screen, NButton button, string journal,
         if (Get(view, "stars").ValueKind == JsonValueKind.Number && Get(view, "stars").GetInt32() > 0)
             statsFlow.AddChild(ReviewTheme.MakePill(ReviewI18n.T($"星辰 ★{Get(view, "stars")}", $"Stars ★{Get(view, "stars")}"), ReviewTheme.Gold, 13));
 
+        // Player buffs / debuffs (rendered compactly only when non-empty)
+        AddPowerBadges(leftCol, Items(Get(view, "powers")));
+
         // Compact inspect bar: relics (with active/counter badges), potions, and deck/combat piles
         var relics = Items(Get(view, "relics"));
         var potions = Items(Get(view, "potions"));
@@ -687,9 +690,12 @@ internal sealed class HistoryReader(Node screen, NButton button, string journal,
                 string name = MonsterName(model);
                 bool alive = Get(ally, "alive").ValueKind != JsonValueKind.False;
                 var aCard = ReviewTheme.MakeCard(ReviewTheme.CardInnerBg, new Color(ReviewTheme.AgreeGreen.R, ReviewTheme.AgreeGreen.G, ReviewTheme.AgreeGreen.B, 0.45f), padH: 10, padV: 6);
+                var aCol = new VBoxContainer();
+                aCol.AddThemeConstantOverride("separation", 4);
+                aCard.AddChild(aCol);
                 var aRow = new HBoxContainer();
                 aRow.AddThemeConstantOverride("separation", 8);
-                aCard.AddChild(aRow);
+                aCol.AddChild(aRow);
                 var aName = ReviewTheme.MakeLabel(alive ? name : $"{name}（已倒下）", 14, alive ? ReviewTheme.Cream : ReviewTheme.Subtle);
                 aName.SizeFlagsHorizontal = Control.SizeFlags.ExpandFill;
                 aRow.AddChild(aName);
@@ -701,6 +707,7 @@ internal sealed class HistoryReader(Node screen, NButton button, string journal,
                 }
                 if (Get(ally, "block").ValueKind == JsonValueKind.Number && Get(ally, "block").GetInt32() > 0)
                     aRow.AddChild(ReviewTheme.MakePill($"格挡 {Get(ally, "block")}", ReviewTheme.BlockBlue, 12));
+                AddPowerBadges(aCol, Items(Get(ally, "powers")));
                 leftCol.AddChild(aCard);
             }
         }
@@ -715,9 +722,12 @@ internal sealed class HistoryReader(Node screen, NButton button, string journal,
                 string model = Get(enemy, "model").ToString();
                 string name = MonsterName(model);
                 var eCard = ReviewTheme.MakeCard(ReviewTheme.CardInnerBg, ReviewTheme.CardBorder, padH: 10, padV: 6);
+                var eCol = new VBoxContainer();
+                eCol.AddThemeConstantOverride("separation", 4);
+                eCard.AddChild(eCol);
                 var eRow = new HBoxContainer();
                 eRow.AddThemeConstantOverride("separation", 8);
-                eCard.AddChild(eRow);
+                eCol.AddChild(eRow);
 
                 var eName = ReviewTheme.MakeLabel($"{name} #{Get(enemy, "target")}", 14, ReviewTheme.Cream);
                 eName.SizeFlagsHorizontal = Control.SizeFlags.ExpandFill;
@@ -736,6 +746,7 @@ internal sealed class HistoryReader(Node screen, NButton button, string journal,
                         : ReviewTheme.EnergyOrange;
                     eRow.AddChild(ReviewTheme.MakePill(IntentText(intent), ic, 12));
                 }
+                AddPowerBadges(eCol, Items(Get(enemy, "powers")));
                 leftCol.AddChild(eCard);
             }
         }
@@ -768,7 +779,7 @@ internal sealed class HistoryReader(Node screen, NButton button, string journal,
                     : isRec ? ReviewTheme.ModelPurple
                     : ReviewTheme.Cream;
                 Color? bg = isMine || isRec ? null : ReviewTheme.CardInnerBg;
-                handFlow.AddChild(ReviewTheme.MakePill($"{idx + 1}. {Card(hand[idx])}", accent, 13, bg));
+                handFlow.AddChild(ReviewTheme.MakePill($"{idx + 1}. {HandCardLabel(hand[idx])}", accent, 13, bg));
             }
         }
 
@@ -926,6 +937,28 @@ internal sealed class HistoryReader(Node screen, NButton button, string journal,
                         ActionText(s, Get(match, "row")), prob, isPlayer: true, isRecommended: pr == bestRow));
                 }
             }
+        }
+    }
+
+    private static void AddPowerBadges(VBoxContainer parent, JsonElement[] powers)
+    {
+        if (powers.Length == 0) return;
+        var flow = new HFlowContainer();
+        flow.AddThemeConstantOverride("h_separation", 5);
+        flow.AddThemeConstantOverride("v_separation", 4);
+        parent.AddChild(flow);
+        foreach (var p in powers)
+        {
+            string pid = Get(p, "id").ToString();
+            if (pid.Length == 0) continue;
+            string name = PowerName(pid);
+            int amt = Get(p, "amount").ValueKind == JsonValueKind.Number ? Get(p, "amount").GetInt32() : 0;
+            string ptype = Get(p, "type").ToString();
+            Color color = ptype == "Debuff" ? ReviewTheme.DisagreeRed
+                : ptype == "Buff" ? ReviewTheme.AgreeGreen
+                : ReviewTheme.Aqua;
+            string text = amt != 0 ? $"{name} {amt}" : name;
+            flow.AddChild(ReviewTheme.MakePill(text, color, 11, ReviewTheme.PanelBg));
         }
     }
 

@@ -372,26 +372,54 @@ def frame_context(raw):
 
 def combat_view(raw, view):
     from spire.proto import parse_frame
-    from spire.schema import (CreatureCol as C, CreatureKind, IntentCol as I,
-                              OrbCol as O, SeatCol as S, Table)
+    from spire.schema import (CardCol as CC, CostFlag, CreatureCol as C, CreatureKind,
+                              IntentCol as I, OrbCol as O, PowerCol as PW, SeatCol as S, Table, Zone)
     frame = parse_frame(raw)
     vocab = display_vocab()
     enemies = [dict(enemy) for enemy in view.get("enemies") or []]
+    hand = [dict(card) for card in view.get("hand") or []]
     if frame.vocab_hash != vocab.hash:
         return view
+
+    powers_by_owner = defaultdict(list)
+    for p in frame.tables[Table.POWERS]:
+        pid = vocab.name("power", int(p[PW.POWER_ID]))
+        if not pid or pid in ("<PAD>", "<UNK>"):
+            continue
+        ptype = vocab.name("enum:PowerType", int(p[PW.TYPE_NOW]))
+        powers_by_owner[int(p[PW.OWNER_ROW])].append((
+            int(p[PW.ORDER]),
+            dict(id=pid, amount=int(p[PW.AMOUNT]), type=ptype),
+        ))
+
+    def owner_powers(owner_idx):
+        items = powers_by_owner.get(owner_idx)
+        if not items:
+            return []
+        items.sort(key=lambda x: x[0])
+        return [it for _, it in items]
+
+    player_powers = []
     allies = []
     # POS is the index in CombatState.Enemies in both capture paths.
     for owner, creature in enumerate(frame.tables[Table.CREATURES]):
         kind = creature[C.KIND]
+        if kind == CreatureKind.PLAYER and int(creature[C.SEAT]) == 0:
+            player_powers = owner_powers(owner)
+            continue
         if kind == CreatureKind.PET:
             hp = int(creature[C.HP])
-            allies.append(dict(
+            ally = dict(
                 model=vocab.name("monster", int(creature[C.MODEL_ID])),
                 hp=hp if hp >= 0 else 0,
                 maxHp=int(creature[C.MAX_HP]),
                 block=int(creature[C.BLOCK]),
                 alive=bool(creature[C.ALIVE]),
-            ))
+            )
+            ap = owner_powers(owner)
+            if ap:
+                ally["powers"] = ap
+            allies.append(ally)
             continue
         pos = int(creature[C.POS])
         if kind != CreatureKind.ENEMY or not 0 <= pos < len(enemies):
@@ -405,6 +433,30 @@ def combat_view(raw, view):
             if int(intent[I.OWNER_ROW]) == owner:
                 enemy["intents"].append(dict(kind=vocab.name("enum:IntentType", int(intent[I.INTENT_TYPE])),
                                              damage=int(intent[I.DMG_SEAT0]), hits=int(intent[I.HITS])))
+        ep = owner_powers(owner)
+        if ep:
+            enemy["powers"] = ep
+
+    # Enrich hand cards with live energy cost, cost flags, and enchantment
+    if hand:
+        for c in frame.tables[Table.CARDS]:
+            if int(c[CC.SEAT]) != 0 or c[CC.ZONE] != Zone.HAND:
+                continue
+            pos = int(c[CC.POS])
+            if not 0 <= pos < len(hand):
+                continue
+            cid = vocab.name("card", int(c[CC.CARD_ID]))
+            if hand[pos].get("card") != cid:
+                continue
+            cflags = CostFlag(int(c[CC.COST_FLAGS]))
+            if cflags & CostFlag.COSTS_X:
+                hand[pos]["cost"] = "X"
+            else:
+                hand[pos]["cost"] = int(c[CC.ENERGY_COST])
+            eid = int(c[CC.ENCHANT_ID])
+            if eid > 1:
+                hand[pos]["enchant"] = vocab.name("enchantment", eid)
+
     extra = {}
     if len(frame.tables[Table.SEATS]) > 0:
         seat = frame.tables[Table.SEATS][0]
@@ -418,8 +470,12 @@ def combat_view(raw, view):
             for o in frame.tables[Table.ORBS] if int(o[O.SEAT]) == 0]
     if orbs:
         extra["orbs"] = orbs
+    if player_powers:
+        extra["powers"] = player_powers
     if allies:
         extra["allies"] = allies
+    if hand:
+        extra["hand"] = hand
     return {**view, "enemies": enemies, **extra}
 
 
@@ -633,7 +689,7 @@ def analyze(events, engine=None, *, shop_branches=False):
             group = None
     annotate_combat_equivalence(steps)
     outcome = next(((e.get("data") or {}).get("isVictory") for e in reversed(events) if e["kind"] == "run_ended"), None)
-    return {"reportSchema": 3, "outcome": outcome, "modeName": header.get("mode"), "ascension": header.get("ascension"), "analyzer": VERSION, "encoderBaseline": BASELINE, "runId": header.get("runId"), "character": header.get("character"),
+    return {"reportSchema": 4, "outcome": outcome, "modeName": header.get("mode"), "ascension": header.get("ascension"), "analyzer": VERSION, "encoderBaseline": BASELINE, "runId": header.get("runId"), "character": header.get("character"),
             "scope": "recorded_decisions", "decisionCount": sum(s.get("step") is not None for s in steps),
             "steps": steps}
 

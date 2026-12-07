@@ -95,6 +95,7 @@ def main():
     parser.add_argument("--dotnet", default=find_dotnet())
     parser.add_argument("--output", type=Path)
     parser.add_argument("--from-turn", type=int, default=1, help="Turn number from which the model takes over (default 1)")
+    parser.add_argument("--max-turns", type=int, default=0, help="Stop after N model-controlled turns (0 = full combat)")
     parser.add_argument("--parent-pid", type=int, default=0, help="Auto-shutdown daemon when this PID exits")
     parser.add_argument("--idle-timeout", type=float, default=600.0)
     args = parser.parse_args()
@@ -134,6 +135,7 @@ def main():
         "model": str(args.model.resolve()),
         "output": str(args.output.resolve()) if args.output else None,
         "fromTurn": max(1, int(args.from_turn)),
+        "maxTurns": max(0, int(args.max_turns)),
     })
     if not resp.get("ok"):
         sys.exit(resp.get("error", "Warm combat replay failed"))
