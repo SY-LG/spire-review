@@ -336,13 +336,24 @@ def frame_context(raw):
                 continue
             cid = vocab.name("card", int(c[CC.CARD_ID]))
             lvl = int(c[CC.UPGRADE_LEVEL])
+            eid = int(c[CC.ENCHANT_ID])
+            enchant = vocab.name("enchantment", eid) if eid > 1 else ""
+            enchant_amt = int(c[CC.ENCHANT_AMOUNT]) if enchant else 0
             cnt = max(1, int(c[CC.COUNT]))
-            key = (cid, lvl)
+            key = (cid, lvl, enchant, enchant_amt)
             if key not in counts:
                 counts[key] = 0
                 order.append(key)
             counts[key] += cnt
-        return [{"card": cid, "level": lvl, "count": counts[(cid, lvl)]} for cid, lvl in order]
+        res = []
+        for cid, lvl, enchant, enchant_amt in order:
+            entry = {"card": cid, "level": lvl, "count": counts[(cid, lvl, enchant, enchant_amt)]}
+            if enchant:
+                entry["enchant"] = enchant
+                if enchant_amt:
+                    entry["enchantAmount"] = enchant_amt
+            res.append(entry)
+        return res
 
     in_combat = bool(frame.gvals[G.IN_COMBAT])
     if in_combat:
@@ -454,6 +465,17 @@ def analyze(events, engine=None, *, shop_branches=False):
                            if e["kind"] == "decision_frame" and e["data"]["kind"] == "Combat"}
     represented_choices = {(e.get("segment"), e["data"]["choice"]) for e in events
                            if e["kind"] == "decision_frame" and e["data"].get("choice") is not None}
+    # CardReward screens also reserve a PlayerChoiceId internally without carrying data["choice"] on
+    # their decision_frame; mark those choice IDs as represented so choice_result does not wipe UXGuard state.
+    open_choices = {}
+    for e in events:
+        ek, eseg = e["kind"], e.get("segment")
+        if ek == "choice_reserved" and (e.get("data") or {}).get("choice") is not None:
+            open_choices[eseg] = e["data"]["choice"]
+        elif ek == "decision_frame" and e["data"].get("kind") == "CardReward" and eseg in open_choices:
+            represented_choices.add((eseg, open_choices[eseg]))
+        elif ek == "choice_result" and open_choices.get(eseg) == (e.get("data") or {}).get("choice"):
+            open_choices.pop(eseg, None)
     windows = {(e.get("segment"), e["data"]["choice"]): e["data"] for e in events
                if e["kind"] == "visible_hand_options" and e["data"].get("choice") is not None}
     last_completed = max((pos for pos, e in enumerate(events) if e["kind"] in ENDINGS), default=-1)
@@ -611,7 +633,7 @@ def analyze(events, engine=None, *, shop_branches=False):
             group = None
     annotate_combat_equivalence(steps)
     outcome = next(((e.get("data") or {}).get("isVictory") for e in reversed(events) if e["kind"] == "run_ended"), None)
-    return {"reportSchema": 2, "outcome": outcome, "modeName": header.get("mode"), "ascension": header.get("ascension"), "analyzer": VERSION, "encoderBaseline": BASELINE, "runId": header.get("runId"), "character": header.get("character"),
+    return {"reportSchema": 3, "outcome": outcome, "modeName": header.get("mode"), "ascension": header.get("ascension"), "analyzer": VERSION, "encoderBaseline": BASELINE, "runId": header.get("runId"), "character": header.get("character"),
             "scope": "recorded_decisions", "decisionCount": sum(s.get("step") is not None for s in steps),
             "steps": steps}
 

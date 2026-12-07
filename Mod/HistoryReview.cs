@@ -5,11 +5,15 @@ using System.Text.Json;
 using Godot;
 using HarmonyLib;
 using MegaCrit.Sts2.addons.mega_text;
+using MegaCrit.Sts2.Core.Models;
+using MegaCrit.Sts2.Core.Nodes;
 using MegaCrit.Sts2.Core.Nodes.GodotExtensions;
+using MegaCrit.Sts2.Core.Nodes.Relics;
 using MegaCrit.Sts2.Core.Nodes.Screens;
 using MegaCrit.Sts2.Core.Nodes.Screens.RunHistoryScreen;
 using MegaCrit.Sts2.Core.Runs;
 using MegaCrit.Sts2.Core.Saves;
+using MegaCrit.Sts2.Core.Saves.Runs;
 using static SpireReview.StepFormatter;
 
 namespace SpireReview;
@@ -925,77 +929,201 @@ internal sealed class HistoryReader(Node screen, NButton button, string journal,
         }
     }
 
-    private void OpenRelicsOverlay(JsonElement[] relics)
+    private void ShowNativeInspect(CanvasLayer popupLayer, Control inspectScreen, Action openAction)
     {
-        var (_, popupBody, _) = ReviewTheme.CreateOverlay(
-            screen,
-            ReviewI18n.T($"当前持有遗物（{relics.Length} 件）", $"Owned Relics ({relics.Length})"),
-            ReviewI18n.T("展示本步决策时的遗物计数与触发状态", "Relic counters and trigger states at this decision"),
-            new Vector2(760, 560),
-            theme!,
-            layerOrder: 108);
+        if (overlay != null && GodotObject.IsInstanceValid(overlay)) overlay.Visible = false;
+        if (GodotObject.IsInstanceValid(popupLayer)) popupLayer.Visible = false;
 
-        var scroll = new ScrollContainer { SizeFlagsVertical = Control.SizeFlags.ExpandFill };
-        popupBody.AddChild(scroll);
-        var list = new VBoxContainer { SizeFlagsHorizontal = Control.SizeFlags.ExpandFill };
-        list.AddThemeConstantOverride("separation", 8);
-        scroll.AddChild(list);
-
-        foreach (var r in relics)
+        Callable? restoreCallable = null;
+        restoreCallable = Callable.From(() =>
         {
-            string rid = Get(r, "id").ToString();
-            string title = RelicTitle(rid);
-            string desc = RelicDescription(rid);
-            bool armed = Get(r, "armed").ValueKind == JsonValueKind.True || Get(r, "status").ToString() == "Active";
-            bool usedUp = Get(r, "usedUp").ValueKind == JsonValueKind.True || Get(r, "status").ToString() == "Disabled";
+            if (GodotObject.IsInstanceValid(inspectScreen) && inspectScreen.Visible) return;
+            if (GodotObject.IsInstanceValid(inspectScreen) && restoreCallable is { } cb &&
+                inspectScreen.IsConnected(CanvasItem.SignalName.VisibilityChanged, cb))
+                inspectScreen.Disconnect(CanvasItem.SignalName.VisibilityChanged, cb);
+            if (overlay != null && GodotObject.IsInstanceValid(overlay)) overlay.Visible = true;
+            if (GodotObject.IsInstanceValid(popupLayer)) popupLayer.Visible = true;
+        });
+        inspectScreen.Connect(CanvasItem.SignalName.VisibilityChanged, restoreCallable.Value);
+        openAction();
+    }
 
-            Color border = armed ? ReviewTheme.Gold : usedUp ? ReviewTheme.CardBorder : ReviewTheme.GoldBorder;
-            var card = ReviewTheme.MakeCard(ReviewTheme.CardInnerBg, border, padH: 12, padV: 8);
-            var box = new VBoxContainer();
-            box.AddThemeConstantOverride("separation", 4);
-            card.AddChild(box);
-
-            var head = new HBoxContainer();
-            head.AddThemeConstantOverride("separation", 8);
-            head.AddChild(ReviewTheme.MakeLabel(title, 14, usedUp ? ReviewTheme.Subtle : ReviewTheme.Cream));
-            if (Get(r, "counter").ValueKind == JsonValueKind.Number)
-                head.AddChild(ReviewTheme.MakePill(ReviewI18n.T($"计数 {Get(r, "counter")}", $"Count {Get(r, "counter")}"), ReviewTheme.Aqua, 11));
-            if (armed)
-                head.AddChild(ReviewTheme.MakePill(ReviewI18n.T("已就绪 ★", "Armed ★"), ReviewTheme.Gold, 11));
-            if (usedUp)
-                head.AddChild(ReviewTheme.MakePill(ReviewI18n.T("已耗尽", "Used Up"), ReviewTheme.Subtle, 11, ReviewTheme.PanelBg));
-            box.AddChild(head);
-
-            if (desc.Length > 0)
-                box.AddChild(ReviewTheme.MakeLabel(desc, 12, ReviewTheme.Muted, wrap: true));
-            list.AddChild(card);
+    private static CardModel? BuildCardModel(JsonElement c)
+    {
+        try
+        {
+            string cardId = Get(c, "card").ToString();
+            var baseCard = ModelDb.AllCards.FirstOrDefault(x => x.Id.Entry == cardId);
+            if (baseCard == null) return null;
+            int level = Get(c, "level").ValueKind == JsonValueKind.Number ? Get(c, "level").GetInt32() : 0;
+            string enchId = Get(c, "enchant").ToString();
+            int enchAmt = Get(c, "enchantAmount").ValueKind == JsonValueKind.Number ? Get(c, "enchantAmount").GetInt32() : 0;
+            SerializableEnchantment? ench = null;
+            if (enchId.Length > 0)
+            {
+                var baseEnch = ModelDb.DebugEnchantments.FirstOrDefault(e => e.Id.Entry == enchId);
+                if (baseEnch != null)
+                    ench = new SerializableEnchantment { Id = baseEnch.Id, Amount = enchAmt };
+            }
+            return CardModel.FromSerializable(new SerializableCard
+            {
+                Id = baseCard.Id,
+                CurrentUpgradeLevel = level,
+                Enchantment = ench
+            });
+        }
+        catch
+        {
+            return null;
         }
     }
 
-    private void OpenPileOverlay(string title, JsonElement[] cards)
+    private static RelicModel? BuildRelicModel(string relicId)
     {
-        var (_, popupBody, _) = ReviewTheme.CreateOverlay(
+        try
+        {
+            var baseRelic = ModelDb.AllRelics.FirstOrDefault(x => x.Id.Entry == relicId);
+            if (baseRelic == null) return null;
+            return RelicModel.FromSerializable(new SerializableRelic { Id = baseRelic.Id });
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private void OpenRelicsOverlay(JsonElement[] relics)
+    {
+        var (popupLayer, popupBody, _) = ReviewTheme.CreateOverlay(
             screen,
-            title,
-            ReviewI18n.T("同名同升级卡牌已合并计数展示", "Identical cards are grouped by count"),
-            new Vector2(720, 520),
+            ReviewI18n.T($"当前持有遗物（{relics.Length} 件）", $"Owned Relics ({relics.Length})"),
+            ReviewI18n.T("点击任意遗物可打开原版详情页 · 徽章展示本步决策时的实时计数与状态", "Click any relic to open native inspect screen · badges show live counter/status"),
+            new Vector2(820, 580),
             theme!,
             layerOrder: 108);
 
         var scroll = new ScrollContainer { SizeFlagsVertical = Control.SizeFlags.ExpandFill };
         popupBody.AddChild(scroll);
         var flow = new HFlowContainer { SizeFlagsHorizontal = Control.SizeFlags.ExpandFill };
-        flow.AddThemeConstantOverride("h_separation", 8);
-        flow.AddThemeConstantOverride("v_separation", 8);
+        flow.AddThemeConstantOverride("h_separation", 10);
+        flow.AddThemeConstantOverride("v_separation", 10);
         scroll.AddChild(flow);
 
+        var allRelicModels = new List<RelicModel>();
+        var entries = new List<(JsonElement Json, RelicModel? Model)>(relics.Length);
+        foreach (var r in relics)
+        {
+            var model = BuildRelicModel(Get(r, "id").ToString());
+            if (model != null) allRelicModels.Add(model);
+            entries.Add((r, model));
+        }
+
+        foreach (var (r, model) in entries)
+        {
+            string rid = Get(r, "id").ToString();
+            string title = RelicTitle(rid);
+            bool armed = Get(r, "armed").ValueKind == JsonValueKind.True || Get(r, "status").ToString() == "Active";
+            bool usedUp = Get(r, "usedUp").ValueKind == JsonValueKind.True || Get(r, "status").ToString() == "Disabled";
+
+            Color border = armed ? ReviewTheme.Gold : usedUp ? ReviewTheme.CardBorder : ReviewTheme.GoldBorder;
+            var card = ReviewTheme.MakeCard(ReviewTheme.CardInnerBg, border, padH: 10, padV: 8);
+            var row = new HBoxContainer();
+            row.AddThemeConstantOverride("separation", 8);
+            card.AddChild(row);
+
+            if (model != null)
+            {
+                try
+                {
+                    if (NRelicBasicHolder.Create(model) is { } holder)
+                    {
+                        holder.MouseDefaultCursorShape = Control.CursorShape.PointingHand;
+                        holder.Connect(NClickableControl.SignalName.Released, Callable.From<NRelicBasicHolder>(h =>
+                        {
+                            var inspect = NGame.Instance?.GetInspectRelicScreen();
+                            if (inspect != null && h.Relic?.Model is { } relicModel)
+                                ShowNativeInspect(popupLayer, inspect, () => inspect.Open(allRelicModels, relicModel));
+                        }));
+                        row.AddChild(holder);
+                    }
+                }
+                catch { }
+            }
+
+            var info = new VBoxContainer { Alignment = BoxContainer.AlignmentMode.Center };
+            info.AddThemeConstantOverride("separation", 4);
+            info.AddChild(ReviewTheme.MakeLabel(title, 14, usedUp ? ReviewTheme.Subtle : ReviewTheme.Cream));
+
+            var badges = new HBoxContainer();
+            badges.AddThemeConstantOverride("separation", 6);
+            if (Get(r, "counter").ValueKind == JsonValueKind.Number)
+                badges.AddChild(ReviewTheme.MakePill(ReviewI18n.T($"计数 {Get(r, "counter")}", $"Count {Get(r, "counter")}"), ReviewTheme.Aqua, 11));
+            if (armed)
+                badges.AddChild(ReviewTheme.MakePill(ReviewI18n.T("已就绪 ★", "Armed ★"), ReviewTheme.Gold, 11));
+            if (usedUp)
+                badges.AddChild(ReviewTheme.MakePill(ReviewI18n.T("已耗尽", "Used Up"), ReviewTheme.Subtle, 11, ReviewTheme.PanelBg));
+            if (badges.GetChildCount() > 0)
+                info.AddChild(badges);
+
+            row.AddChild(info);
+            flow.AddChild(card);
+        }
+    }
+
+    private void OpenPileOverlay(string title, JsonElement[] cards)
+    {
+        var (popupLayer, popupBody, _) = ReviewTheme.CreateOverlay(
+            screen,
+            title,
+            ReviewI18n.T("原版战绩同款展示（含升级与附魔图标）· 点击任意卡牌查看原版详情", "Native history-style cards (upgrades & enchantments) · click any card to inspect"),
+            new Vector2(820, 560),
+            theme!,
+            layerOrder: 108);
+
+        var scroll = new ScrollContainer { SizeFlagsVertical = Control.SizeFlags.ExpandFill };
+        popupBody.AddChild(scroll);
+        var flow = new HFlowContainer { SizeFlagsHorizontal = Control.SizeFlags.ExpandFill };
+        flow.AddThemeConstantOverride("h_separation", 14);
+        flow.AddThemeConstantOverride("v_separation", 10);
+        scroll.AddChild(flow);
+
+        var allCardModels = new List<CardModel>();
+        var built = new List<(JsonElement Json, CardModel? Model, int Count)>(cards.Length);
         foreach (var c in cards)
         {
-            string name = Card(c);
             int cnt = Get(c, "count").ValueKind == JsonValueKind.Number ? Get(c, "count").GetInt32() : 1;
+            var model = BuildCardModel(c);
+            if (model != null) allCardModels.Add(model);
+            built.Add((c, model, cnt));
+        }
+
+        foreach (var (c, model, cnt) in built)
+        {
+            if (model != null)
+            {
+                try
+                {
+                    var entry = NDeckHistoryEntry.Create(model, cnt);
+                    entry.Connect(NDeckHistoryEntry.SignalName.Clicked, Callable.From<NDeckHistoryEntry>(clicked =>
+                    {
+                        var inspect = NGame.Instance?.GetInspectCardScreen();
+                        int idx = allCardModels.IndexOf(clicked.Card);
+                        if (inspect != null && idx >= 0)
+                            ShowNativeInspect(popupLayer, inspect, () => inspect.Open(allCardModels, idx));
+                    }));
+                    flow.AddChild(entry);
+                    continue;
+                }
+                catch { }
+            }
+
+            // Fallback pill if card model cannot be instantiated
+            string name = Card(c);
+            string ench = Get(c, "enchant").ToString();
+            if (ench.Length > 0) name += $" [{Loc("enchantments", ench + ".title", ench)}]";
             bool upgraded = Get(c, "level").ValueKind == JsonValueKind.Number && Get(c, "level").GetInt32() > 0;
             string label = cnt > 1 ? $"{name} ×{cnt}" : name;
-            flow.AddChild(ReviewTheme.MakePill(label, upgraded ? ReviewTheme.AgreeGreen : ReviewTheme.Cream, 13, ReviewTheme.CardInnerBg));
+            flow.AddChild(ReviewTheme.MakePill(label, ench.Length > 0 ? ReviewTheme.ModelPurple : upgraded ? ReviewTheme.AgreeGreen : ReviewTheme.Cream, 13, ReviewTheme.CardInnerBg));
         }
     }
 }
