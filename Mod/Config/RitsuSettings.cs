@@ -36,6 +36,8 @@ internal static class RitsuSettings
             ModSettingsBindings.Global<ReviewPreferences, int>(ModId, Key, p => p.WorkerIdleMinutes, (p, v) => p.WorkerIdleMinutes = v), () => 10);
         var workersBinding = ModSettingsBindings.WithDefault(
             ModSettingsBindings.Global<ReviewPreferences, int>(ModId, Key, p => p.DeepReplayWorkers, (p, v) => p.DeepReplayWorkers = v), () => 2);
+        var timeScaleBinding = ModSettingsBindings.WithDefault(
+            ModSettingsBindings.Global<ReviewPreferences, int>(ModId, Key, p => p.WorkerTimeScale, (p, v) => p.WorkerTimeScale = v), () => 24);
 
         var preferAdvisor = ModSettingsBindings.WithDefault(
             ModSettingsBindings.Global<ReviewPreferences, bool>(ModId, Key, p => p.PreferSpireAdvisor, (p, v) => p.PreferSpireAdvisor = v), () => true);
@@ -59,6 +61,13 @@ internal static class RitsuSettings
             new ModSettingsChoiceOption<int>(3, Txt("3 个 Worker", "3 Workers")),
             new ModSettingsChoiceOption<int>(4, Txt("4 个 Worker（推荐高配）", "4 Workers (Fast)")),
             new ModSettingsChoiceOption<int>(6, Txt("6 个 Worker（极限并发）", "6 Workers (Max)")),
+        };
+        var timeScaleChoices = new[]
+        {
+            new ModSettingsChoiceOption<int>(8, Txt("8x（最保守）", "8x (Conservative)")),
+            new ModSettingsChoiceOption<int>(16, Txt("16x（稳健）", "16x (Balanced)")),
+            new ModSettingsChoiceOption<int>(24, Txt("24x（默认推荐）", "24x (Recommended)")),
+            new ModSettingsChoiceOption<int>(32, Txt("32x（极速）", "32x (Fastest)")),
         };
 
         RitsuLibFramework.RegisterModSettings(ModId, page => page
@@ -85,7 +94,9 @@ internal static class RitsuSettings
                 .AddChoice("idle_minutes", Txt("空闲自动退出时间", "Idle Auto-Shutdown"), idleBinding, idleChoices,
                     Txt("后台引擎长时间无任务时自动关闭释放内存；关闭游戏时也会自动退出。", "Automatically stop the worker after inactivity (also exits when the game closes)."))
                 .AddChoice("deep_workers", Txt("深度回合分析并发 Worker 数", "Deep Turn Analysis Workers"), workersBinding, workerCountChoices,
-                    Txt("批量分析整局回合级分歧时同时运行的无头引擎数（共享同一份模型权重，数量越多越快，每个约占 400~600MB 内存）。", "Parallel headless engine workers for full-run turn-level diff analysis (shares one loaded model).")))
+                    Txt("批量分析整局回合级分歧时同时运行的无头引擎数（共享同一份模型权重，数量越多越快，每个约占 400~600MB 内存）。", "Parallel headless engine workers for full-run turn-level diff analysis (shares one loaded model)."))
+                .AddChoice("worker_time_scale", Txt("后台引擎加速倍率 (time_scale)", "Worker Time Scale"), timeScaleBinding, timeScaleChoices,
+                    Txt("控制无头引擎播放动画与结算的倍速。倍率越高重打越快（24x 约比 8x 快 1.8 倍）。", "Speed multiplier for headless engine replay (24x is ~1.8x faster than 8x).")))
             .AddSection("environment", section => section
                 .WithTitle(Txt("推理环境与自动探测", "Inference Environment"))
                 .AddInfoCard("env_status", Txt("当前检测状态", "Detected Environment"),

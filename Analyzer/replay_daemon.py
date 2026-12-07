@@ -316,48 +316,53 @@ class WarmReplayDaemon:
 
             out_tmp = Path(self.worker_tmp.name) / f"out_{int(time.time() * 1000)}.json"
             payload = dict(job_payload, output=str(out_tmp), resetFlags=reset_flags)
-            self.worker_wfile.write(json.dumps(payload) + "\n")
-            self.worker_wfile.flush()
+            try:
+                self.worker_wfile.write(json.dumps(payload) + "\n")
+                self.worker_wfile.flush()
 
-            while True:
-                line = self.worker_rfile.readline()
-                if not line:
-                    self._stop_worker()
-                    raise RuntimeError("Headless worker disconnected during job")
-                msg = json.loads(line)
-                mtype = msg.get("type")
-                if mtype == "infer":
-                    try:
-                        frame_bytes = base64.b64decode(msg["frame"])
-                        prev_action = msg.get("prevAction")
-                        req_id = int(msg.get("step", 0))
-                        resp = engine.infer(
-                            req_id=req_id,
-                            game="takeover",
-                            frame_bytes=frame_bytes,
-                            prev_action=-1 if prev_action is None else int(prev_action),
-                        )
-                        if not resp.get("ok"):
-                            raise ValueError(resp.get("error", "inference failed"))
-                        chosen = engine.games["takeover"].pending_recommended
-                        actions = [a for a in resp["actions"] if not a["banned"]]
-                        actions.sort(key=lambda a: (a["row"] != chosen, -a["prob"]))
-                        prob = next((a["prob"] for a in actions if a["row"] == chosen), 0.0)
-                        reply = {
-                            "row": int(chosen),
-                            "pwin": float(resp["pwin"]),
-                            "prob": float(prob),
-                            "ranking": [int(a["row"]) for a in actions],
-                            "guardEvent": resp.get("ux_guard_event"),
-                        }
-                    except Exception as exc:
-                        reply = {"error": str(exc)}
-                    self.worker_wfile.write(json.dumps(reply) + "\n")
-                    self.worker_wfile.flush()
-                elif mtype == "done":
-                    if not msg.get("ok"):
-                        raise RuntimeError(msg.get("error", "Worker job failed"))
-                    break
+                while True:
+                    line = self.worker_rfile.readline()
+                    if not line:
+                        self._stop_worker()
+                        raise RuntimeError("Headless worker disconnected during job")
+                    msg = json.loads(line)
+                    mtype = msg.get("type")
+                    if mtype == "infer":
+                        try:
+                            frame_bytes = base64.b64decode(msg["frame"])
+                            prev_action = msg.get("prevAction")
+                            req_id = int(msg.get("step", 0))
+                            resp = engine.infer(
+                                req_id=req_id,
+                                game="takeover",
+                                frame_bytes=frame_bytes,
+                                prev_action=-1 if prev_action is None else int(prev_action),
+                            )
+                            if not resp.get("ok"):
+                                raise ValueError(resp.get("error", "inference failed"))
+                            chosen = engine.games["takeover"].pending_recommended
+                            actions = [a for a in resp["actions"] if not a["banned"]]
+                            actions.sort(key=lambda a: (a["row"] != chosen, -a["prob"]))
+                            prob = next((a["prob"] for a in actions if a["row"] == chosen), 0.0)
+                            reply = {
+                                "row": int(chosen),
+                                "pwin": float(resp["pwin"]),
+                                "prob": float(prob),
+                                "ranking": [int(a["row"]) for a in actions],
+                                "guardEvent": resp.get("ux_guard_event"),
+                            }
+                        except Exception as exc:
+                            reply = {"error": str(exc)}
+                        self.worker_wfile.write(json.dumps(reply) + "\n")
+                        self.worker_wfile.flush()
+                    elif mtype == "done":
+                        if not msg.get("ok"):
+                            raise RuntimeError(msg.get("error", "Worker job failed"))
+                        break
+            except Exception:
+                # Reset broken/timed-out worker socket immediately so subsequent jobs never hit "cannot read from timed out object"
+                self._stop_worker()
+                raise
 
             result = json.loads(out_tmp.read_text(encoding="utf-8-sig"))
             out_tmp.unlink(missing_ok=True)

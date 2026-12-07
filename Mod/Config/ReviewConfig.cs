@@ -15,6 +15,7 @@ public sealed class ReviewPreferences
     public WorkerWarmupMode WarmupMode { get; set; } = WorkerWarmupMode.OnReviewOpen;
     public int WorkerIdleMinutes { get; set; } = 10;
     public int DeepReplayWorkers { get; set; } = 2;
+    public int WorkerTimeScale { get; set; } = 24;
     public bool PreferSpireAdvisor { get; set; } = true;
     public string CustomPythonPath { get; set; } = "";
     public string CustomModelsDir { get; set; } = "";

@@ -12,6 +12,9 @@ internal static class TurnDiffView
     private sealed class JobState
     {
         public Task<JsonElement> Task { get; set; } = null!;
+        public StreamWriter? Stdin { get; set; }
+        public readonly object StdinLock = new();
+        public List<string> PendingCommands { get; } = new();
         public double Percent { get; set; }
         public string Message { get; set; } = "";
         public string? Error { get; set; }
@@ -25,7 +28,7 @@ internal static class TurnDiffView
     internal static string CachePath(string journalPath, string runId) =>
         Path.Combine(Path.GetDirectoryName(journalPath)!, "reports", $"turns-{runId}.json");
 
-    internal static (int Diffs, int Total)? TryReadSummary(string journalPath, string runId)
+    internal static (int Diffs, int Total, bool Completed)? TryReadSummary(string journalPath, string runId)
     {
         string path = CachePath(journalPath, runId);
         if (!File.Exists(path)) return null;
@@ -33,15 +36,45 @@ internal static class TurnDiffView
         {
             using var doc = JsonDocument.Parse(File.ReadAllBytes(path));
             var r = doc.RootElement;
-            if (Get(r, "status").ToString() != "completed") return null;
+            string st = Get(r, "status").ToString();
+            if (st is not ("completed" or "running")) return null;
             int diffs = Get(r, "turnDiffCount").ValueKind == JsonValueKind.Number ? Get(r, "turnDiffCount").GetInt32() : 0;
             int total = Get(r, "totalCombatTurns").ValueKind == JsonValueKind.Number ? Get(r, "totalCombatTurns").GetInt32() : 0;
-            return (diffs, total);
+            return (diffs, total, st == "completed");
         }
         catch
         {
             return null;
         }
+    }
+
+    internal static JsonElement? TryReadSnapshot(string journalPath, string runId)
+    {
+        string path = CachePath(journalPath, runId);
+        if (!File.Exists(path)) return null;
+        try
+        {
+            using var doc = JsonDocument.Parse(File.ReadAllBytes(path));
+            return doc.RootElement.Clone();
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    internal static Dictionary<(int Floor, int Combat, int Turn), JsonElement> ReadTurnMap(string journalPath, string runId)
+    {
+        var map = new Dictionary<(int, int, int), JsonElement>();
+        if (TryReadSnapshot(journalPath, runId) is not { } snap) return map;
+        foreach (var t in Items(Get(snap, "turns")))
+        {
+            if (Get(t, "floor").TryGetInt32(out int fl) &&
+                Get(t, "combat").TryGetInt32(out int cb) &&
+                Get(t, "turn").TryGetInt32(out int tn))
+                map[(fl, cb, tn)] = t;
+        }
+        return map;
     }
 
     internal static (bool Running, double Percent, string Message, string? Error) GetLiveState(string journalPath, string runId)
@@ -59,10 +92,36 @@ internal static class TurnDiffView
             st.Listeners.Add(onChanged);
     }
 
+    private static void SendPriorityCommand(string journalPath, string reportPath, string runId, string character, string command, Action onStateChanged)
+    {
+        string cachePath = CachePath(journalPath, runId);
+        if (!jobs.TryGetValue(cachePath, out var st) || st.Done)
+            StartBackground(journalPath, reportPath, runId, character, onStateChanged);
+        st = jobs[cachePath];
+        lock (st.StdinLock)
+        {
+            if (st.Stdin != null)
+            {
+                try { st.Stdin.WriteLine(command); st.Stdin.Flush(); } catch { }
+            }
+            else
+            {
+                st.PendingCommands.Add(command);
+            }
+        }
+    }
+
+    internal static void PrioritizeTurn(string journalPath, string reportPath, string runId, string character, int floor, int combat, int turn, Action onStateChanged) =>
+        SendPriorityCommand(journalPath, reportPath, runId, character, $"PRIORITIZE_TURN {floor} {combat} {turn}", onStateChanged);
+
+    internal static void PrioritizeCombat(string journalPath, string reportPath, string runId, string character, int floor, int combat, Action onStateChanged) =>
+        SendPriorityCommand(journalPath, reportPath, runId, character, $"PRIORITIZE_COMBAT {floor} {combat}", onStateChanged);
+
     internal static void StartBackground(string journalPath, string reportPath, string runId, string character, Action onStateChanged)
     {
         string cachePath = CachePath(journalPath, runId);
         int workers = Math.Clamp(ReviewConfig.Current.DeepReplayWorkers, 1, 6);
+        int timeScale = Math.Clamp(ReviewConfig.Current.WorkerTimeScale, 4, 64);
 
         if (jobs.TryGetValue(cachePath, out var existing) && !existing.Done)
         {
@@ -75,7 +134,7 @@ internal static class TurnDiffView
         var state = new JobState
         {
             Percent = 1,
-            Message = T($"正在后台启动 {workers} 个无头引擎...", $"Starting {workers} headless workers...")
+            Message = T($"正在后台启动 {workers} 个无头引擎（{timeScale}x）...", $"Starting {workers} headless workers ({timeScale}x)...")
         };
         state.Listeners.Add(onStateChanged);
 
@@ -94,7 +153,7 @@ internal static class TurnDiffView
         {
             try
             {
-                var res = ExecuteBatch(reportPath, character, cachePath, workers, (pct, msg) =>
+                var res = ExecuteBatch(state, reportPath, character, cachePath, workers, timeScale, (pct, msg) =>
                 {
                     state.Percent = pct;
                     state.Message = msg;
@@ -113,6 +172,14 @@ internal static class TurnDiffView
                 NotifyAll();
                 throw;
             }
+            finally
+            {
+                lock (state.StdinLock)
+                {
+                    try { state.Stdin?.Close(); } catch { }
+                    state.Stdin = null;
+                }
+            }
         });
         jobs[cachePath] = state;
         onStateChanged();
@@ -122,46 +189,43 @@ internal static class TurnDiffView
         Action<int, int, int> jumpToTurn, Action onStateChanged)
     {
         int workers = Math.Clamp(ReviewConfig.Current.DeepReplayWorkers, 1, 6);
+        int timeScale = Math.Clamp(ReviewConfig.Current.WorkerTimeScale, 4, 64);
         string cachePath = CachePath(journalPath, runId);
 
         var (_, body, close) = ReviewTheme.CreateOverlay(
             host,
             T("整局深度回合分歧分析", "Full-Run Turn-Level Diff Analysis"),
-            T($"多 Worker（当前 {workers} 并发）单回合实机接管 · 全维度对比血量/Buff/遗物/药水/有序抽牌堆",
-              $"Multi-worker ({workers} parallel) single-turn engine takeover · full state comparison"),
+            T($"多 Worker（{workers} 并发 · {timeScale}x）单回合实机接管 · 流式增量展示已分析结果",
+              $"Multi-worker ({workers} parallel · {timeScale}x) single-turn takeover · streaming results"),
             new Vector2(1060, 700),
             theme,
             layerOrder: 106);
 
-        if (File.Exists(cachePath))
+        var existingSnap = TryReadSnapshot(journalPath, runId);
+        bool hasCompleted = existingSnap is { } es && Get(es, "status").ToString() == "completed";
+        if (hasCompleted && existingSnap is { } doneData)
         {
-            try
-            {
-                using var doc = JsonDocument.Parse(File.ReadAllBytes(cachePath));
-                RenderResults(body, doc.RootElement.Clone(), (fl, cb, tn) => { close(); jumpToTurn(fl, cb, tn); });
-                return;
-            }
-            catch { }
+            RenderResults(body, doneData, (fl, cb, tn) => { close(); jumpToTurn(fl, cb, tn); }, isRunning: false);
+            return;
         }
 
-        // Ensure job is running (or retry if previous attempt failed)
         if (!jobs.TryGetValue(cachePath, out var st) || (st.Done && st.Error != null))
             StartBackground(journalPath, reportPath, runId, character, onStateChanged);
 
         st = jobs[cachePath];
 
-        var statusCard = ReviewTheme.MakeCard(padH: 20, padV: 24);
+        var statusCard = ReviewTheme.MakeCard(padH: 16, padV: 14);
         var box = new VBoxContainer();
-        box.AddThemeConstantOverride("separation", 12);
+        box.AddThemeConstantOverride("separation", 8);
         statusCard.AddChild(box);
-        var statusLbl = ReviewTheme.MakeLabel(st.Message, 15, ReviewTheme.Gold, wrap: true);
+        var statusLbl = ReviewTheme.MakeLabel(st.Message, 14, ReviewTheme.Gold, wrap: true);
         var bar = new ProgressBar
         {
             MinValue = 0,
             MaxValue = 100,
             Value = st.Percent,
             ShowPercentage = true,
-            CustomMinimumSize = new Vector2(0, 24)
+            CustomMinimumSize = new Vector2(0, 22)
         };
         var actionsRow = new HBoxContainer();
         actionsRow.AddThemeConstantOverride("separation", 10);
@@ -184,6 +248,12 @@ internal static class TurnDiffView
         box.AddChild(actionsRow);
         body.AddChild(statusCard);
 
+        var liveResultsHost = new VBoxContainer { SizeFlagsVertical = Control.SizeFlags.ExpandFill, SizeFlagsHorizontal = Control.SizeFlags.ExpandFill };
+        liveResultsHost.AddThemeConstantOverride("separation", 8);
+        body.AddChild(liveResultsHost);
+
+        int lastRenderedCount = -1;
+
         void SyncView()
         {
             if (!GodotObject.IsInstanceValid(body)) return;
@@ -194,7 +264,7 @@ internal static class TurnDiffView
                     body.RemoveChild(child);
                     child.QueueFree();
                 }
-                RenderResults(body, ready, (fl, cb, tn) => { close(); jumpToTurn(fl, cb, tn); });
+                RenderResults(body, ready, (fl, cb, tn) => { close(); jumpToTurn(fl, cb, tn); }, isRunning: false);
                 return;
             }
             if (st.Error != null)
@@ -209,13 +279,30 @@ internal static class TurnDiffView
             }
             if (GodotObject.IsInstanceValid(statusLbl)) statusLbl.Text = st.Message;
             if (GodotObject.IsInstanceValid(bar)) bar.Value = Math.Clamp(st.Percent, 0, 100);
+
+            // Stream already-analyzed turns live without waiting for 100% completion
+            if (TryReadSnapshot(journalPath, runId) is { } partial)
+            {
+                int cnt = Get(partial, "checkedTurns").ValueKind == JsonValueKind.Number ? Get(partial, "checkedTurns").GetInt32() : 0;
+                if (cnt > 0 && cnt != lastRenderedCount && GodotObject.IsInstanceValid(liveResultsHost))
+                {
+                    lastRenderedCount = cnt;
+                    foreach (var child in liveResultsHost.GetChildren())
+                    {
+                        liveResultsHost.RemoveChild(child);
+                        child.QueueFree();
+                    }
+                    RenderResults(liveResultsHost, partial, (fl, cb, tn) => { close(); jumpToTurn(fl, cb, tn); }, isRunning: true);
+                }
+            }
         }
 
         st.Listeners.Add(SyncView);
         SyncView();
     }
 
-    private static JsonElement ExecuteBatch(string reportPath, string character, string cachePath, int workers, Action<double, string> onProgress)
+    private static JsonElement ExecuteBatch(JobState state, string reportPath, string character, string cachePath,
+        int workers, int timeScale, Action<double, string> onProgress)
     {
         var env = EnvironmentResolver.Resolve();
         if (string.IsNullOrEmpty(env.PythonPath) || string.IsNullOrEmpty(env.ModelsDir) || string.IsNullOrEmpty(env.CombatReplayScript))
@@ -231,6 +318,7 @@ internal static class TurnDiffView
         {
             UseShellExecute = false,
             CreateNoWindow = true,
+            RedirectStandardInput = true,
             RedirectStandardOutput = true,
             RedirectStandardError = true,
             StandardOutputEncoding = Encoding.UTF8,
@@ -246,10 +334,23 @@ internal static class TurnDiffView
         info.ArgumentList.Add(env.GameDir);
         info.ArgumentList.Add("--workers");
         info.ArgumentList.Add(workers.ToString());
+        info.ArgumentList.Add("--time-scale");
+        info.ArgumentList.Add(timeScale.ToString());
         info.ArgumentList.Add("--output");
         info.ArgumentList.Add(cachePath);
 
         using var proc = Process.Start(info) ?? throw new IOException("Failed to launch batch_turn_replay.py");
+        lock (state.StdinLock)
+        {
+            state.Stdin = proc.StandardInput;
+            foreach (var cmd in state.PendingCommands)
+            {
+                try { state.Stdin.WriteLine(cmd); } catch { }
+            }
+            try { state.Stdin.Flush(); } catch { }
+            state.PendingCommands.Clear();
+        }
+
         var stdoutTask = proc.StandardOutput.ReadToEndAsync();
         var errLines = new List<string>();
         while (proc.StandardError.ReadLine() is { } line)
@@ -273,8 +374,8 @@ internal static class TurnDiffView
                     string msg = stage switch
                     {
                         "loading_model" => T("正在加载角色模型权重...", "Loading character model..."),
-                        "starting_workers" => T($"正在启动 {workers} 个无头游戏引擎...", $"Booting {workers} headless workers..."),
-                        "baseline" => T($"正在采集玩家各场战斗基线态 · {pct:F0}%（{done}/{total} · 第 {fl} 层）",
+                        "starting_workers" => T($"正在启动 {workers} 个无头游戏引擎（{timeScale}x）...", $"Booting {workers} headless workers ({timeScale}x)..."),
+                        "baseline" => T($"正在采集玩家战斗基线 · {pct:F0}%（{done}/{total} · 第 {fl} 层）",
                                         $"Recording player baselines · {pct:F0}% ({done}/{total} · Floor {fl})"),
                         _ => T($"正在对比第 {fl} 层 回合 {tn} · {pct:F0}%（{done}/{total} · 已检出 {diffs} 处回合分歧 · 预计剩余 {etaOrStage}s）",
                                $"Checking Floor {fl} Turn {tn} · {pct:F0}% ({done}/{total} · {diffs} turn diffs · ETA {etaOrStage}s)")
@@ -282,7 +383,7 @@ internal static class TurnDiffView
                     onProgress(pct, msg);
                 }
             }
-            else if (!string.IsNullOrWhiteSpace(line))
+            else if (!string.IsNullOrWhiteSpace(line) && !line.StartsWith("WARN ", StringComparison.Ordinal))
             {
                 errLines.Add(line);
             }
@@ -296,7 +397,7 @@ internal static class TurnDiffView
         return doc.RootElement.Clone();
     }
 
-    private static string TranslateReason(string r)
+    internal static string TranslateReason(string r)
     {
         if (r.StartsWith("hp(", StringComparison.Ordinal)) return T("血量 ", "HP ") + r[3..^1];
         if (r.StartsWith("maxHp(", StringComparison.Ordinal)) return T("血上限 ", "MaxHP ") + r[6..^1];
@@ -320,11 +421,22 @@ internal static class TurnDiffView
             "discardPile_order" => T("弃牌堆顺序不同", "Discard Order Diff"),
             "discardPile" => T("弃牌堆内容不同", "Discard Pile Diff"),
             "exhaustPile" => T("消耗堆不同", "Exhaust Pile Diff"),
+            "baseline_failed" or "baseline_missing_turn" => T("基线录像异常跳过", "Baseline Skipped"),
             _ => r
         };
     }
 
-    private static void RenderResults(VBoxContainer body, JsonElement data, Action<int, int, int> onJump)
+    internal static string FormatModelActionShort(JsonElement a)
+    {
+        int verb = Get(a, "verb").ValueKind == JsonValueKind.Number ? Get(a, "verb").GetInt32() : 0;
+        return verb == 1 ? T("结束回合", "End Turn")
+            : verb == 3 ? Loc("cards", Get(a, "card") + ".title", Get(a, "card").ToString())
+            : verb == 4 ? T("用药 ", "Potion ") + Loc("potions", Get(a, "potion") + ".title", Get(a, "potion").ToString())
+            : verb == 7 ? T("选牌", "Select")
+            : T("操作", "Action");
+    }
+
+    private static void RenderResults(VBoxContainer body, JsonElement data, Action<int, int, int> onJump, bool isRunning)
     {
         int totalTurns = Get(data, "totalCombatTurns").ValueKind == JsonValueKind.Number ? Get(data, "totalCombatTurns").GetInt32() : 0;
         int checkedTurns = Get(data, "checkedTurns").ValueKind == JsonValueKind.Number ? Get(data, "checkedTurns").GetInt32() : 0;
@@ -336,11 +448,11 @@ internal static class TurnDiffView
         summary.AddThemeConstantOverride("h_separation", 8);
         summary.AddThemeConstantOverride("v_separation", 6);
         body.AddChild(summary);
-        summary.AddChild(ReviewTheme.MakePill(T($"总战斗回合 {totalTurns}", $"Total Turns {totalTurns}"), ReviewTheme.Cream, 12, ReviewTheme.CardInnerBg));
+        summary.AddChild(ReviewTheme.MakePill(T($"已检核 {checkedTurns}/{totalTurns} 回合", $"Checked {checkedTurns}/{totalTurns}"), ReviewTheme.Cream, 12, ReviewTheme.CardInnerBg));
         summary.AddChild(ReviewTheme.MakePill(T($"确认回合分歧 {diffCount} 处", $"True Turn Diffs {diffCount}"), diffCount > 0 ? ReviewTheme.DisagreeRed : ReviewTheme.AgreeGreen, 12));
         summary.AddChild(ReviewTheme.MakePill(T($"全状态等价消除 {eqSaved} 回合", $"Equivalent Saved {eqSaved}"), ReviewTheme.AgreeGreen, 12));
-        if (elapsed > 0)
-            summary.AddChild(ReviewTheme.MakePill(T($"耗时 {elapsed:F1}s（检核 {checkedTurns} 回合）", $"{elapsed:F1}s ({checkedTurns} checked)"), ReviewTheme.Subtle, 12, ReviewTheme.PanelBg));
+        if (!isRunning && elapsed > 0)
+            summary.AddChild(ReviewTheme.MakePill(T($"总耗时 {elapsed:F1}s", $"{elapsed:F1}s"), ReviewTheme.Subtle, 12, ReviewTheme.PanelBg));
 
         var scroll = new ScrollContainer { SizeFlagsVertical = Control.SizeFlags.ExpandFill };
         body.AddChild(scroll);
@@ -348,10 +460,16 @@ internal static class TurnDiffView
         list.AddThemeConstantOverride("separation", 8);
         scroll.AddChild(list);
 
-        var diffTurns = Items(Get(data, "turns")).Where(t => Get(t, "isDiff").ValueKind == JsonValueKind.True).ToArray();
+        var diffTurns = Items(Get(data, "turns"))
+            .Where(t => Get(t, "isDiff").ValueKind == JsonValueKind.True && Get(t, "status").ToString() != "baseline_failed")
+            .ToArray();
         if (diffTurns.Length == 0)
         {
-            list.AddChild(ReviewTheme.MakeLabel(T("本局所有战斗回合在完整状态对比下均与模型等价！", "All combat turns matched the model's full post-turn state!"), 15, ReviewTheme.AgreeGreen));
+            list.AddChild(ReviewTheme.MakeLabel(
+                isRunning
+                    ? T("已完成回合暂未发现状态分歧，后台仍在继续分析中...", "No turn diffs found so far; background analysis continuing...")
+                    : T("本局所有战斗回合在完整状态对比下均与模型等价！", "All combat turns matched the model's full post-turn state!"),
+                15, ReviewTheme.AgreeGreen));
             return;
         }
 
@@ -391,15 +509,7 @@ internal static class TurnDiffView
                 actFlow.AddThemeConstantOverride("v_separation", 4);
                 actFlow.AddChild(ReviewTheme.MakeLabel(T("模型本回合：", "Model Turn:"), 12, ReviewTheme.ModelPurple));
                 foreach (var a in acts)
-                {
-                    int verb = Get(a, "verb").ValueKind == JsonValueKind.Number ? Get(a, "verb").GetInt32() : 0;
-                    string txt = verb == 1 ? T("结束回合", "End Turn")
-                        : verb == 3 ? Loc("cards", Get(a, "card") + ".title", Get(a, "card").ToString())
-                        : verb == 4 ? T("用药 ", "Potion ") + Loc("potions", Get(a, "potion") + ".title", Get(a, "potion").ToString())
-                        : verb == 7 ? T("选牌", "Select")
-                        : T("操作", "Action");
-                    actFlow.AddChild(ReviewTheme.MakePill(txt, ReviewTheme.Cream, 11, ReviewTheme.CardInnerBg));
-                }
+                    actFlow.AddChild(ReviewTheme.MakePill(FormatModelActionShort(a), ReviewTheme.Cream, 11, ReviewTheme.CardInnerBg));
                 box.AddChild(actFlow);
             }
 

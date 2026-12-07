@@ -361,6 +361,8 @@ internal sealed class HistoryReader(Node screen, NButton button, string journal,
         }
 
         Action<int, int, int>? jumpToTurnHandler = null;
+        Action? refreshTurnBtnCallback = null;
+        Action? onTurnAnalysisUpdated = null;
         if (overlay != null && GodotObject.IsInstanceValid(overlay) &&
             overlay.FindChild("HeaderActions", true, false) is HBoxContainer headerActions)
         {
@@ -374,20 +376,21 @@ internal sealed class HistoryReader(Node screen, NButton button, string journal,
                 {
                     if (!GodotObject.IsInstanceValid(turnDiffBtn)) return;
                     var summary = TurnDiffView.TryReadSummary(journal, id);
-                    if (summary is { } ts)
-                    {
-                        turnDiffBtn.Text = ReviewI18n.T($"★ 回合分歧 {ts.Diffs}/{ts.Total}", $"★ Turn Diff {ts.Diffs}/{ts.Total}");
-                        return;
-                    }
                     var live = TurnDiffView.GetLiveState(journal, id);
-                    if (live.Running)
+                    if (summary is { Completed: true } ts)
+                        turnDiffBtn.Text = ReviewI18n.T($"★ 回合分歧 {ts.Diffs}/{ts.Total}", $"★ Turn Diff {ts.Diffs}/{ts.Total}");
+                    else if (live.Running)
                         turnDiffBtn.Text = ReviewI18n.T($"深度分析中 {live.Percent:F0}%", $"Analyzing {live.Percent:F0}%");
                     else if (live.Error != null)
                         turnDiffBtn.Text = ReviewI18n.T("深度分析失败（重试）", "Analysis Failed");
+                    else if (summary is { } partial)
+                        turnDiffBtn.Text = ReviewI18n.T($"继续回合分析 ({partial.Diffs})", $"Resume ({partial.Diffs})");
                     else
                         turnDiffBtn.Text = ReviewI18n.T("★ 深度回合分析", "★ Turn Diffs");
+                    onTurnAnalysisUpdated?.Invoke();
                 }
 
+                refreshTurnBtnCallback = RefreshTurnDiffBtn;
                 TurnDiffView.Subscribe(journal, id, RefreshTurnDiffBtn);
                 RefreshTurnDiffBtn();
 
@@ -395,13 +398,11 @@ internal sealed class HistoryReader(Node screen, NButton button, string journal,
                 {
                     var summary = TurnDiffView.TryReadSummary(journal, id);
                     var live = TurnDiffView.GetLiveState(journal, id);
-                    if (summary == null && !live.Running && live.Error == null)
+                    if (summary is not { Completed: true } && !live.Running && live.Error == null)
                     {
-                        // First click: start in background without blocking normal review
                         TurnDiffView.StartBackground(journal, cachedReportPath!, id, character, RefreshTurnDiffBtn);
                         return;
                     }
-                    // Running, completed, or failed: open detail overlay (can be hidden anytime)
                     TurnDiffView.Open(
                         screen, theme!, journal, cachedReportPath!, id, character,
                         (fl, cb, tn) => jumpToTurnHandler?.Invoke(fl, cb, tn),
@@ -441,7 +442,7 @@ internal sealed class HistoryReader(Node screen, NButton button, string journal,
         var nextDiff = ReviewTheme.MakeAccentButton(ReviewI18n.T("下分歧 ▶", "Diff ▶"), ReviewTheme.DisagreeRed);
         var mapButton = ReviewTheme.MakeAccentButton(ReviewI18n.T("查看当时地图", "View Map"), ReviewTheme.Gold);
         var shopButton = ReviewTheme.MakeAccentButton(ReviewI18n.T("商店复盘", "Shop Review"), ReviewTheme.Aqua);
-        var replayButton = ReviewTheme.MakeAccentButton(ReviewI18n.T("模型重打本场", "Model Replay"), ReviewTheme.ModelPurple);
+        var replayButton = ReviewTheme.MakeAccentButton(ReviewI18n.T("模型接管推演", "Model Takeover"), ReviewTheme.ModelPurple);
 
         foreach (var ctrl in new Control[] { floors, phase, picker, previous, next, diffFilter, prevDiff, nextDiff, mapButton, shopButton, replayButton })
             nav.AddChild(ctrl);
@@ -480,7 +481,11 @@ internal sealed class HistoryReader(Node screen, NButton button, string journal,
         int[] macroDiffIndexes = allDiffIndexes.Where(i => !IsCombatStep(steps[i], phases[i])).ToArray();
         int[] CurrentDiffIndexes() => diffScope switch { 1 => combatDiffIndexes, 2 => macroDiffIndexes, _ => allDiffIndexes };
 
+        const int ByTurnPhaseId = -2;
         int current = -1;
+        bool byTurnMode = false;
+        var currentFloorTurns = new List<(int Floor, int Combat, int Turn, int FirstRawIdx, bool HasStepDiff)>();
+        int currentTurnIdx = -1;
         Action<int>? focusFloor = null;
 
         void RefreshDiffButtons()
@@ -490,9 +495,207 @@ internal sealed class HistoryReader(Node screen, NButton button, string journal,
             nextDiff.Disabled = current < 0 || !pool.Any(d => d > current);
         }
 
+        void RenderByTurn(int turnListIdx)
+        {
+            if ((uint)turnListIdx >= currentFloorTurns.Count) return;
+            byTurnMode = true;
+            currentTurnIdx = turnListIdx;
+            var info = currentFloorTurns[turnListIdx];
+            picker.Select(turnListIdx);
+            previous.Disabled = turnListIdx == 0;
+            next.Disabled = turnListIdx + 1 == currentFloorTurns.Count;
+
+            // Left column: show opening public state of this turn
+            RenderStepDetail(rawSteps, info.FirstRawIdx, leftCol, rightCol);
+            // Replace right column with Turn-level comparison & priority controls
+            ClearChildren(rightCol);
+
+            var turnMap = TurnDiffView.ReadTurnMap(journal, id);
+            bool hasResult = turnMap.TryGetValue((info.Floor, info.Combat, info.Turn), out var turnRes);
+            string resStatus = hasResult ? Get(turnRes, "status").ToString() : "";
+
+            var rightHead = new HBoxContainer();
+            rightHead.AddThemeConstantOverride("separation", 8);
+            rightCol.AddChild(rightHead);
+            rightHead.AddChild(ReviewTheme.MakeLabel(
+                ReviewI18n.T($"按回合复盘 · 战 {info.Combat} 回合 {info.Turn}", $"By-Turn Review · Combat {info.Combat} Turn {info.Turn}"),
+                16, ReviewTheme.Gold));
+
+            if (!info.HasStepDiff)
+                rightHead.AddChild(ReviewTheme.MakePill(ReviewI18n.T("全程与模型一致", "Fully Agreed"), ReviewTheme.AgreeGreen, 12));
+            else if (hasResult && resStatus == "baseline_failed")
+                rightHead.AddChild(ReviewTheme.MakePill(ReviewI18n.T("基线录像异常", "Baseline Skipped"), ReviewTheme.EnergyOrange, 12));
+            else if (hasResult && Get(turnRes, "isDiff").ValueKind == JsonValueKind.True)
+                rightHead.AddChild(ReviewTheme.MakePill(ReviewI18n.T("存在回合分歧", "Turn Diff"), ReviewTheme.DisagreeRed, 12));
+            else if (hasResult)
+                rightHead.AddChild(ReviewTheme.MakePill(ReviewI18n.T("★ 全状态等价", "★ State Equivalent"), ReviewTheme.AgreeGreen, 12));
+            else
+                rightHead.AddChild(ReviewTheme.MakePill(ReviewI18n.T("待深度分析", "Pending Analysis"), ReviewTheme.Muted, 12, ReviewTheme.CardInnerBg));
+
+            // Player actions in this turn
+            var playerTurnSteps = rawSteps.Where(st =>
+                Get(st, "floor").ToString() == info.Floor.ToString() &&
+                Get(st, "combat").ToString() == info.Combat.ToString() &&
+                Get(st, "turn").ToString() == info.Turn.ToString() &&
+                Get(st, "kind").ToString() is "Combat" or "CardSelect").ToArray();
+
+            var pCard = ReviewTheme.MakeCard(ReviewTheme.CardInnerBg, new Color(ReviewTheme.PlayerBlue.R, ReviewTheme.PlayerBlue.G, ReviewTheme.PlayerBlue.B, 0.5f), 12, 10);
+            var pBox = new VBoxContainer();
+            pBox.AddThemeConstantOverride("separation", 6);
+            pCard.AddChild(pBox);
+            pBox.AddChild(ReviewTheme.MakeLabel(ReviewI18n.T("玩家本回合操作", "Player Turn Actions"), 14, ReviewTheme.PlayerBlue));
+            var pFlow = new HFlowContainer();
+            pFlow.AddThemeConstantOverride("h_separation", 6);
+            pFlow.AddThemeConstantOverride("v_separation", 4);
+            foreach (var st in playerTurnSteps)
+            {
+                var aRows = Items(Get(st, "actual", "rows"));
+                if (aRows.Length == 0) continue;
+                string txt = string.Join("、", aRows.Select(r => ActionText(st, r)));
+                pFlow.AddChild(ReviewTheme.MakePill(txt, ReviewTheme.Cream, 12, ReviewTheme.PanelBg));
+            }
+            pBox.AddChild(pFlow);
+            rightCol.AddChild(pCard);
+
+            if (!info.HasStepDiff)
+            {
+                rightCol.AddChild(ReviewTheme.MakeLabel(
+                    ReviewI18n.T("本回合每一步操作均与模型首选一致，无需额外推演。", "Every step in this turn matched the model's top choice."),
+                    13, ReviewTheme.AgreeGreen, wrap: true));
+                return;
+            }
+
+            if (hasResult)
+            {
+                var mCard = ReviewTheme.MakeCard(ReviewTheme.CardInnerBg, new Color(ReviewTheme.ModelPurple.R, ReviewTheme.ModelPurple.G, ReviewTheme.ModelPurple.B, 0.5f), 12, 10);
+                var mBox = new VBoxContainer();
+                mBox.AddThemeConstantOverride("separation", 6);
+                mCard.AddChild(mBox);
+                mBox.AddChild(ReviewTheme.MakeLabel(ReviewI18n.T("模型单回合接管操作", "Model Single-Turn Takeover"), 14, ReviewTheme.ModelPurple));
+                var mFlow = new HFlowContainer();
+                mFlow.AddThemeConstantOverride("h_separation", 6);
+                mFlow.AddThemeConstantOverride("v_separation", 4);
+                foreach (var a in Items(Get(turnRes, "modelActions")))
+                    mFlow.AddChild(ReviewTheme.MakePill(TurnDiffView.FormatModelActionShort(a), ReviewTheme.Cream, 12, ReviewTheme.PanelBg));
+                mBox.AddChild(mFlow);
+
+                var pHp = Get(turnRes, "playerHpAfter");
+                var mHp = Get(turnRes, "modelHpAfter");
+                if (pHp.ValueKind == JsonValueKind.Number && mHp.ValueKind == JsonValueKind.Number)
+                    mBox.AddChild(ReviewTheme.MakeLabel(
+                        ReviewI18n.T($"敌方回合后血量：玩家 {pHp} HP vs 模型 {mHp} HP", $"HP After Enemy Turn: Player {pHp} vs Model {mHp}"),
+                        12, ReviewTheme.Muted));
+
+                var reasons = Items(Get(turnRes, "reasons"));
+                if (reasons.Length > 0)
+                {
+                    var rFlow = new HFlowContainer();
+                    rFlow.AddThemeConstantOverride("h_separation", 6);
+                    rFlow.AddThemeConstantOverride("v_separation", 4);
+                    foreach (var r in reasons)
+                        rFlow.AddChild(ReviewTheme.MakePill(TurnDiffView.TranslateReason(r.ToString()), ReviewTheme.DisagreeRed, 11));
+                    mBox.AddChild(rFlow);
+                }
+                else
+                {
+                    mBox.AddChild(ReviewTheme.MakeLabel(
+                        ReviewI18n.T("回合末血量、格挡、Buff、遗物计数、药水、敌人及有序抽牌堆与玩家实战完全一致。", "Full post-turn state (HP, powers, relics, potions, ordered draw pile) is identical to actual play."),
+                        12, ReviewTheme.AgreeGreen, wrap: true));
+                }
+                rightCol.AddChild(mCard);
+            }
+            else if (!string.IsNullOrEmpty(cachedReportPath) && File.Exists(cachedReportPath))
+            {
+                var pendingCard = ReviewTheme.MakeCard(ReviewTheme.CardInnerBg, ReviewTheme.GoldBorder, 12, 12);
+                var pendingBox = new VBoxContainer();
+                pendingBox.AddThemeConstantOverride("separation", 8);
+                pendingCard.AddChild(pendingBox);
+                pendingBox.AddChild(ReviewTheme.MakeLabel(
+                    ReviewI18n.T("本回合存在步骤级分歧，尚未完成全状态深度推演。你可以将其置顶到后台分析队列最前：",
+                                 "This turn has step-level diffs and hasn't been deep-checked yet. Prioritize it in the background queue:"),
+                    13, ReviewTheme.Muted, wrap: true));
+                var btnRow = new HBoxContainer();
+                btnRow.AddThemeConstantOverride("separation", 8);
+                var priTurnBtn = ReviewTheme.MakeAccentButton(ReviewI18n.T("★ 优先分析本回合（置顶）", "★ Prioritize This Turn"), ReviewTheme.ModelPurple);
+                priTurnBtn.Pressed += () =>
+                {
+                    TurnDiffView.PrioritizeTurn(journal, cachedReportPath!, id, character, info.Floor, info.Combat, info.Turn, () => refreshTurnBtnCallback?.Invoke());
+                    priTurnBtn.Text = ReviewI18n.T("已置顶排队中...", "Queued First...");
+                    priTurnBtn.Disabled = true;
+                };
+                var priCombatBtn = ReviewTheme.MakeAccentButton(ReviewI18n.T("优先分析本场战斗（置顶）", "Prioritize Whole Combat"), ReviewTheme.Aqua);
+                priCombatBtn.Pressed += () =>
+                {
+                    TurnDiffView.PrioritizeCombat(journal, cachedReportPath!, id, character, info.Floor, info.Combat, () => refreshTurnBtnCallback?.Invoke());
+                    priCombatBtn.Text = ReviewI18n.T("本场已置顶排队中...", "Combat Queued...");
+                    priCombatBtn.Disabled = true;
+                };
+                btnRow.AddChild(priTurnBtn);
+                btnRow.AddChild(priCombatBtn);
+                pendingBox.AddChild(btnRow);
+                rightCol.AddChild(pendingCard);
+            }
+        }
+
+        void EnterByTurnPhase(string floorStr)
+        {
+            byTurnMode = true;
+            currentFloorTurns.Clear();
+            var seenTurns = new HashSet<(int, int, int)>();
+            for (int r = 0; r < rawSteps.Length; r++)
+            {
+                var st = rawSteps[r];
+                if (Get(st, "floor").ToString() != floorStr || Get(st, "kind").ToString() != "Combat") continue;
+                if (!Get(st, "turn").TryGetInt32(out int tn) || tn <= 0) continue;
+                int fl = Get(st, "floor").TryGetInt32(out int fv) ? fv : 0;
+                int cb = Get(st, "combat").TryGetInt32(out int cv) ? cv : 0;
+                if (!seenTurns.Add((fl, cb, tn))) continue;
+                bool hasDiff = false;
+                for (int k = r; k < rawSteps.Length; k++)
+                {
+                    var sk = rawSteps[k];
+                    if (Get(sk, "floor").ToString() != floorStr || Get(sk, "combat").ToString() != cb.ToString() || Get(sk, "turn").ToString() != tn.ToString())
+                        break;
+                    if (IsDisagreement(rawSteps, k)) { hasDiff = true; break; }
+                }
+                currentFloorTurns.Add((fl, cb, tn, r, hasDiff));
+            }
+            if (currentFloorTurns.Count == 0) return;
+
+            var turnMap = TurnDiffView.ReadTurnMap(journal, id);
+            picker.Clear();
+            for (int idx = 0; idx < currentFloorTurns.Count; idx++)
+            {
+                var t = currentFloorTurns[idx];
+                string tag;
+                if (!t.HasStepDiff) tag = ReviewI18n.T(" [一致]", " [OK]");
+                else if (turnMap.TryGetValue((t.Floor, t.Combat, t.Turn), out var tr))
+                {
+                    tag = Get(tr, "status").ToString() == "baseline_failed" ? ReviewI18n.T(" [基线异常]", " [Err]")
+                        : Get(tr, "isDiff").ValueKind == JsonValueKind.True ? ReviewI18n.T(" [回合分歧]", " [Turn Diff]")
+                        : ReviewI18n.T(" [全状态等价]", " [Equiv]");
+                }
+                else tag = ReviewI18n.T(" [待分析]", " [Pending]");
+                picker.AddItem(ReviewI18n.T($"战{t.Combat} · 第 {t.Turn} 回合{tag}", $"C{t.Combat} · Turn {t.Turn}{tag}"), idx);
+            }
+            shopButton.Visible = false;
+            mapButton.Visible = false;
+            replayButton.Visible = true;
+            RenderByTurn(Math.Clamp(currentTurnIdx < 0 ? 0 : currentTurnIdx, 0, currentFloorTurns.Count - 1));
+        }
+
+        onTurnAnalysisUpdated = () =>
+        {
+            if (byTurnMode && current >= 0 && overlay != null && GodotObject.IsInstanceValid(overlay))
+                EnterByTurnPhase(Get(steps[current], "floor").ToString());
+        };
+
         void Select(int i)
         {
             if (i < 0 || i >= steps.Length) return;
+            bool wasByTurn = byTurnMode;
+            byTurnMode = false;
+            currentTurnIdx = -1;
             var s = steps[i];
             var floor = Get(s, "floor").ToString();
 
@@ -501,12 +704,17 @@ internal sealed class HistoryReader(Node screen, NButton button, string journal,
                 floors.Select(floorKeys.IndexOf(floor));
                 phase.Clear();
                 var seen = new HashSet<string>();
+                string combatPhaseName = ReviewI18n.T("战斗过程", "Combat");
                 for (int j = 0; j < steps.Length; j++)
                     if (Get(steps[j], "floor").ToString() == floor && seen.Add(phases[j]))
+                    {
                         phase.AddItem(phases[j], j);
+                        if (phases[j] == combatPhaseName)
+                            phase.AddItem(ReviewI18n.T("战斗（按回合）", "Combat (By Turn)"), ByTurnPhaseId);
+                    }
             }
 
-            if (current < 0 || Get(steps[current], "floor").ToString() != floor || phases[current] != phases[i])
+            if (wasByTurn || current < 0 || Get(steps[current], "floor").ToString() != floor || phases[current] != phases[i])
             {
                 phase.Select(Array.FindIndex(Enumerable.Range(0, phase.ItemCount).Select(k => phase.GetItemText(k)).ToArray(), x => x == phases[i]));
                 picker.Clear();
@@ -541,7 +749,7 @@ internal sealed class HistoryReader(Node screen, NButton button, string journal,
                 bool hasMcr = Recorder.FindArchivedReplay(journal, id, fl, cb) != null;
                 replayButton.Disabled = !hasMcr;
                 replayButton.Text = hasMcr
-                    ? ReviewI18n.T("模型重打本场", "Model Replay")
+                    ? ReviewI18n.T("模型接管推演", "Model Takeover")
                     : ReviewI18n.T("无本场录像", "No Replay");
             }
             mapButton.Visible = Get(s, "kind").ToString() == "Map";
@@ -603,10 +811,35 @@ internal sealed class HistoryReader(Node screen, NButton button, string journal,
             if (visibleIdx >= 0) Select(visibleIdx);
         });
         floors.ItemSelected += f => Select(Array.FindIndex(steps, s => Get(s, "floor").ToString() == floorKeys[(int)f]));
-        phase.ItemSelected += idx => Select(phase.GetItemId((int)idx));
-        picker.ItemSelected += idx => Select(picker.GetItemId((int)idx));
-        previous.Pressed += () => Select(current - 1);
-        next.Pressed += () => Select(current + 1);
+        phase.ItemSelected += idx =>
+        {
+            int itemId = phase.GetItemId((int)idx);
+            if (itemId == ByTurnPhaseId && current >= 0)
+            {
+                currentTurnIdx = 0;
+                EnterByTurnPhase(Get(steps[current], "floor").ToString());
+            }
+            else
+            {
+                Select(itemId);
+            }
+        };
+        picker.ItemSelected += idx =>
+        {
+            int itemId = picker.GetItemId((int)idx);
+            if (byTurnMode) RenderByTurn(itemId);
+            else Select(itemId);
+        };
+        previous.Pressed += () =>
+        {
+            if (byTurnMode) RenderByTurn(currentTurnIdx - 1);
+            else Select(current - 1);
+        };
+        next.Pressed += () =>
+        {
+            if (byTurnMode) RenderByTurn(currentTurnIdx + 1);
+            else Select(current + 1);
+        };
         prevDiff.Pressed += () =>
         {
             var pool = CurrentDiffIndexes();

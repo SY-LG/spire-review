@@ -38,6 +38,7 @@ internal static class CombatReplayView
                     RedirectStandardError = true
                 };
                 info.Environment["PYTHONUTF8"] = "1";
+                info.Environment["SPIRE_REVIEW_TIME_SCALE"] = Math.Clamp(ReviewConfig.Current.WorkerTimeScale, 4, 64).ToString();
                 info.ArgumentList.Add(env.CombatReplayScript);
                 info.ArgumentList.Add("--warmup");
                 if (modelFile != null)
@@ -77,6 +78,7 @@ internal static class CombatReplayView
             StandardErrorEncoding = Encoding.UTF8
         };
         info.Environment["PYTHONUTF8"] = "1";
+        info.Environment["SPIRE_REVIEW_TIME_SCALE"] = Math.Clamp(ReviewConfig.Current.WorkerTimeScale, 4, 64).ToString();
         info.ArgumentList.Add(env.CombatReplayScript);
         info.ArgumentList.Add("--shop-save");
         info.ArgumentList.Add(savePath);
@@ -237,6 +239,7 @@ internal static class CombatReplayView
             StandardErrorEncoding = Encoding.UTF8
         };
         info.Environment["PYTHONUTF8"] = "1";
+        info.Environment["SPIRE_REVIEW_TIME_SCALE"] = Math.Clamp(ReviewConfig.Current.WorkerTimeScale, 4, 64).ToString();
         info.ArgumentList.Add(env.CombatReplayScript);
         info.ArgumentList.Add(mcrPath);
         info.ArgumentList.Add("--model");

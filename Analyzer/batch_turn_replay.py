@@ -336,140 +336,258 @@ def main():
             for fut in as_completed(futs):
                 slots.append(fut.result())
 
-        # Shared work queue across all ready worker slots
-        slot_queue: list[HeadlessWorkerSlot] = list(slots)
-        slot_cv = threading.Condition()
+        # Dynamic priority work scheduler with streaming saves and baseline-first dependency
+        existing_turns: dict[tuple[int, int, int], dict] = {}
+        if args.output.is_file():
+            try:
+                prev_doc = json.loads(args.output.read_text(encoding="utf-8-sig"))
+                if prev_doc.get("runId") == run_id:
+                    for item in prev_doc.get("turns") or []:
+                        if item.get("status", "ok") == "ok" and "missing_baseline" not in (item.get("reasons") or []):
+                            existing_turns[(int(item["floor"]), int(item["combat"]), int(item["turn"]))] = item
+            except Exception:
+                pass
 
-        def acquire_slot() -> HeadlessWorkerSlot:
-            with slot_cv:
-                while not slot_queue:
-                    slot_cv.wait()
-                return slot_queue.pop()
+        mcr_by_combat = {(fl, cb): mcr for fl, cb, mcr, _ in work_combats}
+        pending_turns: list[tuple[int, int, int]] = [
+            (fl, cb, tn)
+            for fl, cb, _, dturns in work_combats
+            for tn in dturns
+            if (fl, cb, tn) not in existing_turns
+        ]
+        # Track per-combat baseline state: "none" | "running" | "done" | "failed"
+        baseline_state: dict[tuple[int, int], str] = {}
+        baselines: dict[tuple[int, int], dict] = {}
+        turn_results: dict[tuple[int, int, int], dict] = dict(existing_turns)
 
-        def release_slot(sl: HeadlessWorkerSlot):
-            with slot_cv:
-                slot_queue.append(sl)
-                slot_cv.notify()
-
-        progress_lock = threading.Lock()
+        needed_combats = {(fl, cb) for fl, cb, _ in pending_turns}
+        total_tasks = len(needed_combats) + len(pending_turns)
         done_tasks = 0
         t_start = time.monotonic()
-        baselines: dict[tuple[int, int], dict] = {}
-        turn_results: list[dict] = []
 
-        def report_progress(fl: int, tn: int, stage: str):
-            nonlocal done_tasks
-            with progress_lock:
-                done_tasks += 1
-                elapsed = time.monotonic() - t_start
-                rate = done_tasks / max(elapsed, 0.1)
-                eta = int((total_tasks - done_tasks) / max(rate, 0.01))
-                diffs_so_far = sum(1 for r in turn_results if r.get("isDiff"))
-                print(f"PROGRESS {done_tasks}/{total_tasks} {fl} {tn} {diffs_so_far} {eta} {stage}",
-                      file=sys.stderr, flush=True)
+        sched_lock = threading.Lock()
+        sched_cv = threading.Condition(sched_lock)
+        priority_combats: list[tuple[int, int]] = []
+        priority_turns: list[tuple[int, int, int]] = []
+        active_workers = 0
+
+        def write_snapshot(final_status: str):
+            ordered = [turn_results[k] for k in sorted(turn_results.keys())]
+            diff_cnt = sum(1 for r in ordered if r.get("isDiff") and r.get("status", "ok") == "ok")
+            eq_cnt = sum(1 for r in ordered if not r.get("isDiff") and r.get("status", "ok") == "ok")
+            payload = {
+                "runId": run_id,
+                "status": final_status,
+                "workers": workers_count,
+                "timeScale": args.time_scale,
+                "elapsedSeconds": round(time.monotonic() - t_start, 2),
+                "model": {"file": args.model.name, "sha256": model_sha},
+                "totalCombatTurns": total_combat_turns,
+                "checkedTurns": len(ordered),
+                "turnDiffCount": diff_cnt,
+                "equivalentTurnsSaved": eq_cnt,
+                "turns": ordered,
+            }
+            args.output.parent.mkdir(parents=True, exist_ok=True)
+            tmp_out = args.output.with_suffix(".json.tmp")
+            tmp_out.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+            os.replace(tmp_out, args.output)
+            return payload
+
+        def stdin_listener():
+            try:
+                for raw_line in sys.stdin:
+                    parts = raw_line.strip().split()
+                    if not parts:
+                        continue
+                    cmd = parts[0].upper()
+                    with sched_cv:
+                        if cmd == "PRIORITIZE_TURN" and len(parts) >= 4:
+                            fl, cb, tn = int(parts[1]), int(parts[2]), int(parts[3])
+                            key = (fl, cb, tn)
+                            if key in pending_turns:
+                                pending_turns.remove(key)
+                                pending_turns.insert(0, key)
+                            if (fl, cb) in needed_combats and (fl, cb) not in priority_combats:
+                                priority_combats.insert(0, (fl, cb))
+                            if key not in priority_turns:
+                                priority_turns.insert(0, key)
+                            sched_cv.notify_all()
+                        elif cmd == "PRIORITIZE_COMBAT" and len(parts) >= 3:
+                            fl, cb = int(parts[1]), int(parts[2])
+                            matching = [k for k in pending_turns if k[0] == fl and k[1] == cb]
+                            for k in reversed(matching):
+                                pending_turns.remove(k)
+                                pending_turns.insert(0, k)
+                            if (fl, cb) in needed_combats and (fl, cb) not in priority_combats:
+                                priority_combats.insert(0, (fl, cb))
+                            sched_cv.notify_all()
+            except Exception:
+                pass
+
+        threading.Thread(target=stdin_listener, daemon=True).start()
+
+        def emit_progress(fl: int, tn: int, stage: str):
+            elapsed = time.monotonic() - t_start
+            rate = done_tasks / max(elapsed, 0.1)
+            eta = int(max(0, total_tasks - done_tasks) / max(rate, 0.01))
+            diffs_so_far = sum(1 for r in turn_results.values() if r.get("isDiff") and r.get("status", "ok") == "ok")
+            print(f"PROGRESS {done_tasks}/{max(1, total_tasks)} {fl} {tn} {diffs_so_far} {eta} {stage}",
+                  file=sys.stderr, flush=True)
 
         def replace_broken_slot(broken: HeadlessWorkerSlot) -> HeadlessWorkerSlot:
             sid = broken.slot_id
             broken.close()
             new_slot = HeadlessWorkerSlot(sid, game_copy, engine, infer_lock, reset_flags, args.time_scale)
-            with progress_lock:
+            with sched_lock:
                 if broken in slots:
                     slots.remove(broken)
                 slots.append(new_slot)
             return new_slot
 
-        def run_baseline(fl: int, cb: int, mcr: Path):
-            sl = acquire_slot()
-            try:
-                res = sl.run_task(mcr, from_turn=0, max_turns=0)
-                baselines[(fl, cb)] = res.get("baselinePostTurns") or {}
-            except Exception as exc:
-                print(f"WARN baseline floor={fl} combat={cb} failed: {exc}", file=sys.stderr, flush=True)
-                try:
-                    sl = replace_broken_slot(sl)
-                except Exception:
-                    pass
-            finally:
-                release_slot(sl)
-                report_progress(fl, 0, "baseline")
+        def next_task():
+            """Pick next ready task: prioritize baseline for priority_combats, then ready priority turns, then ready turns."""
+            while True:
+                # 1. Any priority combat whose baseline hasn't started yet
+                for cb_key in list(priority_combats):
+                    st = baseline_state.get(cb_key, "none")
+                    if st == "none" and cb_key in needed_combats:
+                        baseline_state[cb_key] = "running"
+                        return ("baseline", cb_key[0], cb_key[1], 0)
+                # 2. Any pending turn whose combat baseline is already done (priority turns are at the front of pending_turns)
+                for idx, (fl, cb, tn) in enumerate(pending_turns):
+                    st = baseline_state.get((fl, cb), "none")
+                    if st == "done":
+                        pending_turns.pop(idx)
+                        return ("turn", fl, cb, tn)
+                    if st == "failed":
+                        pending_turns.pop(idx)
+                        return ("skip_no_baseline", fl, cb, tn)
+                # 3. Any combat with pending turns whose baseline hasn't started yet
+                for fl, cb, _ in pending_turns:
+                    if baseline_state.get((fl, cb), "none") == "none":
+                        baseline_state[(fl, cb)] = "running"
+                        return ("baseline", fl, cb, 0)
+                # 4. If nothing left pending, done; otherwise wait for a running baseline to finish
+                if not pending_turns:
+                    return None
+                if active_workers == 0:
+                    return None
+                sched_cv.wait(timeout=1.0)
 
-        def run_single_turn(fl: int, cb: int, mcr: Path, tn: int):
-            sl = acquire_slot()
-            try:
-                res = sl.run_task(mcr, from_turn=tn, max_turns=1)
-                base_map = baselines.get((fl, cb)) or {}
-                p_snap = base_map.get(str(tn))
-                m_snap = res.get("postTurnState")
-                if p_snap and m_snap:
-                    is_diff, reasons = diff_post_turn_states(p_snap, m_snap)
-                else:
-                    is_diff, reasons = True, ["missing_baseline"]
-                t_actions = []
-                for tentry in res.get("turns") or []:
-                    if int(tentry.get("turn", 0)) == tn:
-                        t_actions = tentry.get("actions") or []
-                        break
-                rec = {
-                    "floor": fl,
-                    "combat": cb,
-                    "turn": tn,
-                    "isDiff": is_diff,
-                    "reasons": reasons,
-                    "playerHpAfter": (p_snap or {}).get("state", {}).get("hp") if p_snap else None,
-                    "modelHpAfter": (m_snap or {}).get("state", {}).get("hp") if m_snap else None,
-                    "modelActions": t_actions,
-                }
-                with progress_lock:
-                    turn_results.append(rec)
-            except Exception as exc:
-                print(f"WARN turn floor={fl} combat={cb} turn={tn} failed: {exc}", file=sys.stderr, flush=True)
+        def worker_loop(sl: HeadlessWorkerSlot):
+            nonlocal done_tasks, active_workers
+            while True:
+                with sched_cv:
+                    task = next_task()
+                    if task is None:
+                        return
+                    active_workers += 1
+                kind, fl, cb, tn = task
+                mcr = mcr_by_combat[(fl, cb)]
                 try:
-                    sl = replace_broken_slot(sl)
-                except Exception:
-                    pass
-            finally:
-                release_slot(sl)
-                report_progress(fl, tn, "turn")
+                    if kind == "baseline":
+                        ok = False
+                        for attempt in range(2):
+                            try:
+                                res = sl.run_task(mcr, from_turn=0, max_turns=0)
+                                bmap = res.get("baselinePostTurns") or {}
+                                if bmap:
+                                    with sched_cv:
+                                        baselines[(fl, cb)] = bmap
+                                        baseline_state[(fl, cb)] = "done"
+                                    ok = True
+                                    break
+                            except Exception as exc:
+                                print(f"WARN baseline floor={fl} combat={cb} attempt={attempt + 1} failed: {exc}",
+                                      file=sys.stderr, flush=True)
+                                try:
+                                    sl = replace_broken_slot(sl)
+                                except Exception:
+                                    break
+                        if not ok:
+                            with sched_cv:
+                                baseline_state[(fl, cb)] = "failed"
+                        with sched_cv:
+                            done_tasks += 1
+                            emit_progress(fl, 0, "baseline")
+                            sched_cv.notify_all()
+                    elif kind == "skip_no_baseline":
+                        with sched_cv:
+                            turn_results[(fl, cb, tn)] = {
+                                "floor": fl,
+                                "combat": cb,
+                                "turn": tn,
+                                "status": "baseline_failed",
+                                "isDiff": False,
+                                "reasons": ["baseline_failed"],
+                                "playerHpAfter": None,
+                                "modelHpAfter": None,
+                                "modelActions": [],
+                            }
+                            done_tasks += 1
+                            write_snapshot("running")
+                            emit_progress(fl, tn, "turn")
+                    else:
+                        try:
+                            res = sl.run_task(mcr, from_turn=tn, max_turns=1)
+                            base_map = baselines.get((fl, cb)) or {}
+                            p_snap = base_map.get(str(tn))
+                            m_snap = res.get("postTurnState")
+                            if p_snap and m_snap:
+                                is_diff, reasons = diff_post_turn_states(p_snap, m_snap)
+                                status_str = "ok"
+                            else:
+                                is_diff, reasons = False, ["baseline_missing_turn"]
+                                status_str = "baseline_failed"
+                            t_actions = []
+                            for tentry in res.get("turns") or []:
+                                if int(tentry.get("turn", 0)) == tn:
+                                    t_actions = tentry.get("actions") or []
+                                    break
+                            rec = {
+                                "floor": fl,
+                                "combat": cb,
+                                "turn": tn,
+                                "status": status_str,
+                                "isDiff": is_diff,
+                                "reasons": reasons,
+                                "playerHpAfter": (p_snap or {}).get("state", {}).get("hp") if p_snap else None,
+                                "modelHpAfter": (m_snap or {}).get("state", {}).get("hp") if m_snap else None,
+                                "modelActions": t_actions,
+                            }
+                            with sched_cv:
+                                turn_results[(fl, cb, tn)] = rec
+                                done_tasks += 1
+                                write_snapshot("running")
+                                emit_progress(fl, tn, "turn")
+                        except Exception as exc:
+                            print(f"WARN turn floor={fl} combat={cb} turn={tn} failed: {exc}",
+                                  file=sys.stderr, flush=True)
+                            try:
+                                sl = replace_broken_slot(sl)
+                            except Exception:
+                                pass
+                            with sched_cv:
+                                done_tasks += 1
+                                emit_progress(fl, tn, "turn")
+                finally:
+                    with sched_cv:
+                        active_workers -= 1
+                        sched_cv.notify_all()
 
-        # Phase 1: run all combat baselines in parallel
-        with ThreadPoolExecutor(max_workers=workers_count) as pool:
-            base_futs = [pool.submit(run_baseline, fl, cb, mcr) for fl, cb, mcr, _ in work_combats]
-            for fut in as_completed(base_futs):
+        with ThreadPoolExecutor(max_workers=len(slots)) as pool:
+            futs = [pool.submit(worker_loop, sl) for sl in list(slots)]
+            for fut in as_completed(futs):
                 fut.result()
 
-            # Phase 2: run all single-turn model takeovers in parallel
-            turn_futs = [
-                pool.submit(run_single_turn, fl, cb, mcr, tn)
-                for fl, cb, mcr, dturns in work_combats
-                for tn in dturns
-            ]
-            for fut in as_completed(turn_futs):
-                fut.result()
-
-        turn_results.sort(key=lambda r: (r["floor"], r["combat"], r["turn"]))
-        diff_cnt = sum(1 for r in turn_results if r["isDiff"])
-        eq_cnt = sum(1 for r in turn_results if not r["isDiff"])
-        out = {
-            "runId": run_id,
-            "status": "completed",
-            "workers": workers_count,
-            "timeScale": args.time_scale,
-            "elapsedSeconds": round(time.monotonic() - t_start, 2),
-            "model": {"file": args.model.name, "sha256": model_sha},
-            "totalCombatTurns": total_combat_turns,
-            "checkedTurns": len(turn_results),
-            "turnDiffCount": diff_cnt,
-            "equivalentTurnsSaved": eq_cnt,
-            "turns": turn_results,
-        }
-        args.output.parent.mkdir(parents=True, exist_ok=True)
-        args.output.write_text(json.dumps(out, ensure_ascii=False, indent=2), encoding="utf-8")
+        out = write_snapshot("completed")
         print(json.dumps({
             "status": "completed",
-            "totalCombatTurns": total_combat_turns,
-            "checkedTurns": len(turn_results),
-            "turnDiffCount": diff_cnt,
-            "equivalentTurnsSaved": eq_cnt,
+            "totalCombatTurns": out["totalCombatTurns"],
+            "checkedTurns": out["checkedTurns"],
+            "turnDiffCount": out["turnDiffCount"],
+            "equivalentTurnsSaved": out["equivalentTurnsSaved"],
             "elapsedSeconds": out["elapsedSeconds"],
         }, ensure_ascii=False))
     finally:
