@@ -542,6 +542,10 @@ def analyze(events, engine=None, *, shop_branches=False):
     for e in events:
         if e["kind"] == "room_submitted" and e["data"].get("kind") == "Map":
             map_votes[e["segment"], e["floor"]] += 1
+    total_frames = sum(1 for e in events if e["kind"] == "decision_frame")
+    done_frames = 0
+    if engine is not None and total_frames > 0:
+        print(f"PROGRESS 0/{total_frames} 0 analyzing", file=sys.stderr, flush=True)
     for pos, event in enumerate(events):
         kind, segment = event["kind"], event.get("segment")
         key = (segment, event.get("combat"))
@@ -560,6 +564,9 @@ def analyze(events, engine=None, *, shop_branches=False):
         if kind != "decision_frame":
             continue
         prior_map, pending_map = pending_map, None
+        done_frames += 1
+        if engine is not None and total_frames > 0 and (done_frames == 1 or done_frames % 5 == 0 or done_frames == total_frames):
+            print(f"PROGRESS {done_frames}/{total_frames} {event.get('floor') or 0} analyzing", file=sys.stderr, flush=True)
         d = event["data"]
         step = {k: event.get(k) for k in ("segment", "seq", "floor", "combat", "turn", "action")}
         step.update(step=d["step"], kind=d["kind"], choice=d.get("choice"))
@@ -766,6 +773,7 @@ def main():
             parser.error("Unsupported run for model analysis (see --help and README)")
         if not any(e["kind"] == "decision_frame" for e in events):
             parser.error("No observation frames in the committed journal.")
+        print("PROGRESS 0/1 0 loading_model", file=sys.stderr, flush=True)
         from infer import AdvisorEngine, load_model, resolve_device
         model_hash = digest(args.model)
         model = load_model(args.model.resolve(), device=resolve_device(args.device), vocab_dir=VENDOR / "vocab")

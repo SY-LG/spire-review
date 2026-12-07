@@ -1,0 +1,319 @@
+using System.Diagnostics;
+using System.Text;
+using System.Text.Json;
+using Godot;
+using static SpireReview.ReviewI18n;
+using static SpireReview.StepFormatter;
+
+namespace SpireReview;
+
+internal static class TurnDiffView
+{
+    private static readonly Dictionary<string, Task<JsonElement>> activeJobs = new();
+
+    internal static string CachePath(string journalPath, string runId) =>
+        Path.Combine(Path.GetDirectoryName(journalPath)!, "reports", $"turns-{runId}.json");
+
+    internal static (int Diffs, int Total)? TryReadSummary(string journalPath, string runId)
+    {
+        string path = CachePath(journalPath, runId);
+        if (!File.Exists(path)) return null;
+        try
+        {
+            using var doc = JsonDocument.Parse(File.ReadAllBytes(path));
+            var r = doc.RootElement;
+            if (Get(r, "status").ToString() != "completed") return null;
+            int diffs = Get(r, "turnDiffCount").ValueKind == JsonValueKind.Number ? Get(r, "turnDiffCount").GetInt32() : 0;
+            int total = Get(r, "totalCombatTurns").ValueKind == JsonValueKind.Number ? Get(r, "totalCombatTurns").GetInt32() : 0;
+            return (diffs, total);
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    internal static void Open(Node host, Theme theme, string journalPath, string reportPath, string runId, string character,
+        Action<int, int, int> jumpToTurn, Action? onFinished = null)
+    {
+        int workers = Math.Clamp(ReviewConfig.Current.DeepReplayWorkers, 1, 6);
+        var (_, body, close) = ReviewTheme.CreateOverlay(
+            host,
+            T("整局深度回合分歧分析", "Full-Run Turn-Level Diff Analysis"),
+            T($"多 Worker（当前 {workers} 并发）单回合实机接管 · 全维度对比血量/Buff/遗物/药水/有序抽牌堆",
+              $"Multi-worker ({workers} parallel) single-turn engine takeover · full state comparison"),
+            new Vector2(1060, 700),
+            theme,
+            layerOrder: 106);
+
+        string cachePath = CachePath(journalPath, runId);
+        if (File.Exists(cachePath))
+        {
+            try
+            {
+                using var doc = JsonDocument.Parse(File.ReadAllBytes(cachePath));
+                RenderResults(body, doc.RootElement.Clone(), (fl, cb, tn) => { close(); jumpToTurn(fl, cb, tn); });
+                return;
+            }
+            catch { }
+        }
+
+        var statusCard = ReviewTheme.MakeCard(padH: 20, padV: 24);
+        var box = new VBoxContainer();
+        box.AddThemeConstantOverride("separation", 12);
+        statusCard.AddChild(box);
+        var statusLbl = ReviewTheme.MakeLabel(
+            T($"准备启动 {workers} 个后台无头引擎并发分析整局有分歧的战斗回合...",
+              $"Starting {workers} headless workers to analyze combat turns with step diffs..."),
+            15, ReviewTheme.Gold, wrap: true);
+        var bar = new ProgressBar
+        {
+            MinValue = 0,
+            MaxValue = 100,
+            Value = 0,
+            ShowPercentage = true,
+            CustomMinimumSize = new Vector2(0, 24)
+        };
+        box.AddChild(statusLbl);
+        box.AddChild(bar);
+        body.AddChild(statusCard);
+
+        RunAsync(body, statusLbl, bar, reportPath, character, cachePath, workers,
+            (fl, cb, tn) => { close(); jumpToTurn(fl, cb, tn); }, onFinished);
+    }
+
+    private static async void RunAsync(VBoxContainer body, Label statusLbl, ProgressBar bar,
+        string reportPath, string character, string cachePath, int workers,
+        Action<int, int, int> onJump, Action? onFinished)
+    {
+        void OnProgress(double pct, string msg)
+        {
+            Callable.From(() =>
+            {
+                if (GodotObject.IsInstanceValid(statusLbl)) statusLbl.Text = msg;
+                if (GodotObject.IsInstanceValid(bar)) bar.Value = Math.Clamp(pct, 0, 100);
+            }).CallDeferred();
+        }
+
+        if (!activeJobs.TryGetValue(cachePath, out var job))
+            activeJobs[cachePath] = job = Task.Run(() => ExecuteBatch(reportPath, character, cachePath, workers, OnProgress));
+
+        try
+        {
+            var data = await job;
+            onFinished?.Invoke();
+            if (!GodotObject.IsInstanceValid(body)) return;
+            foreach (var child in body.GetChildren())
+            {
+                body.RemoveChild(child);
+                child.QueueFree();
+            }
+            RenderResults(body, data, onJump);
+        }
+        catch (Exception ex)
+        {
+            if (GodotObject.IsInstanceValid(statusLbl))
+            {
+                statusLbl.Text = T("深度回合分析失败 · ", "Turn diff analysis failed · ") + ex.Message;
+                statusLbl.AddThemeColorOverride("font_color", ReviewTheme.DisagreeRed);
+            }
+        }
+        finally
+        {
+            if (activeJobs.TryGetValue(cachePath, out var pending) && ReferenceEquals(pending, job))
+                activeJobs.Remove(cachePath);
+        }
+    }
+
+    private static JsonElement ExecuteBatch(string reportPath, string character, string cachePath, int workers, Action<double, string> onProgress)
+    {
+        var env = EnvironmentResolver.Resolve();
+        if (string.IsNullOrEmpty(env.PythonPath) || string.IsNullOrEmpty(env.ModelsDir) || string.IsNullOrEmpty(env.CombatReplayScript))
+            throw new InvalidDataException(T("未找到推理环境或模型权重，请在 Mod 设置中检查。", "Inference environment or models not found."));
+        string batchScript = Path.Combine(Path.GetDirectoryName(env.CombatReplayScript)!, "batch_turn_replay.py");
+        if (!File.Exists(batchScript))
+            throw new FileNotFoundException($"Missing {batchScript}");
+        string? modelFile = Directory.EnumerateFiles(env.ModelsDir, $"{character}-*.pt").FirstOrDefault();
+        if (modelFile == null)
+            throw new FileNotFoundException(T($"未找到 {character} 的默认权重", $"Missing checkpoint for {character}"));
+
+        var info = new ProcessStartInfo(env.PythonPath)
+        {
+            UseShellExecute = false,
+            CreateNoWindow = true,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            StandardOutputEncoding = Encoding.UTF8,
+            StandardErrorEncoding = Encoding.UTF8
+        };
+        info.Environment["PYTHONUTF8"] = "1";
+        info.Environment["PYTHONUNBUFFERED"] = "1";
+        info.ArgumentList.Add(batchScript);
+        info.ArgumentList.Add(reportPath);
+        info.ArgumentList.Add("--model");
+        info.ArgumentList.Add(modelFile);
+        info.ArgumentList.Add("--game");
+        info.ArgumentList.Add(env.GameDir);
+        info.ArgumentList.Add("--workers");
+        info.ArgumentList.Add(workers.ToString());
+        info.ArgumentList.Add("--output");
+        info.ArgumentList.Add(cachePath);
+
+        using var proc = Process.Start(info) ?? throw new IOException("Failed to launch batch_turn_replay.py");
+        var stdoutTask = proc.StandardOutput.ReadToEndAsync();
+        var errLines = new List<string>();
+        while (proc.StandardError.ReadLine() is { } line)
+        {
+            if (line.StartsWith("PROGRESS ", StringComparison.Ordinal))
+            {
+                var p = line.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+                if (p.Length >= 6)
+                {
+                    var frac = p[1].Split('/');
+                    int done = frac.Length == 2 && int.TryParse(frac[0], out int d) ? d : 0;
+                    int total = frac.Length == 2 && int.TryParse(frac[1], out int t) && t > 0 ? t : 1;
+                    string fl = p[2];
+                    string tn = p[3];
+                    string diffs = p[4];
+                    string etaOrStage = p[5];
+                    string stage = p.Length >= 7 ? p[6] : etaOrStage;
+                    double pct = stage == "loading_model" ? 3.0
+                        : stage == "starting_workers" ? 8.0
+                        : 8.0 + 92.0 * done / total;
+                    string msg = stage switch
+                    {
+                        "loading_model" => T("正在加载角色模型权重...", "Loading character model..."),
+                        "starting_workers" => T($"正在启动 {workers} 个无头游戏引擎...", $"Booting {workers} headless workers..."),
+                        "baseline" => T($"正在采集玩家各场战斗基线态 · {pct:F0}%（{done}/{total} · 第 {fl} 层）",
+                                        $"Recording player baselines · {pct:F0}% ({done}/{total} · Floor {fl})"),
+                        _ => T($"正在对比第 {fl} 层 回合 {tn} · {pct:F0}%（{done}/{total} · 已检出 {diffs} 处回合分歧 · 预计剩余 {etaOrStage}s）",
+                               $"Checking Floor {fl} Turn {tn} · {pct:F0}% ({done}/{total} · {diffs} turn diffs · ETA {etaOrStage}s)")
+                    };
+                    onProgress(pct, msg);
+                }
+            }
+            else if (!string.IsNullOrWhiteSpace(line))
+            {
+                errLines.Add(line);
+            }
+        }
+        stdoutTask.Wait();
+        proc.WaitForExit();
+        if (proc.ExitCode != 0 || !File.Exists(cachePath))
+            throw new InvalidOperationException(errLines.TakeLast(4).Aggregate("", (s, l) => s + l + " "));
+
+        using var doc = JsonDocument.Parse(File.ReadAllBytes(cachePath));
+        return doc.RootElement.Clone();
+    }
+
+    private static string TranslateReason(string r)
+    {
+        if (r.StartsWith("hp(", StringComparison.Ordinal)) return T("血量 ", "HP ") + r[3..^1];
+        if (r.StartsWith("maxHp(", StringComparison.Ordinal)) return T("血上限 ", "MaxHP ") + r[6..^1];
+        if (r.StartsWith("gold(", StringComparison.Ordinal)) return T("金币 ", "Gold ") + r[5..^1];
+        if (r.StartsWith("block(", StringComparison.Ordinal)) return T("格挡 ", "Block ") + r[6..^1];
+        return r switch
+        {
+            "combat_ended_diff" => T("是否本回合斩杀不同", "Kill Timing Diff"),
+            "victory_diff" => T("胜负不同", "Victory Diff"),
+            "stars" => T("星辰数不同", "Stars Diff"),
+            "orbs" => T("充能球不同", "Orbs Diff"),
+            "player_powers" => T("玩家状态(Buff)不同", "Player Powers Diff"),
+            "allies" => T("召唤物状态不同", "Allies Diff"),
+            "enemies" => T("敌人血量/状态不同", "Enemies Diff"),
+            "potions" => T("药水不同", "Potions Diff"),
+            "relics" => T("遗物计数/状态不同", "Relics Diff"),
+            "deck" => T("永久牌组变化不同", "Deck Diff"),
+            "drawPile_order" => T("抽牌堆顺序不同", "Draw Pile Order Diff"),
+            "drawPile" => T("抽牌堆内容不同", "Draw Pile Diff"),
+            "hand" => T("保留手牌不同", "Hand Diff"),
+            "discardPile_order" => T("弃牌堆顺序不同", "Discard Order Diff"),
+            "discardPile" => T("弃牌堆内容不同", "Discard Pile Diff"),
+            "exhaustPile" => T("消耗堆不同", "Exhaust Pile Diff"),
+            _ => r
+        };
+    }
+
+    private static void RenderResults(VBoxContainer body, JsonElement data, Action<int, int, int> onJump)
+    {
+        int totalTurns = Get(data, "totalCombatTurns").ValueKind == JsonValueKind.Number ? Get(data, "totalCombatTurns").GetInt32() : 0;
+        int checkedTurns = Get(data, "checkedTurns").ValueKind == JsonValueKind.Number ? Get(data, "checkedTurns").GetInt32() : 0;
+        int diffCount = Get(data, "turnDiffCount").ValueKind == JsonValueKind.Number ? Get(data, "turnDiffCount").GetInt32() : 0;
+        int eqSaved = Get(data, "equivalentTurnsSaved").ValueKind == JsonValueKind.Number ? Get(data, "equivalentTurnsSaved").GetInt32() : 0;
+        double elapsed = Get(data, "elapsedSeconds").ValueKind == JsonValueKind.Number ? Get(data, "elapsedSeconds").GetDouble() : 0;
+
+        var summary = new HFlowContainer();
+        summary.AddThemeConstantOverride("h_separation", 8);
+        summary.AddThemeConstantOverride("v_separation", 6);
+        body.AddChild(summary);
+        summary.AddChild(ReviewTheme.MakePill(T($"总战斗回合 {totalTurns}", $"Total Turns {totalTurns}"), ReviewTheme.Cream, 12, ReviewTheme.CardInnerBg));
+        summary.AddChild(ReviewTheme.MakePill(T($"确认回合分歧 {diffCount} 处", $"True Turn Diffs {diffCount}"), diffCount > 0 ? ReviewTheme.DisagreeRed : ReviewTheme.AgreeGreen, 12));
+        summary.AddChild(ReviewTheme.MakePill(T($"全状态等价消除 {eqSaved} 回合", $"Equivalent Saved {eqSaved}"), ReviewTheme.AgreeGreen, 12));
+        if (elapsed > 0)
+            summary.AddChild(ReviewTheme.MakePill(T($"耗时 {elapsed:F1}s（检核 {checkedTurns} 回合）", $"{elapsed:F1}s ({checkedTurns} checked)"), ReviewTheme.Subtle, 12, ReviewTheme.PanelBg));
+
+        var scroll = new ScrollContainer { SizeFlagsVertical = Control.SizeFlags.ExpandFill };
+        body.AddChild(scroll);
+        var list = new VBoxContainer { SizeFlagsHorizontal = Control.SizeFlags.ExpandFill };
+        list.AddThemeConstantOverride("separation", 8);
+        scroll.AddChild(list);
+
+        var diffTurns = Items(Get(data, "turns")).Where(t => Get(t, "isDiff").ValueKind == JsonValueKind.True).ToArray();
+        if (diffTurns.Length == 0)
+        {
+            list.AddChild(ReviewTheme.MakeLabel(T("本局所有战斗回合在完整状态对比下均与模型等价！", "All combat turns matched the model's full post-turn state!"), 15, ReviewTheme.AgreeGreen));
+            return;
+        }
+
+        foreach (var t in diffTurns)
+        {
+            int fl = Get(t, "floor").GetInt32();
+            int cb = Get(t, "combat").GetInt32();
+            int tn = Get(t, "turn").GetInt32();
+            var card = ReviewTheme.MakeCard(ReviewTheme.CardBg, ReviewTheme.CardBorder, 12, 10);
+            var box = new VBoxContainer();
+            box.AddThemeConstantOverride("separation", 6);
+            card.AddChild(box);
+
+            var head = new HBoxContainer();
+            head.AddThemeConstantOverride("separation", 8);
+            box.AddChild(head);
+            head.AddChild(ReviewTheme.MakeLabel(T($"第 {fl} 层 · 战 {cb} · 回合 {tn}", $"Floor {fl} · Combat {cb} · Turn {tn}"), 14, ReviewTheme.Gold));
+            var spacer = new Control { SizeFlagsHorizontal = Control.SizeFlags.ExpandFill };
+            head.AddChild(spacer);
+            var jumpBtn = new Button { Text = T("跳转该回合", "Jump to Turn") };
+            jumpBtn.AddThemeFontSizeOverride("font_size", 12);
+            jumpBtn.Pressed += () => onJump(fl, cb, tn);
+            head.AddChild(jumpBtn);
+
+            var reasonsFlow = new HFlowContainer();
+            reasonsFlow.AddThemeConstantOverride("h_separation", 6);
+            reasonsFlow.AddThemeConstantOverride("v_separation", 4);
+            foreach (var r in Items(Get(t, "reasons")))
+                reasonsFlow.AddChild(ReviewTheme.MakePill(TranslateReason(r.ToString()), ReviewTheme.DisagreeRed, 11));
+            box.AddChild(reasonsFlow);
+
+            var acts = Items(Get(t, "modelActions"));
+            if (acts.Length > 0)
+            {
+                var actFlow = new HFlowContainer();
+                actFlow.AddThemeConstantOverride("h_separation", 5);
+                actFlow.AddThemeConstantOverride("v_separation", 4);
+                actFlow.AddChild(ReviewTheme.MakeLabel(T("模型本回合：", "Model Turn:"), 12, ReviewTheme.ModelPurple));
+                foreach (var a in acts)
+                {
+                    int verb = Get(a, "verb").ValueKind == JsonValueKind.Number ? Get(a, "verb").GetInt32() : 0;
+                    string txt = verb == 1 ? T("结束回合", "End Turn")
+                        : verb == 3 ? Loc("cards", Get(a, "card") + ".title", Get(a, "card").ToString())
+                        : verb == 4 ? T("用药 ", "Potion ") + Loc("potions", Get(a, "potion") + ".title", Get(a, "potion").ToString())
+                        : verb == 7 ? T("选牌", "Select")
+                        : T("操作", "Action");
+                    actFlow.AddChild(ReviewTheme.MakePill(txt, ReviewTheme.Cream, 11, ReviewTheme.CardInnerBg));
+                }
+                box.AddChild(actFlow);
+            }
+
+            list.AddChild(card);
+        }
+    }
+}

@@ -34,7 +34,8 @@ func start():
     game.set("StartOnMainMenu", false)
     root.add_child(game)
     await create_timer(4.5).timeout
-    Engine.time_scale = 8.0
+    var ts = OS.get_environment("SPIRE_REVIEW_TIME_SCALE").to_float()
+    Engine.time_scale = ts if ts > 0.0 else 24.0
     var test = load("res://scenes/debug/multiplayer_test.tscn").instantiate()
     root.add_child(test)
 """

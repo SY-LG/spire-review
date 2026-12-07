@@ -88,8 +88,10 @@ internal sealed class HistoryReader(Node screen, NButton button, string journal,
     private CanvasLayer? overlay;
     private VBoxContainer? body;
     private Label? statusLabel;
+    private ProgressBar? statusBar;
     private Theme? theme;
     private JsonElement? cachedReport;
+    private string? cachedReportPath;
     private bool loading;
     private bool showTrivialSteps;
     private int diffScope; // 0 = all, 1 = combat, 2 = macro
@@ -112,7 +114,7 @@ internal sealed class HistoryReader(Node screen, NButton button, string journal,
             new Vector2(1160, 740),
             theme,
             layerOrder: 100,
-            onClose: () => { overlay = null; body = null; statusLabel = null; });
+            onClose: () => { overlay = null; body = null; statusLabel = null; statusBar = null; });
         overlay = layer;
         body = container;
 
@@ -128,7 +130,7 @@ internal sealed class HistoryReader(Node screen, NButton button, string journal,
             return;
         }
 
-        ShowStatus("正在查找本局的模型复盘报告，首次分析可能需要 1~3 分钟...", ReviewTheme.Gold);
+        ShowStatus(ReviewI18n.T("正在查找或生成本局的模型复盘报告...", "Finding or generating post-game review report..."), ReviewTheme.Gold, withProgress: true);
         if (loading) return;
         loading = true;
 
@@ -158,14 +160,41 @@ internal sealed class HistoryReader(Node screen, NButton button, string journal,
         }
     }
 
-    private void ShowStatus(string text, Color color)
+    private void ShowStatus(string text, Color color, bool withProgress = false)
     {
         if (body == null) return;
         ClearChildren(body);
         var card = ReviewTheme.MakeCard(padH: 20, padV: 24);
+        var box = new VBoxContainer();
+        box.AddThemeConstantOverride("separation", 12);
+        card.AddChild(box);
         statusLabel = ReviewTheme.MakeLabel(text, 16, color, wrap: true);
-        card.AddChild(statusLabel);
+        box.AddChild(statusLabel);
+        if (withProgress)
+        {
+            statusBar = new ProgressBar
+            {
+                MinValue = 0,
+                MaxValue = 100,
+                Value = 0,
+                ShowPercentage = true,
+                CustomMinimumSize = new Vector2(0, 24)
+            };
+            box.AddChild(statusBar);
+        }
+        else
+        {
+            statusBar = null;
+        }
         body.AddChild(card);
+    }
+
+    private void UpdateProgressUI(double percent, string text)
+    {
+        if (statusLabel != null && GodotObject.IsInstanceValid(statusLabel))
+            statusLabel.Text = text;
+        if (statusBar != null && GodotObject.IsInstanceValid(statusBar))
+            statusBar.Value = Math.Clamp(percent, 0, 100);
     }
 
     private async Task<JsonElement> ResolveReport()
@@ -185,16 +214,43 @@ internal sealed class HistoryReader(Node screen, NButton button, string journal,
             StandardErrorEncoding = Encoding.UTF8
         };
         info.Environment["PYTHONUTF8"] = "1";
+        info.Environment["PYTHONUNBUFFERED"] = "1";
         info.ArgumentList.Add(env.ResolverScript);
         info.ArgumentList.Add(journal);
         info.ArgumentList.Add(env.ModelsDir);
         using var process = Process.Start(info) ?? throw new IOException("无法启动本地分析器");
-        var output = process.StandardOutput.ReadToEndAsync();
-        var errors = process.StandardError.ReadToEndAsync();
+        var outputTask = process.StandardOutput.ReadToEndAsync();
+        var errLines = new List<string>();
+        while (await process.StandardError.ReadLineAsync() is { } line)
+        {
+            if (line.StartsWith("PROGRESS ", StringComparison.Ordinal))
+            {
+                var parts = line.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+                if (parts.Length >= 4)
+                {
+                    var frac = parts[1].Split('/');
+                    int done = frac.Length == 2 && int.TryParse(frac[0], out int d) ? d : 0;
+                    int total = frac.Length == 2 && int.TryParse(frac[1], out int t) && t > 0 ? t : 1;
+                    string fl = parts[2];
+                    string stage = parts[3];
+                    double pct = stage == "loading_model" ? 5.0 : 5.0 + 95.0 * done / total;
+                    string msg = stage == "loading_model"
+                        ? ReviewI18n.T("正在加载角色模型权重...", "Loading character model checkpoint...")
+                        : ReviewI18n.T($"正在离线分析本局决策 · {pct:F0}%（{done}/{total} 步 · 第 {fl} 层）",
+                                       $"Analyzing run decisions · {pct:F0}% ({done}/{total} steps · Floor {fl})");
+                    Callable.From(() => UpdateProgressUI(pct, msg)).CallDeferred();
+                }
+            }
+            else if (!string.IsNullOrWhiteSpace(line))
+            {
+                errLines.Add(line);
+            }
+        }
         await process.WaitForExitAsync();
         if (process.ExitCode != 0)
-            throw new InvalidDataException((await errors).Trim().Split('\n').TakeLast(3).Aggregate("", (s, l) => s + l + " "));
-        return ReadReport((await output).Trim(), id, character);
+            throw new InvalidDataException(errLines.TakeLast(3).Aggregate("", (s, l) => s + l + " "));
+        cachedReportPath = (await outputTask).Trim();
+        return ReadReport(cachedReportPath, id, character);
     }
 
     internal static JsonElement ReadReport(string file, string id, string character)
@@ -302,6 +358,27 @@ internal sealed class HistoryReader(Node screen, NButton button, string journal,
                 RenderReport(report);
             };
             summaryRow.AddChild(trivialBtn);
+        }
+
+        Action<int, int, int>? jumpToTurnHandler = null;
+        if (!string.IsNullOrEmpty(cachedReportPath) && File.Exists(cachedReportPath))
+        {
+            var cachedTurnSummary = TurnDiffView.TryReadSummary(journal, id);
+            var turnDiffBtn = ReviewTheme.MakeAccentButton(
+                cachedTurnSummary is { } ts
+                    ? ReviewI18n.T($"回合分歧 {ts.Diffs}/{ts.Total}", $"Turn Diff {ts.Diffs}/{ts.Total}")
+                    : ReviewI18n.T("深度回合分析", "Turn Diffs"),
+                ReviewTheme.ModelPurple);
+            turnDiffBtn.AddThemeFontSizeOverride("font_size", 12);
+            turnDiffBtn.Pressed += () => TurnDiffView.Open(
+                screen, theme!, journal, cachedReportPath!, id, character,
+                (fl, cb, tn) => jumpToTurnHandler?.Invoke(fl, cb, tn),
+                onFinished: () => Callable.From(() =>
+                {
+                    if (overlay != null && GodotObject.IsInstanceValid(overlay) && cachedReport is { } r)
+                        RenderReport(r);
+                }).CallDeferred());
+            summaryRow.AddChild(turnDiffBtn);
         }
 
         var modelLbl = ReviewTheme.MakeLabel(modelFile, 12, ReviewTheme.Subtle);
@@ -511,6 +588,15 @@ internal sealed class HistoryReader(Node screen, NButton button, string journal,
             var pool = CurrentDiffIndexes();
             int target = pool.FirstOrDefault(d => d > current, -1);
             if (target >= 0) Select(target);
+        };
+
+        jumpToTurnHandler = (fl, cb, tn) =>
+        {
+            int targetIdx = Array.FindIndex(steps, st =>
+                Get(st, "floor").ToString() == fl.ToString() &&
+                Get(st, "combat").ToString() == cb.ToString() &&
+                Get(st, "turn").ToString() == tn.ToString());
+            if (targetIdx >= 0) Select(targetIdx);
         };
 
         Select(0);

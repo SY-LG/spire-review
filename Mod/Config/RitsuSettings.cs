@@ -34,6 +34,8 @@ internal static class RitsuSettings
             ModSettingsBindings.Global<ReviewPreferences, WorkerWarmupMode>(ModId, Key, p => p.WarmupMode, (p, v) => p.WarmupMode = v), () => WorkerWarmupMode.OnReviewOpen);
         var idleBinding = ModSettingsBindings.WithDefault(
             ModSettingsBindings.Global<ReviewPreferences, int>(ModId, Key, p => p.WorkerIdleMinutes, (p, v) => p.WorkerIdleMinutes = v), () => 10);
+        var workersBinding = ModSettingsBindings.WithDefault(
+            ModSettingsBindings.Global<ReviewPreferences, int>(ModId, Key, p => p.DeepReplayWorkers, (p, v) => p.DeepReplayWorkers = v), () => 2);
 
         var preferAdvisor = ModSettingsBindings.WithDefault(
             ModSettingsBindings.Global<ReviewPreferences, bool>(ModId, Key, p => p.PreferSpireAdvisor, (p, v) => p.PreferSpireAdvisor = v), () => true);
@@ -48,6 +50,15 @@ internal static class RitsuSettings
             new ModSettingsChoiceOption<int>(10, Txt("10 分钟（默认）", "10 min (Default)")),
             new ModSettingsChoiceOption<int>(30, Txt("30 分钟", "30 min")),
             new ModSettingsChoiceOption<int>(0, Txt("仅随游戏关闭退出", "Exit with game only")),
+        };
+
+        var workerCountChoices = new[]
+        {
+            new ModSettingsChoiceOption<int>(1, Txt("1 个 Worker（最省内存）", "1 Worker (Lowest RAM)")),
+            new ModSettingsChoiceOption<int>(2, Txt("2 个 Worker（默认）", "2 Workers (Default)")),
+            new ModSettingsChoiceOption<int>(3, Txt("3 个 Worker", "3 Workers")),
+            new ModSettingsChoiceOption<int>(4, Txt("4 个 Worker（推荐高配）", "4 Workers (Fast)")),
+            new ModSettingsChoiceOption<int>(6, Txt("6 个 Worker（极限并发）", "6 Workers (Max)")),
         };
 
         RitsuLibFramework.RegisterModSettings(ModId, page => page
@@ -72,7 +83,9 @@ internal static class RitsuSettings
                     },
                     Txt("提前在后台启动静音无窗口引擎并缓存模型，可将后续单场重打压至 5~8 秒。", "Pre-warm the muted headless engine and model cache for ~5-8s replays."))
                 .AddChoice("idle_minutes", Txt("空闲自动退出时间", "Idle Auto-Shutdown"), idleBinding, idleChoices,
-                    Txt("后台引擎长时间无任务时自动关闭释放内存；关闭游戏时也会自动退出。", "Automatically stop the worker after inactivity (also exits when the game closes).")))
+                    Txt("后台引擎长时间无任务时自动关闭释放内存；关闭游戏时也会自动退出。", "Automatically stop the worker after inactivity (also exits when the game closes)."))
+                .AddChoice("deep_workers", Txt("深度回合分析并发 Worker 数", "Deep Turn Analysis Workers"), workersBinding, workerCountChoices,
+                    Txt("批量分析整局回合级分歧时同时运行的无头引擎数（共享同一份模型权重，数量越多越快，每个约占 400~600MB 内存）。", "Parallel headless engine workers for full-run turn-level diff analysis (shares one loaded model).")))
             .AddSection("environment", section => section
                 .WithTitle(Txt("推理环境与自动探测", "Inference Environment"))
                 .AddInfoCard("env_status", Txt("当前检测状态", "Detected Environment"),
