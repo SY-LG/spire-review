@@ -28,7 +28,7 @@ internal static class ShopReviewView
         return false;
     }
 
-    internal static Task<JsonElement> GetOrStartShopReplay(string shopSave, string character, string cachePath, JsonElement? openingShelf)
+    internal static Task<JsonElement> GetOrStartShopReplay(string shopSave, string character, string cachePath)
     {
         return ActiveShopJobs.GetOrAdd(cachePath, key => Task.Run(async () =>
         {
@@ -37,7 +37,7 @@ internal static class ShopReviewView
             {
                 if (TryLoadValidCache(key, out var existing))
                     return existing;
-                return CombatReplayView.ExecuteShopReplay(shopSave, character, key, openingShelf);
+                return CombatReplayView.ExecuteShopReplay(shopSave, character, key);
             }
             finally
             {
@@ -69,11 +69,7 @@ internal static class ShopReviewView
             if (TryLoadValidCache(cachePath, out var cached) && Get(cached, "status").ToString() == "complete")
                 continue;
 
-            var shelf = Get(s, "shopOpening");
-            if (shelf.ValueKind != JsonValueKind.Object) shelf = Get(s, "shopSnapshot");
-            JsonElement? shelfClone = shelf.ValueKind == JsonValueKind.Object ? shelf.Clone() : null;
-
-            _ = GetOrStartShopReplay(shopSave, character, cachePath, shelfClone).ContinueWith(t =>
+            _ = GetOrStartShopReplay(shopSave, character, cachePath).ContinueWith(t =>
             {
                 if (t.IsFaulted && t.Exception != null)
                     Log.Warn($"SpireReview auto shop replay f{floorNum} skipped: {t.Exception.GetBaseException().Message}");
@@ -324,7 +320,6 @@ internal static class ShopReviewView
 
             if (Get(activeBranch, "status").ToString() != "complete" && shopSave != null)
             {
-                JsonElement? shelfArg = shelf.ValueKind == JsonValueKind.Object ? shelf.Clone() : null;
                 bool alreadyRunning = ActiveShopJobs.TryGetValue(shopCachePath, out var inflightTask);
                 var runBtn = ReviewTheme.MakeAccentButton(
                     alreadyRunning ? "后台正在自动推演本层商店..." : "使用后台原生引擎完整推演",
@@ -365,7 +360,7 @@ internal static class ShopReviewView
                 {
                     runBtn.Disabled = true;
                     runBtn.Text = "正在后台引擎中推演（约 1~3 秒）...";
-                    _ = AttachTask(GetOrStartShopReplay(shopSave, character, shopCachePath, shelfArg));
+                    _ = AttachTask(GetOrStartShopReplay(shopSave, character, shopCachePath));
                 };
                 rightList.AddChild(runBtn);
             }

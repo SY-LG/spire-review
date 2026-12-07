@@ -59,7 +59,7 @@ internal static class CombatReplayView
         });
     }
 
-    internal static JsonElement ExecuteShopReplay(string savePath, string character, string cachePath, JsonElement? openingShelf = null)
+    internal static JsonElement ExecuteShopReplay(string savePath, string character, string cachePath)
     {
         var env = EnvironmentResolver.Resolve();
         if (string.IsNullOrEmpty(env.PythonPath) || string.IsNullOrEmpty(env.ModelsDir))
@@ -68,59 +68,39 @@ internal static class CombatReplayView
         if (modelFile == null)
             throw new FileNotFoundException(T($"未找到 {character} 的默认权重", $"Missing checkpoint for {character}"));
 
-        string? shelfTempPath = null;
-        if (openingShelf is { ValueKind: JsonValueKind.Object } shelfObj)
+        var info = new ProcessStartInfo(env.PythonPath)
         {
-            shelfTempPath = Path.Combine(Path.GetTempPath(), $"spire_shelf_{Guid.NewGuid():N}.json");
-            File.WriteAllText(shelfTempPath, shelfObj.GetRawText(), new UTF8Encoding(false));
-        }
+            UseShellExecute = false,
+            CreateNoWindow = true,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            StandardOutputEncoding = Encoding.UTF8,
+            StandardErrorEncoding = Encoding.UTF8
+        };
+        info.Environment["PYTHONUTF8"] = "1";
+        info.Environment["SPIRE_REVIEW_TIME_SCALE"] = Math.Clamp(ReviewConfig.Current.WorkerTimeScale, 4, 64).ToString();
+        info.ArgumentList.Add(env.CombatReplayScript);
+        info.ArgumentList.Add("--shop-save");
+        info.ArgumentList.Add(savePath);
+        info.ArgumentList.Add("--model");
+        info.ArgumentList.Add(modelFile);
+        info.ArgumentList.Add("--game");
+        info.ArgumentList.Add(env.GameDir);
+        info.ArgumentList.Add("--output");
+        info.ArgumentList.Add(cachePath);
+        info.ArgumentList.Add("--parent-pid");
+        info.ArgumentList.Add(System.Environment.ProcessId.ToString());
+        info.ArgumentList.Add("--idle-timeout");
+        info.ArgumentList.Add(IdleTimeoutSeconds());
 
-        try
-        {
-            var info = new ProcessStartInfo(env.PythonPath)
-            {
-                UseShellExecute = false,
-                CreateNoWindow = true,
-                RedirectStandardOutput = true,
-                RedirectStandardError = true,
-                StandardOutputEncoding = Encoding.UTF8,
-                StandardErrorEncoding = Encoding.UTF8
-            };
-            info.Environment["PYTHONUTF8"] = "1";
-            info.Environment["SPIRE_REVIEW_TIME_SCALE"] = Math.Clamp(ReviewConfig.Current.WorkerTimeScale, 4, 64).ToString();
-            info.ArgumentList.Add(env.CombatReplayScript);
-            info.ArgumentList.Add("--shop-save");
-            info.ArgumentList.Add(savePath);
-            if (shelfTempPath != null)
-            {
-                info.ArgumentList.Add("--opening-shelf");
-                info.ArgumentList.Add(shelfTempPath);
-            }
-            info.ArgumentList.Add("--model");
-            info.ArgumentList.Add(modelFile);
-            info.ArgumentList.Add("--game");
-            info.ArgumentList.Add(env.GameDir);
-            info.ArgumentList.Add("--output");
-            info.ArgumentList.Add(cachePath);
-            info.ArgumentList.Add("--parent-pid");
-            info.ArgumentList.Add(System.Environment.ProcessId.ToString());
-            info.ArgumentList.Add("--idle-timeout");
-            info.ArgumentList.Add(IdleTimeoutSeconds());
+        using var proc = Process.Start(info) ?? throw new IOException("Failed to launch combat_replay.py --shop-save");
+        string err = proc.StandardError.ReadToEnd();
+        proc.WaitForExit();
+        if (proc.ExitCode != 0 || !File.Exists(cachePath))
+            throw new InvalidOperationException(err.Trim().Split('\n').TakeLast(4).Aggregate("", (s, l) => s + l + " "));
 
-            using var proc = Process.Start(info) ?? throw new IOException("Failed to launch combat_replay.py --shop-save");
-            string err = proc.StandardError.ReadToEnd();
-            proc.WaitForExit();
-            if (proc.ExitCode != 0 || !File.Exists(cachePath))
-                throw new InvalidOperationException(err.Trim().Split('\n').TakeLast(4).Aggregate("", (s, l) => s + l + " "));
-
-            using var doc = JsonDocument.Parse(File.ReadAllBytes(cachePath));
-            return doc.RootElement.Clone();
-        }
-        finally
-        {
-            if (shelfTempPath != null)
-                try { File.Delete(shelfTempPath); } catch { }
-        }
+        using var doc = JsonDocument.Parse(File.ReadAllBytes(cachePath));
+        return doc.RootElement.Clone();
     }
 
     internal static void Open(Node host, Theme theme, string journalPath, string runId, string character,

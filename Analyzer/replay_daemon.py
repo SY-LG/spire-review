@@ -852,13 +852,9 @@ class WarmReplayDaemon:
         return res
 
     def run_shop_job(self, save_path: Path, model_path: Path,
-                     output_path: Path | None = None, time_scale: float | None = None,
-                     opening_shelf: dict | None = None):
-        payload = {"type": "run_shop", "save": str(save_path.resolve())}
-        if isinstance(opening_shelf, dict):
-            payload["openingShelf"] = opening_shelf
+                     output_path: Path | None = None, time_scale: float | None = None):
         return self._run_interactive_job(
-            payload,
+            {"type": "run_shop", "save": str(save_path.resolve())},
             model_path, output_path, time_scale=time_scale,
         )
 
@@ -926,7 +922,6 @@ def serve(args):
                         Path(req["model"]),
                         Path(req["output"]) if req.get("output") else None,
                         time_scale=ts,
-                        opening_shelf=req.get("openingShelf"),
                     )
                     resp = {"ok": True, "result": res}
                 elif cmd == "batch_start":

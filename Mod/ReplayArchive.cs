@@ -53,7 +53,7 @@ public static partial class Recorder
                 if (floor <= 0) return;
                 string destDir = Path.Combine(currentReviewDir, "shops", currentRunId);
                 Directory.CreateDirectory(destDir);
-                string dest = Path.Combine(destDir, $"floor{floor}.run.json");
+                string dest = Path.Combine(destDir, $"floor{floor}.shop.run.json");
                 if (File.Exists(dest)) return; // Preserve true pre-RNG shop-entry snapshot before MerchantInventory is generated
                 var save = run.ToSave(null);
                 byte[] bytes = JsonSerializer.SerializeToUtf8Bytes(save, JsonSerializationUtility.GetTypeInfo<SerializableRun>());
@@ -85,7 +85,7 @@ public static partial class Recorder
     {
         string? reviewDir = Path.GetDirectoryName(journalPath);
         if (string.IsNullOrEmpty(reviewDir)) return null;
-        string exact = Path.Combine(reviewDir, "shops", runId, $"floor{floor}.run.json");
+        string exact = Path.Combine(reviewDir, "shops", runId, $"floor{floor}.shop.run.json");
         return File.Exists(exact) ? exact : null;
     }
 }

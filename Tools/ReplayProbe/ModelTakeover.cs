@@ -18,14 +18,12 @@ using MegaCrit.Sts2.Core.GameActions.Multiplayer;
 using MegaCrit.Sts2.Core.Hooks;
 using MegaCrit.Sts2.Core.Logging;
 using MegaCrit.Sts2.Core.Models;
-using MegaCrit.Sts2.Core.Models.CardPools;
 using MegaCrit.Sts2.Core.Multiplayer.Replay;
 using MegaCrit.Sts2.Core.Nodes.Debug.Multiplayer;
 using MegaCrit.Sts2.Core.Nodes.Relics;
 using MegaCrit.Sts2.Core.Nodes.Screens;
 using MegaCrit.Sts2.Core.Nodes.Screens.CardSelection;
 using MegaCrit.Sts2.Core.Rewards;
-using MegaCrit.Sts2.Core.Rooms;
 using MegaCrit.Sts2.Core.Runs;
 using MegaCrit.Sts2.Core.Saves;
 using MegaCrit.Sts2.Core.TestSupport;
@@ -308,11 +306,9 @@ internal static class ModelTakeover
                     string shopOut = root.GetProperty("output").GetString()!;
                     int shopRf = root.TryGetProperty("resetFlags", out var srf) && srf.ValueKind == JsonValueKind.Number
                         ? srf.GetInt32() : 134216475;
-                    JsonElement? openingShelf = root.TryGetProperty("openingShelf", out var osh) && osh.ValueKind == JsonValueKind.Object
-                        ? osh.Clone() : null;
                     try
                     {
-                        await RunShopCore(savePath, tree, workerWriter, workerReader, shopOut, shopRf, openingShelf);
+                        await RunShopCore(savePath, tree, workerWriter, workerReader, shopOut, shopRf);
                         try { RunManager.Instance.CleanUp(graceful: false); } catch { }
                         SelectionCapture.Clear();
                         pendingChoices.Clear();
@@ -910,7 +906,7 @@ internal static class ModelTakeover
     }
 
     private static async Task RunShopCore(string savePath, SceneTree tree,
-        StreamWriter writer, StreamReader reader, string outputPath, int resetFlags, JsonElement? openingShelf = null)
+        StreamWriter writer, StreamReader reader, string outputPath, int resetFlags)
     {
         var typeInfo = JsonSerializationUtility.GetTypeInfo<SerializableRun>();
         var save = JsonSerializer.Deserialize(File.ReadAllBytes(savePath), typeInfo)
@@ -920,15 +916,6 @@ internal static class ModelTakeover
         await run.SetUpSavedSingleplayer(runState, save);
         var player = runState.Players.Single();
         var inventory = MerchantInventory.CreateForNormalMerchant(player);
-        if (openingShelf.HasValue && !InventoryMatchesShelf(inventory, openingShelf.Value))
-        {
-            var rebuilt = TryBuildInventoryFromShelf(player, openingShelf.Value);
-            if (rebuilt != null)
-            {
-                Log.Info("ModelTakeover rebuilt MerchantInventory from recorded shopOpening snapshot (legacy post-RNG save)");
-                inventory = rebuilt;
-            }
-        }
 
         var source = GetFrameSource(resetFlags);
         var scanner = new Scanner(source);
@@ -1229,132 +1216,6 @@ internal static class ModelTakeover
         Directory.CreateDirectory(Path.GetDirectoryName(outputPath)!);
         File.WriteAllText(outputPath, JsonSerializer.Serialize(result, new JsonSerializerOptions { WriteIndented = true }), new UTF8Encoding(false));
         Log.Info($"ModelTakeover shop completed status={status} steps={steps.Count} gold={player.Gold}");
-    }
-
-    private static bool InventoryMatchesShelf(MerchantInventory inv, JsonElement shelf)
-    {
-        if (!shelf.TryGetProperty("entries", out var entriesEl) || entriesEl.ValueKind != JsonValueKind.Array)
-            return true;
-        var expected = new List<string>();
-        foreach (var e in entriesEl.EnumerateArray())
-        {
-            string sec = e.TryGetProperty("section", out var s) ? s.GetString() ?? "" : "";
-            if (sec == "CARD_REMOVAL") continue;
-            bool stocked = !e.TryGetProperty("stocked", out var st) || st.ValueKind != JsonValueKind.False;
-            if (!stocked) continue;
-            string item = e.TryGetProperty("item", out var it) && it.ValueKind == JsonValueKind.String ? it.GetString() ?? "" : "";
-            int price = e.TryGetProperty("price", out var pr) && pr.TryGetInt32(out int pv) ? pv : -1;
-            expected.Add($"{sec}:{item}:{price}");
-        }
-        var actual = new List<string>();
-        foreach (var ce in inv.CharacterCardEntries)
-            if (ce.IsStocked && ce.CreationResult?.Card != null)
-                actual.Add($"CHARACTER_CARD:{ce.CreationResult.Card.Id.Entry}:{ce.Cost}");
-        foreach (var ce in inv.ColorlessCardEntries)
-            if (ce.IsStocked && ce.CreationResult?.Card != null)
-                actual.Add($"COLORLESS_CARD:{ce.CreationResult.Card.Id.Entry}:{ce.Cost}");
-        foreach (var re in inv.RelicEntries)
-            if (re.IsStocked && re.Model != null)
-                actual.Add($"RELIC:{re.Model.Id.Entry}:{re.Cost}");
-        foreach (var pe in inv.PotionEntries)
-            if (pe.IsStocked && pe.Model != null)
-                actual.Add($"POTION:{pe.Model.Id.Entry}:{pe.Cost}");
-        return expected.SequenceEqual(actual);
-    }
-
-    private static MerchantInventory? TryBuildInventoryFromShelf(Player player, JsonElement shelf)
-    {
-        if (!shelf.TryGetProperty("entries", out var entriesEl) || entriesEl.ValueKind != JsonValueKind.Array)
-            return null;
-        var costField = AccessTools.Field(typeof(MerchantEntry), "_cost");
-        var creationProp = AccessTools.PropertySetter(typeof(MerchantCardEntry), nameof(MerchantCardEntry.CreationResult));
-        var onSaleProp = AccessTools.PropertySetter(typeof(MerchantCardEntry), nameof(MerchantCardEntry.IsOnSale));
-        if (costField == null || creationProp == null || onSaleProp == null)
-            return null;
-
-        var charCards = new List<MerchantCardEntry>();
-        var colorlessCards = new List<MerchantCardEntry>();
-        var relics = new List<MerchantRelicEntry>();
-        var potions = new List<MerchantPotionEntry>();
-        MerchantCardRemovalEntry? removal = null;
-
-        var charPool = player.Character.CardPool.GetUnlockedCards(player.UnlockState, player.RunState.CardMultiplayerConstraint).ToList();
-        var colorlessPool = ModelDb.CardPool<ColorlessCardPool>().GetUnlockedCards(player.UnlockState, player.RunState.CardMultiplayerConstraint).ToList();
-
-        static void SetTargetCost(MerchantEntry entry, int targetPrice, System.Reflection.FieldInfo costField)
-        {
-            costField.SetValue(entry, targetPrice);
-            int actual = entry.Cost;
-            if (actual != targetPrice && actual > 0)
-            {
-                int adjusted = (int)Math.Round(targetPrice * (double)targetPrice / actual);
-                costField.SetValue(entry, adjusted);
-            }
-        }
-
-        foreach (var e in entriesEl.EnumerateArray())
-        {
-            string sec = e.TryGetProperty("section", out var s) ? s.GetString() ?? "" : "";
-            bool stocked = !e.TryGetProperty("stocked", out var st) || st.ValueKind != JsonValueKind.False;
-            string item = e.TryGetProperty("item", out var it) && it.ValueKind == JsonValueKind.String ? it.GetString() ?? "" : "";
-            int price = e.TryGetProperty("price", out var pr) && pr.TryGetInt32(out int pv) ? pv : 0;
-            int upg = e.TryGetProperty("upgrade", out var up) && up.TryGetInt32(out int uv) ? uv : 0;
-            bool onSale = e.TryGetProperty("onSale", out var os) && os.ValueKind == JsonValueKind.True;
-
-            if (sec == "CARD_REMOVAL")
-            {
-                removal = new MerchantCardRemovalEntry(player);
-                if (!stocked) removal.SetUsed();
-                else SetTargetCost(removal, price, costField);
-                continue;
-            }
-            if (!stocked || string.IsNullOrEmpty(item)) continue;
-
-            if (sec is "CHARACTER_CARD" or "COLORLESS_CARD")
-            {
-                var canonical = ModelDb.AllCards.FirstOrDefault(c => string.Equals(c.Id.Entry, item, StringComparison.OrdinalIgnoreCase));
-                if (canonical == null) return null;
-                var card = player.RunState.CreateCard(canonical, player);
-                for (int u = 0; u < upg; u++) card.UpgradeInternal();
-                var entry = sec == "COLORLESS_CARD"
-                    ? new MerchantCardEntry(player, colorlessPool, card.Rarity)
-                    : new MerchantCardEntry(player, charPool, card.Type);
-                creationProp.Invoke(entry, [new CardCreationResult(card)]);
-                onSaleProp.Invoke(entry, [onSale]);
-                SetTargetCost(entry, price, costField);
-                if (sec == "COLORLESS_CARD") colorlessCards.Add(entry);
-                else charCards.Add(entry);
-            }
-            else if (sec == "RELIC")
-            {
-                var canonical = ModelDb.AllRelics.FirstOrDefault(r => string.Equals(r.Id.Entry, item, StringComparison.OrdinalIgnoreCase));
-                if (canonical == null) return null;
-                var entry = new MerchantRelicEntry(canonical.ToMutable(), player);
-                SetTargetCost(entry, price, costField);
-                relics.Add(entry);
-            }
-            else if (sec == "POTION")
-            {
-                var canonical = ModelDb.AllPotions.FirstOrDefault(p => string.Equals(p.Id.Entry, item, StringComparison.OrdinalIgnoreCase));
-                if (canonical == null) return null;
-                var entry = new MerchantPotionEntry(canonical.ToMutable(), player);
-                SetTargetCost(entry, price, costField);
-                potions.Add(entry);
-            }
-        }
-
-        var inv = new MerchantInventory(player, charCards, colorlessCards, relics, potions, removal, new List<BlitzMerchantEntry>());
-        var updateMethod = AccessTools.Method(typeof(MerchantInventory), "UpdateEntries");
-        Action<PurchaseStatus, MerchantEntry>? handler = updateMethod != null
-            ? (Action<PurchaseStatus, MerchantEntry>)Delegate.CreateDelegate(typeof(Action<PurchaseStatus, MerchantEntry>), inv, updateMethod)
-            : null;
-        var all = inv.AllEntries;
-        for (int i = 0; i < all.Count; i++)
-        {
-            all[i].Id = (uint)i;
-            if (handler != null) all[i].PurchaseCompleted += handler;
-        }
-        return inv;
     }
 
     private sealed class ShopModelCardSelector : ICardSelector
