@@ -6,6 +6,8 @@ using HarmonyLib;
 using MegaCrit.Sts2.Core.CardSelection;
 using MegaCrit.Sts2.Core.Combat;
 using MegaCrit.Sts2.Core.Commands;
+using MegaCrit.Sts2.Core.Context;
+using MegaCrit.Sts2.Core.Entities.CardRewardAlternatives;
 using MegaCrit.Sts2.Core.Entities.Cards;
 using MegaCrit.Sts2.Core.Entities.Gold;
 using MegaCrit.Sts2.Core.Entities.Merchant;
@@ -18,8 +20,12 @@ using MegaCrit.Sts2.Core.Logging;
 using MegaCrit.Sts2.Core.Models;
 using MegaCrit.Sts2.Core.Multiplayer.Replay;
 using MegaCrit.Sts2.Core.Nodes.Debug.Multiplayer;
+using MegaCrit.Sts2.Core.Nodes.Screens;
+using MegaCrit.Sts2.Core.Nodes.Screens.CardSelection;
+using MegaCrit.Sts2.Core.Rewards;
 using MegaCrit.Sts2.Core.Runs;
 using MegaCrit.Sts2.Core.Saves;
+using MegaCrit.Sts2.Core.TestSupport;
 using SpireAdvisor.Advisor;
 using SpireAdvisor.Decisions;
 using SpireAdvisor.Game;
@@ -48,6 +54,11 @@ internal static class ModelTakeover
     private static FrameSource? cachedSource;
     private static int cachedResetFlags = -1;
 
+    // Shop nested popup takeover state (only active during RunShopCore)
+    private static bool inShopTakeover;
+    private static readonly Stack<RewardsSet> activeShopRewardsStack = new();
+    private static CardReward? activeShopCardReward;
+
     internal static bool IsActive =>
         !string.IsNullOrEmpty(System.Environment.GetEnvironmentVariable("SPIRE_REVIEW_MODEL_SERVER")) ||
         !string.IsNullOrEmpty(System.Environment.GetEnvironmentVariable("SPIRE_REVIEW_WORKER_SERVER"));
@@ -66,6 +77,8 @@ internal static class ModelTakeover
         harmony.CreateClassProcessor(typeof(AutoHookAction)).Patch();
         harmony.CreateClassProcessor(typeof(AutoResumeAction)).Patch();
         harmony.CreateClassProcessor(typeof(WorkerReadyHook)).Patch();
+        harmony.CreateClassProcessor(typeof(ShopRewardsScreenHook)).Patch();
+        harmony.CreateClassProcessor(typeof(ShopCardRewardScreenHook)).Patch();
         CombatManager.Instance.CombatWon += _ => { combatWon = true; };
         CombatManager.Instance.CombatEnded += _ => { combatEnded = true; };
     }
@@ -107,6 +120,29 @@ internal static class ModelTakeover
         {
             if (!replayingPrefix && RunManager.Instance.NetService.Type == MegaCrit.Sts2.Core.Multiplayer.Game.NetGameType.Replay && action.Id.HasValue)
                 RunManager.Instance.ActionQueueSet.ResumeActionWithoutSynchronizing(action.Id.Value);
+        }
+    }
+
+    [HarmonyPatch(typeof(NRewardsScreen), nameof(NRewardsScreen.ShowScreen))]
+    private static class ShopRewardsScreenHook
+    {
+        static bool Prefix(RewardsSet set, ref NRewardsScreen? __result)
+        {
+            if (!inShopTakeover) return true;
+            activeShopRewardsStack.Push(set);
+            __result = null;
+            return false;
+        }
+    }
+
+    [HarmonyPatch(typeof(NCardRewardSelectionScreen), nameof(NCardRewardSelectionScreen.ShowScreen))]
+    private static class ShopCardRewardScreenHook
+    {
+        static bool Prefix(ref NCardRewardSelectionScreen? __result)
+        {
+            if (!inShopTakeover) return true;
+            __result = null;
+            return false;
         }
     }
 
@@ -876,7 +912,28 @@ internal static class ModelTakeover
         int? prevAction = null;
         string status = "partial";
         string? stopReason = null;
+        string currentPurchaseItem = "";
 
+        var shopSelector = new ShopModelCardSelector(
+            player,
+            scanner,
+            source,
+            writer,
+            reader,
+            steps,
+            () => currentPurchaseItem,
+            () => ++step,
+            () => prevAction,
+            v => prevAction = v);
+
+        ulong? savedLocalNetId = LocalContext.NetId;
+        LocalContext.NetId = player.NetId;
+        inShopTakeover = true;
+        activeShopRewardsStack.Clear();
+        activeShopCardReward = null;
+        using var selectorScope = run.CardSelectorStack.PushSelector(player, shopSelector);
+        try
+        {
         for (int iter = 0; iter < 32; iter++)
         {
             var shopCtx = new ShopContext();
@@ -924,6 +981,7 @@ internal static class ModelTakeover
                     _ => entry.GetType().Name
                 };
                 int price = entry.Cost;
+                currentPurchaseItem = itemId;
                 if (entry is MerchantCardRemovalEntry removalEntry)
                 {
                     var deckCards = PileType.Deck.GetPile(player).Cards.Where(c => c.IsRemovable).ToList();
@@ -987,23 +1045,133 @@ internal static class ModelTakeover
                     await tree.ToSignal(tree, SceneTree.SignalName.ProcessFrame);
                     continue;
                 }
+
+                int purchaseStepIdx = steps.Count;
+                steps.Add(new { verb = (int)Verb.ChooseOption, gold = goldBefore, item = itemId, price });
+                var skippedShopRewards = new HashSet<Reward>();
                 var purchaseTask = entry.OnTryPurchaseUnsynchronized(inventory);
                 ulong pWaitStart = Time.GetTicksMsec();
-                while (!purchaseTask.IsCompleted && Time.GetTicksMsec() - pWaitStart < 4000)
+                int nestedSteps = 0;
+                while (!purchaseTask.IsCompleted && Time.GetTicksMsec() - pWaitStart < 8000)
+                {
+                    if (activeShopRewardsStack.Count > 0 && nestedSteps < 32)
+                    {
+                        var rSet = activeShopRewardsStack.Peek();
+                        if (run.RewardsSetSynchronizer.IsRewardsSetCompleted(rSet))
+                        {
+                            activeShopRewardsStack.Pop();
+                            pWaitStart = Time.GetTicksMsec();
+                            continue;
+                        }
+                        nestedSteps++;
+                        var rCtx = new RewardContext { Set = rSet, Terminal = false };
+                        var rDecision = new Decision();
+                        RoomDecisions.Reward(runState, rSet, rCtx, rDecision);
+                        rDecision.Actions.RemoveAll(a =>
+                            a.Verb == Verb.ChooseOption &&
+                            a.Source.Kind == RefKind.Reward &&
+                            a.Source.Reward != null &&
+                            skippedShopRewards.Contains(a.Source.Reward));
+                        rDecision.Episode = scanner.EnsureRunContext() ?? throw new InvalidDataException("missing_run_context");
+                        rDecision.Seal(allowAbandon: false);
+                        if (rDecision.Actions.Count == 0)
+                        {
+                            run.RewardsSetSynchronizer.SkipLocalRewardsSet();
+                            activeShopRewardsStack.Pop();
+                            pWaitStart = Time.GetTicksMsec();
+                            continue;
+                        }
+                        byte[] rFrame = source.Encode(rDecision, scanner.Episode, ++step, 0);
+                        var (rBestRow, _, _, _) = QueryModel(writer, reader, rFrame, prevAction, step);
+                        prevAction = rBestRow;
+                        if ((uint)rBestRow >= rDecision.Actions.Count)
+                            rBestRow = rDecision.Actions.FindIndex(a => a.Verb == Verb.Proceed);
+                        if (rBestRow < 0)
+                        {
+                            run.RewardsSetSynchronizer.SkipLocalRewardsSet();
+                            activeShopRewardsStack.Pop();
+                            pWaitStart = Time.GetTicksMsec();
+                            continue;
+                        }
+                        var rAct = rDecision.Actions[rBestRow];
+                        if (rAct.Verb == Verb.Proceed)
+                        {
+                            run.RewardsSetSynchronizer.SkipLocalRewardsSet();
+                            activeShopRewardsStack.Pop();
+                        }
+                        else if (rAct.Verb == Verb.DiscardPotion && rAct.Source.Kind == RefKind.PotionSlot &&
+                                 player.GetPotionAtSlotIndex(rAct.Source.Index) is { } rDiscarded)
+                        {
+                            steps.Add(new { verb = (int)Verb.DiscardPotion, gold = player.Gold, item = rDiscarded.Id.Entry, slot = rAct.Source.Index });
+                            await PotionCmd.Discard(rDiscarded);
+                        }
+                        else if (rAct.Verb == Verb.ChooseOption && rAct.Source.Kind == RefKind.Reward && rAct.Source.Reward is { } chosenReward)
+                        {
+                            if (chosenReward is CardReward cr)
+                            {
+                                activeShopCardReward = cr;
+                                shopSelector.ResetLastCardRewardSkipped();
+                                try
+                                {
+                                    await run.RewardsSetSynchronizer.SelectLocalReward(cr);
+                                }
+                                finally
+                                {
+                                    activeShopCardReward = null;
+                                }
+                                if (!cr.SuccessfullySelected && shopSelector.LastCardRewardSkipped)
+                                    skippedShopRewards.Add(cr);
+                            }
+                            else if (chosenReward is PotionReward pr)
+                            {
+                                string pid = pr.Potion?.Id.Entry ?? "";
+                                bool rOk = await run.RewardsSetSynchronizer.SelectLocalReward(pr);
+                                if (rOk && pid.Length > 0)
+                                    steps.Add(new { verb = (int)Verb.ChooseOption, gold = player.Gold, nested = "potion", source = itemId, item = pid });
+                            }
+                            else if (chosenReward is RelicReward rr)
+                            {
+                                string rid = rr.Relic?.Id.Entry ?? "";
+                                bool rOk = await run.RewardsSetSynchronizer.SelectLocalReward(rr);
+                                if (rOk && rid.Length > 0)
+                                    steps.Add(new { verb = (int)Verb.ChooseOption, gold = player.Gold, nested = "relic", source = itemId, item = rid });
+                            }
+                            else if (chosenReward is GoldReward gr)
+                            {
+                                int amt = gr.Amount;
+                                bool rOk = await run.RewardsSetSynchronizer.SelectLocalReward(gr);
+                                if (rOk)
+                                    steps.Add(new { verb = (int)Verb.ChooseOption, gold = player.Gold, nested = "gold", source = itemId, amount = amt });
+                            }
+                            else
+                            {
+                                await run.RewardsSetSynchronizer.SelectLocalReward(chosenReward);
+                            }
+                        }
+                        else
+                        {
+                            run.RewardsSetSynchronizer.SkipLocalRewardsSet();
+                            activeShopRewardsStack.Pop();
+                        }
+                        pWaitStart = Time.GetTicksMsec();
+                        await tree.ToSignal(tree, SceneTree.SignalName.ProcessFrame);
+                        continue;
+                    }
                     await tree.ToSignal(tree, SceneTree.SignalName.ProcessFrame);
+                }
                 if (!purchaseTask.IsCompleted)
                 {
-                    steps.Add(new { verb = (int)Verb.ChooseOption, gold = goldBefore, item = itemId, price });
-                    stopReason = $"购买 {itemId} 触发了交互式奖励/选牌弹窗，独立推演止步于此";
+                    stopReason = $"购买 {itemId} 触发了未完成的交互式弹窗，独立推演止步于此";
                     break;
                 }
                 bool ok = await purchaseTask;
                 if (!ok)
                 {
+                    if (steps.Count == purchaseStepIdx + 1)
+                        steps.RemoveAt(purchaseStepIdx);
                     stopReason = $"购买 {itemId} 未成功";
                     break;
                 }
-                steps.Add(new { verb = (int)Verb.ChooseOption, gold = goldBefore, item = itemId, price });
             }
             else
             {
@@ -1011,6 +1179,14 @@ internal static class ModelTakeover
                 break;
             }
             await tree.ToSignal(tree, SceneTree.SignalName.ProcessFrame);
+        }
+        }
+        finally
+        {
+            inShopTakeover = false;
+            activeShopRewardsStack.Clear();
+            activeShopCardReward = null;
+            LocalContext.NetId = savedLocalNetId;
         }
 
         var result = new
@@ -1024,5 +1200,214 @@ internal static class ModelTakeover
         Directory.CreateDirectory(Path.GetDirectoryName(outputPath)!);
         File.WriteAllText(outputPath, JsonSerializer.Serialize(result, new JsonSerializerOptions { WriteIndented = true }), new UTF8Encoding(false));
         Log.Info($"ModelTakeover shop completed status={status} steps={steps.Count} gold={player.Gold}");
+    }
+
+    private sealed class ShopModelCardSelector : ICardSelector
+    {
+        private readonly Player _player;
+        private readonly Scanner _scanner;
+        private readonly FrameSource _source;
+        private readonly StreamWriter _writer;
+        private readonly StreamReader _reader;
+        private readonly List<object> _steps;
+        private readonly Func<string> _getSourceItem;
+        private readonly Func<int> _nextStep;
+        private readonly Func<int?> _getPrevAction;
+        private readonly Action<int?> _setPrevAction;
+
+        public bool LastCardRewardSkipped { get; private set; }
+
+        public ShopModelCardSelector(
+            Player player,
+            Scanner scanner,
+            FrameSource source,
+            StreamWriter writer,
+            StreamReader reader,
+            List<object> steps,
+            Func<string> getSourceItem,
+            Func<int> nextStep,
+            Func<int?> getPrevAction,
+            Action<int?> setPrevAction)
+        {
+            _player = player;
+            _scanner = scanner;
+            _source = source;
+            _writer = writer;
+            _reader = reader;
+            _steps = steps;
+            _getSourceItem = getSourceItem;
+            _nextStep = nextStep;
+            _getPrevAction = getPrevAction;
+            _setPrevAction = setPrevAction;
+        }
+
+        public void ResetLastCardRewardSkipped() => LastCardRewardSkipped = false;
+
+        public CardRewardSelection GetSelectedCardReward(IReadOnlyList<CardCreationResult> options, IReadOnlyList<CardRewardAlternative> alternatives)
+        {
+            var cr = activeShopCardReward;
+            if (cr == null)
+                return default;
+
+            var ctx = new CardRewardContext();
+            var exposed = new List<CardRewardAlternative>();
+            var d = new Decision();
+            RoomDecisions.CardReward(cr, options, alternatives, ctx, exposed, d);
+            d.Episode = _scanner.EnsureRunContext() ?? throw new InvalidDataException("missing_run_context");
+            d.Seal(allowAbandon: false);
+            if (d.Actions.Count == 0)
+            {
+                LastCardRewardSkipped = true;
+                return default;
+            }
+
+            int stepNum = _nextStep();
+            byte[] frame = _source.Encode(d, _scanner.Episode, stepNum, 0);
+            var (bestRow, _, _, _) = QueryModel(_writer, _reader, frame, _getPrevAction(), stepNum);
+            _setPrevAction(bestRow);
+
+            if ((uint)bestRow >= d.Actions.Count)
+            {
+                LastCardRewardSkipped = true;
+                return default;
+            }
+
+            var act = d.Actions[bestRow];
+            if (act.Verb == Verb.PickOfferCard && act.Source.Kind == RefKind.Card && act.Source.Card is { } pickedCard)
+            {
+                _steps.Add(new
+                {
+                    verb = (int)Verb.PickOfferCard,
+                    gold = _player.Gold,
+                    nested = "card_reward",
+                    source = _getSourceItem(),
+                    card = pickedCard.Id.Entry,
+                    upgrade = pickedCard.CurrentUpgradeLevel
+                });
+                return new CardRewardSelection { card = pickedCard };
+            }
+
+            if (act.Verb == Verb.ChooseOption && act.Source.Kind == RefKind.CardRewardAlt && act.Source.CardRewardAlt is { } alt)
+            {
+                if (string.Equals(alt.OptionId, "SKIP", StringComparison.OrdinalIgnoreCase))
+                {
+                    LastCardRewardSkipped = true;
+                    _steps.Add(new
+                    {
+                        verb = (int)Verb.ChooseOption,
+                        gold = _player.Gold,
+                        nested = "card_reward_skip",
+                        source = _getSourceItem()
+                    });
+                }
+                else
+                {
+                    _steps.Add(new
+                    {
+                        verb = (int)Verb.ChooseOption,
+                        gold = _player.Gold,
+                        nested = "card_reward_alt",
+                        source = _getSourceItem(),
+                        alt = alt.OptionId
+                    });
+                }
+                return new CardRewardSelection { alternative = alt };
+            }
+
+            LastCardRewardSkipped = true;
+            return default;
+        }
+
+        public Task<IEnumerable<CardModel>> GetSelectedCards(IEnumerable<CardModel> options, int minSelect, int maxSelect)
+        {
+            var candidates = options.ToList();
+            if (candidates.Count == 0)
+                return Task.FromResult<IEnumerable<CardModel>>(Array.Empty<CardModel>());
+
+            SelectionPrompt prompt;
+            if (SelectionCapture.Top() is { IsOpen: true } captured)
+            {
+                prompt = captured;
+            }
+            else
+            {
+                prompt = new SelectionPrompt
+                {
+                    Entry = CardSelectEntry.DeckGeneric,
+                    InnerEntry = CardSelectEntry.DeckGeneric,
+                    Kind = CardSelectKind.DeckGeneric,
+                    Player = _player,
+                    HasPrefs = true,
+                    Prefs = new CardSelectorPrefs(CardSelectorPrefs.RemoveSelectionPrompt, minSelect, maxSelect) { Cancelable = minSelect == 0 },
+                    CanSkip = minSelect == 0,
+                    Pile = PileType.Deck.GetPile(_player),
+                    PileType = PileType.Deck,
+                    ExpectMin = minSelect,
+                    ExpectMax = maxSelect
+                };
+            }
+
+            var chosen = new List<CardModel>();
+            var builder = new CardSelectBuilder(prompt, _scanner.Context!, _source.ClassProvider, 0, candidates);
+            int maxIter = Math.Max(1, maxSelect) + 2;
+            for (int i = 0; i < maxIter; i++)
+            {
+                var selD = new Decision();
+                builder.Build(selD, chosen, 0);
+                selD.Episode = _scanner.EnsureRunContext() ?? throw new InvalidDataException("missing_run_context");
+                selD.Seal(allowAbandon: false);
+                if (selD.Actions.Count == 0) break;
+
+                int stepNum = _nextStep();
+                byte[] selFrame = _source.Encode(selD, _scanner.Episode, stepNum, 0);
+                var (selRow, _, _, _) = QueryModel(_writer, _reader, selFrame, _getPrevAction(), stepNum);
+                _setPrevAction(selRow);
+                if ((uint)selRow >= selD.Actions.Count) break;
+
+                var selAct = selD.Actions[selRow];
+                if (selAct.Verb == Verb.SelectCard && selAct.Source.Kind == RefKind.Card && selAct.Source.Card is { } card)
+                {
+                    if (!chosen.Contains(card))
+                        chosen.Add(card);
+                    if (chosen.Count >= maxSelect)
+                        break;
+                }
+                else if (selAct.Verb == Verb.ConfirmSelection)
+                {
+                    break;
+                }
+                else if (selAct.Verb == Verb.Cancel)
+                {
+                    chosen.Clear();
+                    break;
+                }
+                else
+                {
+                    break;
+                }
+            }
+
+            if (chosen.Count < minSelect)
+            {
+                foreach (var c in candidates)
+                {
+                    if (!chosen.Contains(c))
+                    {
+                        chosen.Add(c);
+                        if (chosen.Count >= minSelect) break;
+                    }
+                }
+            }
+
+            _steps.Add(new
+            {
+                verb = (int)Verb.SelectCard,
+                gold = _player.Gold,
+                nested = "card_select",
+                source = _getSourceItem(),
+                cards = chosen.Select(c => c.Id.Entry).ToArray()
+            });
+            return Task.FromResult<IEnumerable<CardModel>>(chosen);
+        }
     }
 }

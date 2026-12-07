@@ -192,6 +192,23 @@ internal static class ShopReviewView
                 string Describe(JsonElement row)
                 {
                     if (Get(row, "verb").ToString() == "13") return "离开商店";
+                    string nested = Get(row, "nested").ToString();
+                    if (nested.Length > 0)
+                    {
+                        string srcId = Get(row, "source").ToString();
+                        string src = srcId.Length > 0 ? ItemName(srcId) + " · " : "";
+                        return nested switch
+                        {
+                            "card_reward" => $"{src}选牌：{ItemName(Get(row, "card").ToString())}{(Get(row, "upgrade").ToString() is "" or "0" ? "" : "+")}",
+                            "card_reward_skip" => $"{src}跳过选牌",
+                            "card_reward_alt" => $"{src}奖励选项：{Loc("card_reward_ui", Get(row, "alt").ToString(), Get(row, "alt").ToString())}",
+                            "potion" => $"{src}领取药水：{ItemName(Get(row, "item").ToString())}",
+                            "relic" => $"{src}领取遗物：{ItemName(Get(row, "item").ToString())}",
+                            "gold" => $"{src}领取 {Get(row, "amount")} 金币",
+                            "card_select" => $"{src}选择卡牌：{string.Join("、", Items(Get(row, "cards")).Select(c => ItemName(c.ToString())))}",
+                            _ => $"{src}{nested}"
+                        };
+                    }
                     string name = ItemName(Get(row, "item").ToString());
                     if (Get(row, "verb").ToString() == "5") return $"丢弃 {name}（槽 {Get(row, "slot").GetInt32() + 1}）";
                     if (Get(row, "cancelled").ValueKind == JsonValueKind.True) return "取消删牌";
