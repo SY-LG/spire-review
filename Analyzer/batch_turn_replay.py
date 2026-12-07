@@ -57,6 +57,8 @@ def diff_post_turn_states(player_snap: dict, model_snap: dict) -> tuple[bool, li
     if not (p_end and m_end):
         if ps.get("block") != ms.get("block"):
             reasons.append(f"block({ps.get('block')}->{ms.get('block')})")
+        if ps.get("energy") != ms.get("energy"):
+            reasons.append(f"energy({ps.get('energy')}->{ms.get('energy')})")
         if ps.get("stars") != ms.get("stars"):
             reasons.append("stars")
         if ps.get("orbCapacity") != ms.get("orbCapacity") or ps.get("orbs") != ms.get("orbs"):
@@ -534,7 +536,11 @@ def main():
                             base_map = baselines.get((fl, cb)) or {}
                             p_snap = base_map.get(str(tn))
                             m_snap = res.get("postTurnState")
-                            if p_snap and m_snap:
+                            run_status = res.get("status")
+                            if run_status not in ("completed", "turn_completed"):
+                                is_diff, reasons = False, [f"replay_{run_status or 'aborted'}"]
+                                status_str = "aborted"
+                            elif p_snap and m_snap:
                                 is_diff, reasons = diff_post_turn_states(p_snap, m_snap)
                                 status_str = "ok"
                             else:

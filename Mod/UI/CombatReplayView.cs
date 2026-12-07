@@ -1,4 +1,6 @@
+using System.Collections.Concurrent;
 using System.Diagnostics;
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using Godot;
@@ -9,6 +11,39 @@ namespace SpireReview;
 
 internal static class CombatReplayView
 {
+    private static readonly ConcurrentDictionary<string, (long Size, long Ticks, string Sha)> ModelShaCache = new(StringComparer.OrdinalIgnoreCase);
+
+    internal static string? TryGetCurrentModelSha(string character)
+    {
+        if (string.IsNullOrWhiteSpace(character)) return null;
+        try
+        {
+            var env = EnvironmentResolver.Resolve();
+            if (string.IsNullOrEmpty(env.ModelsDir) || !Directory.Exists(env.ModelsDir)) return null;
+            string? modelFile = Directory.EnumerateFiles(env.ModelsDir, $"{character}-*.pt").FirstOrDefault();
+            if (modelFile == null || !File.Exists(modelFile)) return null;
+            var fi = new FileInfo(modelFile);
+            if (ModelShaCache.TryGetValue(modelFile, out var cached) && cached.Size == fi.Length && cached.Ticks == fi.LastWriteTimeUtc.Ticks)
+                return cached.Sha;
+            using var stream = File.OpenRead(modelFile);
+            string sha = Convert.ToHexString(SHA256.HashData(stream)).ToLowerInvariant();
+            ModelShaCache[modelFile] = (fi.Length, fi.LastWriteTimeUtc.Ticks, sha);
+            return sha;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    internal static bool MatchesCurrentModel(JsonElement root, string? character)
+    {
+        if (string.IsNullOrWhiteSpace(character)) return true;
+        string? expected = TryGetCurrentModelSha(character);
+        if (string.IsNullOrEmpty(expected)) return true;
+        string actual = Get(root, "model", "sha256").ToString();
+        return !string.IsNullOrEmpty(actual) && string.Equals(actual, expected, StringComparison.OrdinalIgnoreCase);
+    }
     private static readonly Dictionary<string, Task<JsonElement>> activeRuns = new();
     private static readonly HashSet<string> warmedCharacters = new();
 
@@ -162,8 +197,11 @@ internal static class CombatReplayView
                 try
                 {
                     using var doc = JsonDocument.Parse(File.ReadAllBytes(cachePath));
-                    RenderComparison(contentHost, playerCombatSteps, doc.RootElement.Clone(), focusTurn, fromTurn);
-                    return;
+                    if (MatchesCurrentModel(doc.RootElement, character))
+                    {
+                        RenderComparison(contentHost, playerCombatSteps, doc.RootElement.Clone(), focusTurn, fromTurn);
+                        return;
+                    }
                 }
                 catch { }
             }

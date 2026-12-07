@@ -17,7 +17,9 @@ public static partial class Recorder
     {
         static void Postfix(string filePath, bool stopRecording)
         {
-            if (!ReviewConfig.Current.ArchiveCombatReplays || string.IsNullOrEmpty(currentRunId) || string.IsNullOrEmpty(currentReviewDir))
+            if (!ReviewConfig.Current.ArchiveCombatReplays || writer == null || string.IsNullOrEmpty(currentRunId) || string.IsNullOrEmpty(currentReviewDir))
+                return;
+            if (RunManager.Instance.NetService.Type != NetGameType.Singleplayer)
                 return;
             try
             {

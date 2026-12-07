@@ -328,7 +328,7 @@ internal sealed class HistoryReader(Node screen, NButton button, string journal,
         }
 
         var rawPhases = Phases(rawSteps);
-        StepFormatter.SetEquivalentShopFloors(ShopReviewView.ComputeEquivalentShopFloors(journal, id, rawSteps));
+        StepFormatter.SetEquivalentShopFloors(ShopReviewView.ComputeEquivalentShopFloors(journal, id, character, rawSteps));
         var keptIndices = new List<int>(rawSteps.Length);
         int hiddenTrivial = 0;
         for (int idx = 0; idx < rawSteps.Length; idx++)
@@ -414,7 +414,7 @@ internal sealed class HistoryReader(Node screen, NButton button, string journal,
                 void RefreshTurnDiffBtn()
                 {
                     if (!GodotObject.IsInstanceValid(turnDiffBtn)) return;
-                    var summary = TurnDiffView.TryReadSummary(journal, id);
+                    var summary = TurnDiffView.TryReadSummary(journal, id, character);
                     var live = TurnDiffView.GetLiveState(journal, id);
                     if (summary is { Completed: true } ts)
                         turnDiffBtn.Text = ReviewI18n.T($"★ 回合分歧 {ts.Diffs}/{ts.Total}", $"★ Turn Diff {ts.Diffs}/{ts.Total}");
@@ -435,7 +435,7 @@ internal sealed class HistoryReader(Node screen, NButton button, string journal,
 
                 turnDiffBtn.Pressed += () =>
                 {
-                    var summary = TurnDiffView.TryReadSummary(journal, id);
+                    var summary = TurnDiffView.TryReadSummary(journal, id, character);
                     var live = TurnDiffView.GetLiveState(journal, id);
                     if (summary is not { Completed: true } && !live.Running && live.Error == null)
                     {
@@ -549,7 +549,7 @@ internal sealed class HistoryReader(Node screen, NButton button, string journal,
             // Replace right column with Turn-level comparison & priority controls
             ClearChildren(rightCol);
 
-            var turnMap = TurnDiffView.ReadTurnMap(journal, id);
+            var turnMap = TurnDiffView.ReadTurnMap(journal, id, character);
             bool hasResult = turnMap.TryGetValue((info.Floor, info.Combat, info.Turn), out var turnRes);
             string resStatus = hasResult ? Get(turnRes, "status").ToString() : "";
 
@@ -701,7 +701,7 @@ internal sealed class HistoryReader(Node screen, NButton button, string journal,
             }
             if (currentFloorTurns.Count == 0) return;
 
-            var turnMap = TurnDiffView.ReadTurnMap(journal, id);
+            var turnMap = TurnDiffView.ReadTurnMap(journal, id, character);
             picker.Clear();
             for (int idx = 0; idx < currentFloorTurns.Count; idx++)
             {

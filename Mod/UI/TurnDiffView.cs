@@ -25,7 +25,7 @@ internal static class TurnDiffView
     internal static string CachePath(string journalPath, string runId) =>
         Path.Combine(Path.GetDirectoryName(journalPath)!, "reports", $"turns-{runId}.json");
 
-    internal static (int Diffs, int Total, bool Completed)? TryReadSummary(string journalPath, string runId)
+    internal static (int Diffs, int Total, bool Completed)? TryReadSummary(string journalPath, string runId, string? character = null)
     {
         string path = CachePath(journalPath, runId);
         if (!File.Exists(path)) return null;
@@ -33,8 +33,9 @@ internal static class TurnDiffView
         {
             using var doc = JsonDocument.Parse(File.ReadAllBytes(path));
             var r = doc.RootElement;
+            if (!CombatReplayView.MatchesCurrentModel(r, character)) return null;
             string st = Get(r, "status").ToString();
-            if (st is not ("completed" or "running")) return null;
+            if (st is not ("completed" or "running" or "partial")) return null;
             int diffs = Get(r, "turnDiffCount").ValueKind == JsonValueKind.Number ? Get(r, "turnDiffCount").GetInt32() : 0;
             int total = Get(r, "totalCombatTurns").ValueKind == JsonValueKind.Number ? Get(r, "totalCombatTurns").GetInt32() : 0;
             return (diffs, total, st == "completed");
@@ -45,13 +46,14 @@ internal static class TurnDiffView
         }
     }
 
-    internal static JsonElement? TryReadSnapshot(string journalPath, string runId)
+    internal static JsonElement? TryReadSnapshot(string journalPath, string runId, string? character = null)
     {
         string path = CachePath(journalPath, runId);
         if (!File.Exists(path)) return null;
         try
         {
             using var doc = JsonDocument.Parse(File.ReadAllBytes(path));
+            if (!CombatReplayView.MatchesCurrentModel(doc.RootElement, character)) return null;
             return doc.RootElement.Clone();
         }
         catch
@@ -60,10 +62,10 @@ internal static class TurnDiffView
         }
     }
 
-    internal static Dictionary<(int Floor, int Combat, int Turn), JsonElement> ReadTurnMap(string journalPath, string runId)
+    internal static Dictionary<(int Floor, int Combat, int Turn), JsonElement> ReadTurnMap(string journalPath, string runId, string? character = null)
     {
         var map = new Dictionary<(int, int, int), JsonElement>();
-        if (TryReadSnapshot(journalPath, runId) is not { } snap) return map;
+        if (TryReadSnapshot(journalPath, runId, character) is not { } snap) return map;
         foreach (var t in Items(Get(snap, "turns")))
         {
             if (Get(t, "floor").TryGetInt32(out int fl) &&
@@ -215,7 +217,7 @@ internal static class TurnDiffView
             theme,
             layerOrder: 106);
 
-        var existingSnap = TryReadSnapshot(journalPath, runId);
+        var existingSnap = TryReadSnapshot(journalPath, runId, character);
         bool hasCompleted = existingSnap is { } es && Get(es, "status").ToString() == "completed";
         if (hasCompleted && existingSnap is { } doneData)
         {

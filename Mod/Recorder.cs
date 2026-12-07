@@ -112,6 +112,8 @@ public static partial class Recorder
         {
             writer?.Dispose();
             writer = null;
+            currentRunId = "";
+            currentReviewDir = "";
             choices.Clear();
             ClearRoomInputs();
             if (__instance.NetService.Type != NetGameType.Singleplayer || !ReviewConfig.Current.RecordingEnabled) return;
@@ -282,6 +284,8 @@ public static partial class Recorder
             Write("segment_closed");
             writer?.Dispose();
             writer = null;
+            currentRunId = "";
+            currentReviewDir = "";
             choices.Clear();
             ClearRoomInputs();
         });

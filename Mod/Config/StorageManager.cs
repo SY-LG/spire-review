@@ -1,4 +1,5 @@
 using Godot;
+using MegaCrit.Sts2.Core.Logging;
 using MegaCrit.Sts2.Core.Saves;
 using static SpireReview.ReviewI18n;
 
@@ -80,23 +81,33 @@ internal static class StorageManager
             T($"· 早期旧版归档 (legacy)：{legacy.Files} 个 · {FormatSize(legacy.Bytes)}", $"· Legacy archive: {legacy.Files} files · {FormatSize(legacy.Bytes)}"));
     }
 
-    private static void DeleteDirectoryContents(string dir)
+    private static string? TryGetSafeSubdir(string subdir)
     {
-        if (string.IsNullOrEmpty(dir) || !Directory.Exists(dir)) return;
+        string root = GetReviewRoot();
+        if (string.IsNullOrWhiteSpace(root) || !Path.IsPathRooted(root))
+        {
+            Log.Warn($"SpireReview StorageManager: invalid review root '{root}', refusing to clear '{subdir}'.");
+            return null;
+        }
+        return Path.Combine(root, subdir);
+    }
+
+    private static void DeleteDirectoryContents(string? dir)
+    {
+        if (string.IsNullOrWhiteSpace(dir) || !Path.IsPathRooted(dir) || !Directory.Exists(dir)) return;
         foreach (string file in Directory.EnumerateFiles(dir, "*", SearchOption.AllDirectories))
             try { File.Delete(file); } catch { }
         foreach (string sub in Directory.EnumerateDirectories(dir))
             try { Directory.Delete(sub, recursive: true); } catch { }
     }
 
-    internal static void ClearCombatReplays() => DeleteDirectoryContents(Path.Combine(GetReviewRoot(), "replays"));
-    internal static void ClearShopSnapshots() => DeleteDirectoryContents(Path.Combine(GetReviewRoot(), "shops"));
-    internal static void ClearLegacyFiles() => DeleteDirectoryContents(Path.Combine(GetReviewRoot(), "legacy"));
+    internal static void ClearCombatReplays() => DeleteDirectoryContents(TryGetSafeSubdir("replays"));
+    internal static void ClearShopSnapshots() => DeleteDirectoryContents(TryGetSafeSubdir("shops"));
+    internal static void ClearLegacyFiles() => DeleteDirectoryContents(TryGetSafeSubdir("legacy"));
 
     internal static void ClearReportCache()
     {
-        string root = GetReviewRoot();
-        DeleteDirectoryContents(Path.Combine(root, "reports"));
-        DeleteDirectoryContents(Path.Combine(root, "reports-index"));
+        DeleteDirectoryContents(TryGetSafeSubdir("reports"));
+        DeleteDirectoryContents(TryGetSafeSubdir("reports-index"));
     }
 }

@@ -11,14 +11,15 @@ internal static class ShopReviewView
     private static readonly ConcurrentDictionary<string, Task<JsonElement>> ActiveShopJobs = new(StringComparer.OrdinalIgnoreCase);
     private static readonly SemaphoreSlim AutoQueueLock = new(1, 1);
 
-    private static bool TryLoadValidCache(string cachePath, out JsonElement cached)
+    private static bool TryLoadValidCache(string cachePath, string? character, out JsonElement cached)
     {
         cached = default;
         if (!File.Exists(cachePath)) return false;
         try
         {
             using var doc = JsonDocument.Parse(File.ReadAllBytes(cachePath));
-            if (Get(doc.RootElement, "shelfSchema").TryGetInt32(out int ver) && ver >= 3)
+            if (Get(doc.RootElement, "shelfSchema").TryGetInt32(out int ver) && ver >= 3 &&
+                CombatReplayView.MatchesCurrentModel(doc.RootElement, character))
             {
                 cached = doc.RootElement.Clone();
                 return true;
@@ -98,7 +99,7 @@ internal static class ShopReviewView
         return mDeck.SequenceEqual(pDeckList);
     }
 
-    internal static HashSet<(string Segment, int Floor)> ComputeEquivalentShopFloors(string journalPath, string runId, JsonElement[] rawSteps)
+    internal static HashSet<(string Segment, int Floor)> ComputeEquivalentShopFloors(string journalPath, string runId, string character, JsonElement[] rawSteps)
     {
         var result = new HashSet<(string, int)>();
         string? reviewDir = Path.GetDirectoryName(journalPath);
@@ -113,7 +114,7 @@ internal static class ShopReviewView
             if (!seen.Add((seg, floorNum))) continue;
 
             string cachePath = Path.Combine(reviewDir, "reports", $"shop-{runId}-f{floorNum}.json");
-            if (TryLoadValidCache(cachePath, out var cached) && IsFinalStateEquivalent(rawSteps, seg, floorNum, cached))
+            if (TryLoadValidCache(cachePath, character, out var cached) && IsFinalStateEquivalent(rawSteps, seg, floorNum, cached))
                 result.Add((seg, floorNum));
         }
         return result;
@@ -126,7 +127,8 @@ internal static class ShopReviewView
             await AutoQueueLock.WaitAsync();
             try
             {
-                if (TryLoadValidCache(key, out var existing))
+                if (TryLoadValidCache(key, character, out var existing) &&
+                    Get(existing, "status").ToString() == "complete")
                     return existing;
                 return CombatReplayView.ExecuteShopReplay(shopSave, character, key);
             }
@@ -157,7 +159,7 @@ internal static class ShopReviewView
             if (shopSave == null) continue;
 
             string cachePath = Path.Combine(reviewDir, "reports", $"shop-{runId}-f{floorNum}.json");
-            if (TryLoadValidCache(cachePath, out var cached) && Get(cached, "status").ToString() == "complete")
+            if (TryLoadValidCache(cachePath, character, out var cached) && Get(cached, "status").ToString() == "complete")
                 continue;
 
             _ = GetOrStartShopReplay(shopSave, character, cachePath).ContinueWith(t =>
@@ -300,7 +302,7 @@ internal static class ShopReviewView
         string shopCachePath = Path.Combine(Path.GetDirectoryName(journalPath)!, "reports", $"shop-{runId}-f{floorNum}.json");
 
         JsonElement branch = Get(first, "shopBranch");
-        if (TryLoadValidCache(shopCachePath, out var cachedBranch))
+        if (TryLoadValidCache(shopCachePath, character, out var cachedBranch))
             branch = cachedBranch;
 
         bool initialEq = allRawSteps != null && IsFinalStateEquivalent(allRawSteps, shopSegment, floorNum, branch);

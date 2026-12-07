@@ -13,10 +13,13 @@ sys.path.insert(0, str(HERE))
 from replay_daemon import daemon_info_path, find_dotnet, pid_alive  # noqa: E402
 
 
-def _send_request(port: int, payload: dict, timeout: float = 150.0) -> dict:
+def _send_request(port: int, payload: dict, token: str = "", timeout: float = 150.0) -> dict:
+    body = dict(payload)
+    if token:
+        body["token"] = token
     with socket.create_connection(("127.0.0.1", port), timeout=timeout) as sock:
         sock.settimeout(timeout)
-        sock.sendall((json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8"))
+        sock.sendall((json.dumps(body, ensure_ascii=False) + "\n").encode("utf-8"))
         buf = bytearray()
         while True:
             chunk = sock.recv(65536)
@@ -28,7 +31,7 @@ def _send_request(port: int, payload: dict, timeout: float = 150.0) -> dict:
         return json.loads(buf.decode("utf-8").strip())
 
 
-def _get_live_daemon_port(game_dir: Path) -> int | None:
+def _get_live_daemon(game_dir: Path) -> tuple[int, str] | None:
     info_path = daemon_info_path()
     if not info_path.is_file():
         return None
@@ -39,18 +42,19 @@ def _get_live_daemon_port(game_dir: Path) -> int | None:
         if Path(info.get("gameDir", "")).resolve() != game_dir.resolve():
             return None
         port = int(info["port"])
-        pong = _send_request(port, {"cmd": "ping"}, timeout=3.0)
+        token = str(info.get("token", ""))
+        pong = _send_request(port, {"cmd": "ping"}, token=token, timeout=3.0)
         if pong.get("ok"):
-            return port
+            return (port, token)
     except Exception:
         return None
     return None
 
 
-def ensure_daemon(game_dir: Path, dotnet: str, parent_pid: int, idle_timeout: float) -> int:
-    port = _get_live_daemon_port(game_dir)
-    if port is not None:
-        return port
+def ensure_daemon(game_dir: Path, dotnet: str, parent_pid: int, idle_timeout: float) -> tuple[int, str]:
+    live = _get_live_daemon(game_dir)
+    if live is not None:
+        return live
 
     cmd = [
         sys.executable,
@@ -78,9 +82,9 @@ def ensure_daemon(game_dir: Path, dotnet: str, parent_pid: int, idle_timeout: fl
 
     deadline = time.monotonic() + 20.0
     while time.monotonic() < deadline:
-        port = _get_live_daemon_port(game_dir)
-        if port is not None:
-            return port
+        live = _get_live_daemon(game_dir)
+        if live is not None:
+            return live
         time.sleep(0.25)
     raise RuntimeError("Timed out starting SpireReview warm replay daemon")
 
@@ -104,7 +108,7 @@ def main():
     parser.add_argument("--idle-timeout", type=float, default=600.0)
     args = parser.parse_args()
 
-    port = ensure_daemon(args.game, args.dotnet, args.parent_pid, args.idle_timeout)
+    port, token = ensure_daemon(args.game, args.dotnet, args.parent_pid, args.idle_timeout)
     ts = args.time_scale if args.time_scale and args.time_scale > 0 else None
 
     if args.batch_prioritize:
@@ -119,7 +123,7 @@ def main():
             "floor": fl,
             "combat": cb,
             "turn": tn,
-        }, timeout=10.0)
+        }, token=token, timeout=10.0)
         if not resp.get("ok"):
             sys.exit(resp.get("error", "Prioritize failed"))
         print(json.dumps(resp))
@@ -135,7 +139,7 @@ def main():
             "output": str(args.output.resolve()),
             "maxWorkers": max(1, min(6, int(args.workers))),
             "timeScale": ts,
-        }, timeout=15.0)
+        }, token=token, timeout=15.0)
         if not resp.get("ok"):
             sys.exit(resp.get("error", "Batch start failed"))
         last_line = ""
@@ -143,7 +147,7 @@ def main():
             st_resp = _send_request(port, {
                 "cmd": "batch_status",
                 "output": str(args.output.resolve()),
-            }, timeout=10.0)
+            }, token=token, timeout=10.0)
             st = st_resp.get("status") if st_resp.get("ok") else None
             if not st:
                 break
@@ -164,7 +168,7 @@ def main():
             "cmd": "warmup",
             "model": str(args.model.resolve()) if args.model else None,
             "timeScale": ts,
-        }, timeout=10.0)
+        }, token=token, timeout=10.0)
         if not resp.get("ok"):
             sys.exit(resp.get("error", "Warmup failed"))
         print(json.dumps(resp))
@@ -180,7 +184,7 @@ def main():
             "model": str(args.model.resolve()),
             "output": str(args.output.resolve()) if args.output else None,
             "timeScale": ts,
-        })
+        }, token=token)
         if not resp.get("ok"):
             sys.exit(resp.get("error", "Warm shop replay failed"))
         print(json.dumps(resp["result"], ensure_ascii=False))
@@ -197,7 +201,7 @@ def main():
         "fromTurn": max(0, int(args.from_turn)),
         "maxTurns": max(0, int(args.max_turns)),
         "timeScale": ts,
-    })
+    }, token=token)
     if not resp.get("ok"):
         sys.exit(resp.get("error", "Warm combat replay failed"))
 

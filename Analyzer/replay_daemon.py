@@ -8,6 +8,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import secrets
 import shutil
 import socket
 import socketserver
@@ -22,6 +23,7 @@ WORKSPACE = REPO.parent
 VENDOR = REPO / "vendor" / "spire-advisor"
 PROBE_DIR = REPO / "Tools" / "ReplayProbe"
 PROBE_NAME = "SpireReviewReplayProbe"
+COMPARE_VERSION = 2
 
 sys.path.insert(0, str(VENDOR / "server"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -458,17 +460,22 @@ class BatchTurnJob:
         ordered = [self.turn_results[k] for k in sorted(self.turn_results.keys())]
         diff_cnt = sum(1 for r in ordered if r.get("isDiff") and r.get("status", "ok") == "ok")
         eq_cnt = sum(1 for r in ordered if not r.get("isDiff") and r.get("status", "ok") == "ok")
+        failed_cnt = sum(1 for r in ordered if r.get("status") in ("error", "aborted", "baseline_failed"))
+        missing_cnt = sum(1 for r in ordered if r.get("status") == "missing_replay")
         payload = {
             "runId": self.run_id,
             "status": final_status,
+            "compareVersion": COMPARE_VERSION,
             "workers": self.max_workers,
             "timeScale": self.time_scale,
             "elapsedSeconds": round(time.monotonic() - self.t_start, 2),
             "model": {"file": self.model_path.name, "sha256": self.model_sha},
             "totalCombatTurns": self.total_combat_turns,
-            "checkedTurns": len(ordered),
+            "checkedTurns": sum(1 for r in ordered if r.get("status", "ok") == "ok"),
             "turnDiffCount": diff_cnt,
             "equivalentTurnsSaved": eq_cnt,
+            "failedTurns": failed_cnt,
+            "missingReplays": missing_cnt,
             "turns": ordered,
         }
         self.output_path.parent.mkdir(parents=True, exist_ok=True)
@@ -517,6 +524,8 @@ class BatchTurnJob:
                         and s.get("equivalentChoice") != "identical_card"):
                     diff_turns_by_combat.setdefault((fl, cb), set()).add(tn)
 
+            engine, self.model_sha, reset_flags = self.daemon.get_engine(self.model_path)
+
             self.total_combat_turns = sum(len(v) for v in combat_turns.values())
             work_combats = []
             for (fl, cb), dturns in sorted(diff_turns_by_combat.items()):
@@ -524,11 +533,22 @@ class BatchTurnJob:
                 if mcr.is_file():
                     work_combats.append((fl, cb, mcr, sorted(dturns)))
                     self.mcr_by_combat[(fl, cb)] = mcr
+                else:
+                    for tn in sorted(dturns):
+                        self.turn_results[(fl, cb, tn)] = {
+                            "floor": fl, "combat": cb, "turn": tn,
+                            "status": "missing_replay", "isDiff": False,
+                            "reasons": ["missing_replay"],
+                            "playerHpAfter": None, "modelHpAfter": None, "modelActions": [],
+                        }
 
             if self.output_path.is_file():
                 try:
                     prev_doc = json.loads(self.output_path.read_text(encoding="utf-8-sig"))
-                    if prev_doc.get("runId") == self.run_id:
+                    prev_sha = (prev_doc.get("model") or {}).get("sha256")
+                    if (prev_doc.get("runId") == self.run_id
+                            and prev_sha == self.model_sha
+                            and int(prev_doc.get("compareVersion") or 0) == COMPARE_VERSION):
                         for item in prev_doc.get("turns") or []:
                             if item.get("status", "ok") == "ok" and "missing_baseline" not in (item.get("reasons") or []):
                                 self.turn_results[(int(item["floor"]), int(item["combat"]), int(item["turn"]))] = item
@@ -545,13 +565,13 @@ class BatchTurnJob:
                 self.needed_combats = {(fl, cb) for fl, cb, _ in self.pending_turns}
                 self.total_tasks = max(1, len(self.needed_combats) + len(self.pending_turns))
 
-            engine, self.model_sha, reset_flags = self.daemon.get_engine(self.model_path)
-
             if not self.pending_turns:
                 with self.cv:
-                    self._write_snapshot("completed")
+                    has_gaps = any(r.get("status") not in (None, "ok") for r in self.turn_results.values())
+                    final_st = "partial" if has_gaps else "completed"
+                    self._write_snapshot(final_st)
                     self.running = False
-                    self.stage = "completed"
+                    self.stage = final_st
                 return
 
             with self.cv:
@@ -618,7 +638,10 @@ class BatchTurnJob:
                                 base_map = self.baselines.get((fl, cb)) or {}
                                 p_snap = base_map.get(str(tn))
                                 m_snap = res.get("postTurnState")
-                                if p_snap and m_snap:
+                                run_status = res.get("status")
+                                if run_status not in ("completed", "turn_completed"):
+                                    is_diff, reasons, st_str = False, [f"replay_{run_status or 'aborted'}"], "aborted"
+                                elif p_snap and m_snap:
                                     is_diff, reasons = diff_post_turn_states(p_snap, m_snap)
                                     st_str = "ok"
                                 else:
@@ -641,11 +664,18 @@ class BatchTurnJob:
                                     self._record_completion(self._turn_weight(tn))
                                     self.last_floor, self.last_turn, self.stage = fl, tn, "turn"
                                     self._write_snapshot("running")
-                            except Exception:
+                            except Exception as exc:
                                 with self.cv:
+                                    self.turn_results[(fl, cb, tn)] = {
+                                        "floor": fl, "combat": cb, "turn": tn,
+                                        "status": "error", "isDiff": False,
+                                        "reasons": [f"error:{type(exc).__name__}"],
+                                        "playerHpAfter": None, "modelHpAfter": None, "modelActions": [],
+                                    }
                                     self.done_tasks += 1
                                     self._record_completion(self._turn_weight(tn))
                                     self.last_floor, self.last_turn, self.stage = fl, tn, "turn"
+                                    self._write_snapshot("running")
                     finally:
                         with self.cv:
                             self.active_subworkers -= 1
@@ -657,9 +687,11 @@ class BatchTurnJob:
                     f.result()
 
             with self.cv:
-                self._write_snapshot("completed")
+                has_gaps = any(r.get("status") not in (None, "ok") for r in self.turn_results.values())
+                final_st = "partial" if has_gaps else "completed"
+                self._write_snapshot(final_st)
                 self.running = False
-                self.stage = "completed"
+                self.stage = final_st
         except Exception as exc:
             with self.cv:
                 self.error = str(exc)
@@ -737,9 +769,12 @@ class WarmReplayDaemon:
                     with self.pool_cv:
                         self.all_slots.append(sl)
                         self.free_slots.append(sl)
+                        self.last_spawn_error = None
                         self.pool_cv.notify_all()
-                except Exception:
-                    pass
+                except Exception as exc:
+                    with self.pool_cv:
+                        self.last_spawn_error = str(exc)
+                        self.pool_cv.notify_all()
 
     def shrink_pool_to(self, keep_count: int = 1):
         to_close: list[WorkerSlot] = []
@@ -763,7 +798,11 @@ class WarmReplayDaemon:
         if empty:
             self.scale_pool(1, time_scale)
 
+        deadline = time.monotonic() + 120.0
         with self.pool_cv:
+            if len(self.all_slots) == 0:
+                err = getattr(self, "last_spawn_error", None) or "no workers could be started"
+                raise RuntimeError(f"Replay worker pool unavailable: {err}")
             if high_priority:
                 self.high_priority_waiters += 1
             try:
@@ -771,6 +810,11 @@ class WarmReplayDaemon:
                     if self.free_slots and (high_priority or self.high_priority_waiters == 0):
                         sl = self.free_slots.pop(0)
                         break
+                    if len(self.all_slots) == 0:
+                        err = getattr(self, "last_spawn_error", None) or "all workers exited"
+                        raise RuntimeError(f"Replay worker pool empty: {err}")
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError("Timed out waiting for an available replay worker")
                     self.pool_cv.wait(timeout=0.5)
             finally:
                 if high_priority:
@@ -897,6 +941,7 @@ class WarmReplayDaemon:
 
 def serve(args):
     daemon = WarmReplayDaemon(args.game, args.dotnet, args.parent_pid, args.idle_timeout)
+    session_token = secrets.token_hex(24)
 
     class ClientHandler(socketserver.StreamRequestHandler):
         def handle(self):
@@ -905,6 +950,8 @@ def serve(args):
                 return
             try:
                 req = json.loads(raw.decode("utf-8"))
+                if not secrets.compare_digest(str(req.get("token", "")), session_token):
+                    raise PermissionError("Unauthorized replay daemon request")
                 cmd = req.get("cmd", "run")
                 ts = req.get("timeScale")
                 if cmd == "ping":
@@ -969,6 +1016,7 @@ def serve(args):
     info_path.write_text(json.dumps({
         "pid": os.getpid(),
         "port": port,
+        "token": session_token,
         "parentPid": args.parent_pid,
         "gameDir": str(args.game.resolve()),
     }), encoding="utf-8")
