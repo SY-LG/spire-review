@@ -96,8 +96,16 @@ internal sealed class HistoryReader(Node screen, NButton button, string journal,
     private bool showTrivialSteps;
     private int diffScope; // 0 = all, 1 = combat, 2 = macro
 
-    // Accessed on the Godot main thread. Reopening the history screen can reuse an active job.
-    private static readonly Dictionary<string, Task<JsonElement>> active = new();
+    private sealed class ActiveLoadJob
+    {
+        public Task<(string Path, JsonElement Report)> Task { get; set; } = null!;
+        public double Percent { get; set; }
+        public string Message { get; set; } = "";
+        public List<Action<double, string>> Listeners { get; } = new();
+    }
+
+    // Accessed on the Godot main thread. Reopening the history screen reuses an active job AND its live progress.
+    private static readonly Dictionary<string, ActiveLoadJob> active = new();
 
     internal async void Open()
     {
@@ -126,19 +134,39 @@ internal sealed class HistoryReader(Node screen, NButton button, string journal,
 
         if (!File.Exists(journal))
         {
-            ShowStatus("本局没有找到逐步记录。", ReviewTheme.Muted);
+            ShowStatus(ReviewI18n.T("本局没有找到逐步记录。", "No step journal found for this run."), ReviewTheme.Muted);
             return;
         }
 
         ShowStatus(ReviewI18n.T("正在查找或生成本局的模型复盘报告...", "Finding or generating post-game review report..."), ReviewTheme.Gold, withProgress: true);
-        if (loading) return;
+        if (loading)
+        {
+            if (active.TryGetValue(journal, out var curJob) && !string.IsNullOrEmpty(curJob.Message))
+                UpdateProgressUI(curJob.Percent, curJob.Message);
+            return;
+        }
         loading = true;
 
         if (!active.TryGetValue(journal, out var job))
-            active[journal] = job = Task.Run(ResolveReport);
+        {
+            job = new ActiveLoadJob
+            {
+                Percent = 0,
+                Message = ReviewI18n.T("正在查找或生成本局的模型复盘报告...", "Finding or generating post-game review report...")
+            };
+            job.Task = Task.Run(() => ResolveReport(job));
+            active[journal] = job;
+        }
+
+        Action<double, string> onProgress = (pct, msg) => UpdateProgressUI(pct, msg);
+        job.Listeners.Add(onProgress);
+        if (!string.IsNullOrEmpty(job.Message))
+            UpdateProgressUI(job.Percent, job.Message);
+
         try
         {
-            var report = await job;
+            var (repPath, report) = await job.Task;
+            cachedReportPath = repPath;
             cachedReport = report;
             if (!GodotObject.IsInstanceValid(button) || !button.IsInsideTree()) return;
             if (overlay != null && GodotObject.IsInstanceValid(overlay))
@@ -154,6 +182,7 @@ internal sealed class HistoryReader(Node screen, NButton button, string journal,
         }
         finally
         {
+            job.Listeners.Remove(onProgress);
             loading = false;
             if (active.TryGetValue(journal, out var pending) && ReferenceEquals(pending, job))
                 active.Remove(journal);
@@ -197,7 +226,7 @@ internal sealed class HistoryReader(Node screen, NButton button, string journal,
             statusBar.Value = Math.Clamp(percent, 0, 100);
     }
 
-    private async Task<JsonElement> ResolveReport()
+    private async Task<(string Path, JsonElement Report)> ResolveReport(ActiveLoadJob job)
     {
         var env = EnvironmentResolver.Resolve();
         if (string.IsNullOrEmpty(env.PythonPath))
@@ -238,7 +267,15 @@ internal sealed class HistoryReader(Node screen, NButton button, string journal,
                         ? ReviewI18n.T("正在加载角色模型权重...", "Loading character model checkpoint...")
                         : ReviewI18n.T($"正在离线分析本局决策 · {pct:F0}%（{done}/{total} 步 · 第 {fl} 层）",
                                        $"Analyzing run decisions · {pct:F0}% ({done}/{total} steps · Floor {fl})");
-                    Callable.From(() => UpdateProgressUI(pct, msg)).CallDeferred();
+                    job.Percent = pct;
+                    job.Message = msg;
+                    Callable.From(() =>
+                    {
+                        foreach (var cb in job.Listeners.ToArray())
+                        {
+                            try { cb(pct, msg); } catch { }
+                        }
+                    }).CallDeferred();
                 }
             }
             else if (!string.IsNullOrWhiteSpace(line))
@@ -249,8 +286,8 @@ internal sealed class HistoryReader(Node screen, NButton button, string journal,
         await process.WaitForExitAsync();
         if (process.ExitCode != 0)
             throw new InvalidDataException(errLines.TakeLast(3).Aggregate("", (s, l) => s + l + " "));
-        cachedReportPath = (await outputTask).Trim();
-        return ReadReport(cachedReportPath, id, character);
+        string repPath = (await outputTask).Trim();
+        return (repPath, ReadReport(repPath, id, character));
     }
 
     internal static JsonElement ReadReport(string file, string id, string character)

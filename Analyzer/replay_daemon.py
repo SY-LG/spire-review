@@ -764,6 +764,9 @@ class WarmReplayDaemon:
         sl = self._acquire_slot(high_priority=high_priority, time_scale=ts)
         try:
             res = sl.execute(job_payload, engine, self.infer_lock, reset_flags)
+            if job_payload.get("type") == "run_shop" and res.get("status") != "complete":
+                # Recycle worker cleanly if an interactive shop popup task (e.g. Orrery/Cauldron) remained pending
+                sl.alive = False
             self.last_activity = time.monotonic()
             return res
         finally:

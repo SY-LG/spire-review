@@ -435,20 +435,57 @@ internal static class StepFormatter
         return false;
     }
 
+    internal static bool IsRedundantCardRewardPreview(JsonElement[] steps, int index)
+    {
+        var s = steps[index];
+        if (Get(s, "kind").ToString() != "Reward" || Get(s, "status").ToString() != "analyzed" ||
+            Get(s, "agreesWithFirst").ValueKind != JsonValueKind.False)
+            return false;
+        var actual = Get(s, "actual");
+        var actualRows = Items(Get(actual, "rows"));
+        if (Get(actual, "status").ToString() != "confirmed" || actualRows.Length != 1) return false;
+        var rows = Items(Get(s, "rows"));
+        if (!actualRows[0].TryGetInt32(out int aIdx) || (uint)aIdx >= rows.Length) return false;
+        var aRow = rows[aIdx];
+        if (Get(aRow, "verb").ToString() is not ("11" or "12")) return false;
+        if (Get(aRow, "label").ToString() is not ("CardReward" or "SpecialCardReward")) return false;
+
+        // If the immediately following CardReward step on the same floor/segment was Skipped,
+        // opening the reward pack was a pure no-op preview (e.g., double-checking a skipped reward or browsing Orrery packs).
+        if (index + 1 >= steps.Length) return false;
+        var next = steps[index + 1];
+        if (Get(next, "segment").ToString() != Get(s, "segment").ToString() ||
+            Get(next, "floor").ToString() != Get(s, "floor").ToString() ||
+            Get(next, "kind").ToString() != "CardReward")
+            return false;
+        var nextActual = Get(next, "actual");
+        var nextRows = Items(Get(next, "rows"));
+        var nextChosen = Items(Get(nextActual, "rows"));
+        if (Get(nextActual, "status").ToString() != "confirmed" || nextChosen.Length != 1 ||
+            !nextChosen[0].TryGetInt32(out int ni) || (uint)ni >= nextRows.Length)
+            return false;
+        string nextLabel = Get(nextRows[ni], "label").ToString();
+        return nextLabel is "Skip" or "SKIP";
+    }
+
     internal static bool IsDisagreement(JsonElement s) =>
         Get(s, "status").ToString() == "analyzed" &&
         Get(s, "agreesWithFirst").ValueKind == JsonValueKind.False &&
         !IsIdenticalCardChoice(s);
 
     internal static bool IsDisagreement(JsonElement[] steps, int index) =>
-        IsDisagreement(steps[index]) && !IsRewardOrderEquivalent(steps, index);
+        IsDisagreement(steps[index]) &&
+        !IsRewardOrderEquivalent(steps, index) &&
+        !IsRedundantCardRewardPreview(steps, index);
 
     internal static bool IsAgreement(JsonElement s) =>
         Get(s, "status").ToString() == "analyzed" &&
         (Get(s, "agreesWithFirst").ValueKind == JsonValueKind.True || IsIdenticalCardChoice(s));
 
     internal static bool IsAgreement(JsonElement[] steps, int index) =>
-        IsAgreement(steps[index]) || IsRewardOrderEquivalent(steps, index);
+        IsAgreement(steps[index]) ||
+        IsRewardOrderEquivalent(steps, index) ||
+        IsRedundantCardRewardPreview(steps, index);
 
     internal static bool IsCombatStep(JsonElement s, string phase) =>
         Get(s, "kind").ToString() == "Combat" || phase == T("战斗过程", "Combat");

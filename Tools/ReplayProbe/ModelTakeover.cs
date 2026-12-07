@@ -935,8 +935,10 @@ internal static class ModelTakeover
                     var prompt = new SelectionPrompt
                     {
                         Entry = CardSelectEntry.DeckForRemoval,
+                        InnerEntry = CardSelectEntry.DeckGeneric,
                         Kind = CardSelectKind.DeckRemoval,
                         Player = player,
+                        Filter = c => c.IsRemovable,
                         HasPrefs = true,
                         Prefs = new CardSelectorPrefs(CardSelectorPrefs.RemoveSelectionPrompt, 1) { Cancelable = true },
                         CanSkip = true,
@@ -985,7 +987,17 @@ internal static class ModelTakeover
                     await tree.ToSignal(tree, SceneTree.SignalName.ProcessFrame);
                     continue;
                 }
-                bool ok = await entry.OnTryPurchaseUnsynchronized(inventory);
+                var purchaseTask = entry.OnTryPurchaseUnsynchronized(inventory);
+                ulong pWaitStart = Time.GetTicksMsec();
+                while (!purchaseTask.IsCompleted && Time.GetTicksMsec() - pWaitStart < 4000)
+                    await tree.ToSignal(tree, SceneTree.SignalName.ProcessFrame);
+                if (!purchaseTask.IsCompleted)
+                {
+                    steps.Add(new { verb = (int)Verb.ChooseOption, gold = goldBefore, item = itemId, price });
+                    stopReason = $"购买 {itemId} 触发了交互式奖励/选牌弹窗，独立推演止步于此";
+                    break;
+                }
+                bool ok = await purchaseTask;
                 if (!ok)
                 {
                     stopReason = $"购买 {itemId} 未成功";
