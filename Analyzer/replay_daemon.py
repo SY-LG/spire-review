@@ -239,7 +239,7 @@ class WorkerSlot:
             creationflags=_NO_WINDOW, startupinfo=_hidden_startupinfo(),
         )
         conn, _ = self.listen_sock.accept()
-        conn.settimeout(180.0)
+        conn.settimeout(45.0)
         self.sock = conn
         self.rfile = conn.makefile("r", encoding="utf-8")
         self.wfile = conn.makefile("w", encoding="utf-8")
@@ -249,7 +249,7 @@ class WorkerSlot:
             raise RuntimeError(f"Worker slot {slot_id} failed to signal ready")
         self.alive = True
 
-    def execute(self, job_payload: dict, engine, infer_lock: threading.Lock, reset_flags: int) -> dict:
+    def execute(self, job_payload: dict, engine, infer_lock: threading.Lock, reset_flags: int, on_heartbeat=None) -> dict:
         out_tmp = Path(self.tmp.name) / f"out_{int(time.time() * 1000)}_{self.slot_id}.json"
         with infer_lock:
             engine.reset_game(self.game_key)
@@ -263,7 +263,13 @@ class WorkerSlot:
                     raise RuntimeError(f"Worker slot {self.slot_id} disconnected during job")
                 msg = json.loads(line)
                 mtype = msg.get("type")
+                if mtype == "heartbeat":
+                    if on_heartbeat:
+                        on_heartbeat(msg)
+                    continue
                 if mtype == "infer":
+                    if on_heartbeat:
+                        on_heartbeat({"stage": "infer", "step": msg.get("step", 0)})
                     try:
                         frame_bytes = base64.b64decode(msg["frame"])
                         prev_action = msg.get("prevAction")
@@ -799,14 +805,16 @@ class WarmReplayDaemon:
         for sl in to_close:
             sl.close()
 
-    def _acquire_slot(self, high_priority: bool, time_scale: float) -> WorkerSlot:
+    def _acquire_slot(self, high_priority: bool, time_scale: float, on_queue_tick=None) -> WorkerSlot:
         # Ensure at least 1 slot exists
         with self.pool_lock:
             empty = len(self.all_slots) == 0
         if empty:
+            if on_queue_tick:
+                on_queue_tick()
             self.scale_pool(1, time_scale)
 
-        deadline = time.monotonic() + 120.0
+        last_tick = 0.0
         with self.pool_cv:
             if len(self.all_slots) == 0:
                 err = getattr(self, "last_spawn_error", None) or "no workers could be started"
@@ -821,8 +829,10 @@ class WarmReplayDaemon:
                     if len(self.all_slots) == 0:
                         err = getattr(self, "last_spawn_error", None) or "all workers exited"
                         raise RuntimeError(f"Replay worker pool empty: {err}")
-                    if time.monotonic() >= deadline:
-                        raise TimeoutError("Timed out waiting for an available replay worker")
+                    now = time.monotonic()
+                    if on_queue_tick and now - last_tick >= 2.0:
+                        last_tick = now
+                        on_queue_tick()
                     self.pool_cv.wait(timeout=0.5)
             finally:
                 if high_priority:
@@ -859,12 +869,13 @@ class WarmReplayDaemon:
             self.pool_cv.notify_all()
 
     def execute_in_pool(self, job_payload: dict, engine, reset_flags: int,
-                        high_priority: bool = True, time_scale: float | None = None) -> dict:
+                        high_priority: bool = True, time_scale: float | None = None,
+                        on_queue_tick=None, on_heartbeat=None) -> dict:
         self.last_activity = time.monotonic()
         ts = float(time_scale) if time_scale and time_scale > 0 else self.default_time_scale
-        sl = self._acquire_slot(high_priority=high_priority, time_scale=ts)
+        sl = self._acquire_slot(high_priority=high_priority, time_scale=ts, on_queue_tick=on_queue_tick)
         try:
-            res = sl.execute(job_payload, engine, self.infer_lock, reset_flags)
+            res = sl.execute(job_payload, engine, self.infer_lock, reset_flags, on_heartbeat=on_heartbeat)
             if job_payload.get("type") == "run_shop" and res.get("status") != "complete":
                 # Recycle worker cleanly if an interactive shop popup task (e.g. Orrery/Cauldron) remained pending
                 sl.alive = False
@@ -882,10 +893,14 @@ class WarmReplayDaemon:
         self.scale_pool(1, self.default_time_scale)
 
     def _run_interactive_job(self, job_payload: dict, model_path: Path,
-                             output_path: Path | None = None, time_scale: float | None = None) -> dict:
+                             output_path: Path | None = None, time_scale: float | None = None,
+                             on_queue_tick=None, on_heartbeat=None) -> dict:
         t0 = time.monotonic()
         engine, model_sha, reset_flags = self.get_engine(model_path)
-        result = self.execute_in_pool(job_payload, engine, reset_flags, high_priority=True, time_scale=time_scale)
+        result = self.execute_in_pool(
+            job_payload, engine, reset_flags, high_priority=True, time_scale=time_scale,
+            on_queue_tick=on_queue_tick, on_heartbeat=on_heartbeat,
+        )
         result["model"] = {"file": model_path.name, "sha256": model_sha, "resetFlags": reset_flags}
         result["elapsedSeconds"] = round(time.monotonic() - t0, 2)
         if output_path:
@@ -894,20 +909,24 @@ class WarmReplayDaemon:
         return result
 
     def run_job(self, mcr_path: Path, model_path: Path, output_path: Path | None = None,
-                from_turn: int = 1, max_turns: int = 0, time_scale: float | None = None):
+                from_turn: int = 1, max_turns: int = 0, time_scale: float | None = None,
+                on_queue_tick=None, on_heartbeat=None):
         res = self._run_interactive_job(
             {"type": "run", "mcr": mcr_path.resolve().as_posix(),
              "fromTurn": max(0, int(from_turn)), "maxTurns": max(0, int(max_turns))},
             model_path, output_path, time_scale=time_scale,
+            on_queue_tick=on_queue_tick, on_heartbeat=on_heartbeat,
         )
         res["mcr"] = mcr_path.name
         return res
 
     def run_shop_job(self, save_path: Path, model_path: Path,
-                     output_path: Path | None = None, time_scale: float | None = None):
+                     output_path: Path | None = None, time_scale: float | None = None,
+                     on_queue_tick=None, on_heartbeat=None):
         return self._run_interactive_job(
             {"type": "run_shop", "save": str(save_path.resolve())},
             model_path, output_path, time_scale=time_scale,
+            on_queue_tick=on_queue_tick, on_heartbeat=on_heartbeat,
         )
 
     def start_batch(self, report_path: Path, model_path: Path, output_path: Path,
@@ -972,11 +991,24 @@ def serve(args):
                     resp = {"ok": True}
                     threading.Thread(target=server.shutdown, daemon=True).start()
                 elif cmd == "run_shop":
+                    last_emit = [0.0]
+                    def _emit_shop(ev: dict):
+                        now = time.monotonic()
+                        if now - last_emit[0] < 1.5:
+                            return
+                        last_emit[0] = now
+                        try:
+                            self.wfile.write((json.dumps(ev, ensure_ascii=False) + "\n").encode("utf-8"))
+                            self.wfile.flush()
+                        except Exception:
+                            pass
                     res = daemon.run_shop_job(
                         Path(req["save"]),
                         Path(req["model"]),
                         Path(req["output"]) if req.get("output") else None,
                         time_scale=ts,
+                        on_queue_tick=lambda: _emit_shop({"event": "queued"}),
+                        on_heartbeat=lambda m: _emit_shop({"event": "running", "stage": m.get("stage", "")}),
                     )
                     resp = {"ok": True, "result": res}
                 elif cmd == "batch_start":
@@ -1000,6 +1032,17 @@ def serve(args):
                     st = daemon.get_batch_status(Path(req["output"]))
                     resp = {"ok": True, "status": st}
                 else:
+                    last_emit = [0.0]
+                    def _emit_run(ev: dict):
+                        now = time.monotonic()
+                        if now - last_emit[0] < 1.5:
+                            return
+                        last_emit[0] = now
+                        try:
+                            self.wfile.write((json.dumps(ev, ensure_ascii=False) + "\n").encode("utf-8"))
+                            self.wfile.flush()
+                        except Exception:
+                            pass
                     res = daemon.run_job(
                         Path(req["mcr"]),
                         Path(req["model"]),
@@ -1007,6 +1050,8 @@ def serve(args):
                         from_turn=int(req.get("fromTurn", 1)),
                         max_turns=int(req.get("maxTurns", 0)),
                         time_scale=ts,
+                        on_queue_tick=lambda: _emit_run({"event": "queued"}),
+                        on_heartbeat=lambda m: _emit_run({"event": "running", "stage": m.get("stage", ""), "turn": m.get("turn", 0)}),
                     )
                     resp = {"ok": True, "result": res}
             except Exception as exc:

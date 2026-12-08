@@ -449,6 +449,20 @@ internal static class ModelTakeover
         int maxHp = player.Creature.MaxHp;
         var startPotions = player.PotionSlots.Where(p => p != null).Select(p => p!.Id.Entry).ToList();
 
+        ulong lastHeartbeatMs = Time.GetTicksMsec();
+        void MaybeHeartbeat(string stage, int turn)
+        {
+            ulong now = Time.GetTicksMsec();
+            if (now - lastHeartbeatMs < 2000) return;
+            lastHeartbeatMs = now;
+            try
+            {
+                writer.WriteLine(JsonSerializer.Serialize(new { type = "heartbeat", stage, turn }));
+                writer.Flush();
+            }
+            catch { }
+        }
+
         // Pure player baseline recording mode (fromTurn == 0): replay full .mcr and snapshot post-turn state at each turn boundary
         if (baselineOnly)
         {
@@ -468,6 +482,7 @@ internal static class ModelTakeover
                             while (player.PlayerCombatState?.TurnNumber != expectedTurn ||
                                    run.ActionQueueSynchronizer.CombatState != ActionSynchronizerCombatState.PlayPhase)
                             {
+                                MaybeHeartbeat("baseline", expectedTurn);
                                 if (combatEnded || !CombatManager.Instance.IsInProgress || Time.GetTicksMsec() - turnStart > 30000)
                                     break;
                                 await tree.ToSignal(tree, SceneTree.SignalName.ProcessFrame);
@@ -509,7 +524,10 @@ internal static class ModelTakeover
             }
             ulong baseEndWait = Time.GetTicksMsec();
             while (!combatEnded && CombatManager.Instance.IsInProgress && Time.GetTicksMsec() - baseEndWait < 15000)
+            {
+                MaybeHeartbeat("baseline_end", expectedTurn);
                 await tree.ToSignal(tree, SceneTree.SignalName.ProcessFrame);
+            }
 
             int endTurnKey = Math.Max(lastStartedTurn, expectedTurn - 1);
             if (!baselinePostTurns.ContainsKey(endTurnKey))
@@ -566,6 +584,7 @@ internal static class ModelTakeover
                                         run.ActionExecutor.CurrentlyRunningAction != null ||
                                         !run.ActionQueueSet.IsEmpty))
                                 {
+                                    MaybeHeartbeat("prefix_handoff", fromTurn);
                                     if (Time.GetTicksMsec() - handoffStart > 30000)
                                         throw new TimeoutException($"Timed out reaching takeover turn {fromTurn}");
                                     await tree.ToSignal(tree, SceneTree.SignalName.ProcessFrame);
@@ -576,6 +595,7 @@ internal static class ModelTakeover
                             while (player.PlayerCombatState?.TurnNumber != expectedTurn ||
                                    run.ActionQueueSynchronizer.CombatState != ActionSynchronizerCombatState.PlayPhase)
                             {
+                                MaybeHeartbeat("prefix", expectedTurn);
                                 if (!CombatManager.Instance.IsInProgress || Time.GetTicksMsec() - turnStart > 30000)
                                     throw new InvalidOperationException($"Prefix replay did not reach turn {expectedTurn}");
                                 await tree.ToSignal(tree, SceneTree.SignalName.ProcessFrame);
@@ -814,6 +834,7 @@ internal static class ModelTakeover
                        player.PlayerCombatState?.TurnNumber == currentTurn &&
                        Time.GetTicksMsec() - turnWait < 30000)
                 {
+                    MaybeHeartbeat("enemy_turn", currentTurn);
                     if (await TryHandlePendingChoice())
                         continue;
                     if (!sentReady &&

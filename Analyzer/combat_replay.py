@@ -13,22 +13,26 @@ sys.path.insert(0, str(HERE))
 from replay_daemon import daemon_info_path, find_dotnet, pid_alive  # noqa: E402
 
 
-def _send_request(port: int, payload: dict, token: str = "", timeout: float = 300.0) -> dict:
+def _send_request(port: int, payload: dict, token: str = "", timeout: float = 45.0) -> dict:
     body = dict(payload)
     if token:
         body["token"] = token
     with socket.create_connection(("127.0.0.1", port), timeout=timeout) as sock:
         sock.settimeout(timeout)
         sock.sendall((json.dumps(body, ensure_ascii=False) + "\n").encode("utf-8"))
-        buf = bytearray()
-        while True:
-            chunk = sock.recv(65536)
-            if not chunk:
-                break
-            buf.extend(chunk)
-            if b"\n" in chunk:
-                break
-        return json.loads(buf.decode("utf-8").strip())
+        rfile = sock.makefile("r", encoding="utf-8")
+        try:
+            while True:
+                line = rfile.readline()
+                if not line:
+                    raise ConnectionError("Replay daemon closed connection unexpectedly")
+                msg = json.loads(line)
+                # Keepalive events ("queued" while waiting for a worker slot, "running" during active replay)
+                # reset the liveness timer without consuming execution timeout budget.
+                if "ok" in msg:
+                    return msg
+        finally:
+            rfile.close()
 
 
 def _get_live_daemon(game_dir: Path) -> tuple[int, str] | None:
