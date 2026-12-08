@@ -670,6 +670,10 @@ internal static class StepFormatter
             }
         }
 
+        // Routine OpenChest in Treasure room (only kept if there is a disagreement, e.g. skipping chest)
+        if (kind == "Treasure" && chosenVerb == "14")
+            return true;
+
         // Routine Proceed at the end of Event / Treasure / Rest when only Proceed and DiscardPotion exist
         if (kind is "Event" or "Treasure" or "Rest" && chosenVerb == "13")
         {

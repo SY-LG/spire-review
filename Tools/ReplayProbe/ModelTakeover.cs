@@ -435,20 +435,6 @@ internal static class ModelTakeover
         var run = RunManager.Instance;
         var player = run.DebugOnlyGetState()!.Players.Single();
 
-        // Wait until first play phase starts so initial hand/hp are ready
-        ulong waitStart = Time.GetTicksMsec();
-        while (!combatEnded && CombatManager.Instance.IsInProgress &&
-               run.ActionQueueSynchronizer.CombatState != ActionSynchronizerCombatState.PlayPhase)
-        {
-            if (Time.GetTicksMsec() - waitStart > 30000)
-                throw new TimeoutException("Timed out waiting for initial PlayPhase");
-            await tree.ToSignal(tree, SceneTree.SignalName.ProcessFrame);
-        }
-
-        int startHp = player.Creature.CurrentHp;
-        int maxHp = player.Creature.MaxHp;
-        var startPotions = player.PotionSlots.Where(p => p != null).Select(p => p!.Id.Entry).ToList();
-
         ulong lastHeartbeatMs = Time.GetTicksMsec();
         void MaybeHeartbeat(string stage, int turn)
         {
@@ -462,6 +448,21 @@ internal static class ModelTakeover
             }
             catch { }
         }
+
+        // Wait until first play phase starts so initial hand/hp are ready
+        ulong waitStart = Time.GetTicksMsec();
+        while (!combatEnded && CombatManager.Instance.IsInProgress &&
+               run.ActionQueueSynchronizer.CombatState != ActionSynchronizerCombatState.PlayPhase)
+        {
+            MaybeHeartbeat("init", 1);
+            if (Time.GetTicksMsec() - waitStart > 45000)
+                throw new TimeoutException("Timed out waiting for initial PlayPhase");
+            await tree.ToSignal(tree, SceneTree.SignalName.ProcessFrame);
+        }
+
+        int startHp = player.Creature.CurrentHp;
+        int maxHp = player.Creature.MaxHp;
+        var startPotions = player.PotionSlots.Where(p => p != null).Select(p => p!.Id.Entry).ToList();
 
         // Pure player baseline recording mode (fromTurn == 0): replay full .mcr and snapshot post-turn state at each turn boundary
         if (baselineOnly)
@@ -633,7 +634,7 @@ internal static class ModelTakeover
         int safetyMaxSteps = 250;
         int turnsCompleted = 0;
         bool stoppedByTurnLimit = false;
-        ulong overallStart = Time.GetTicksMsec();
+        ulong lastProgressMs = Time.GetTicksMsec();
         int consecutiveIdleFrames = 0;
 
         async Task<bool> TryHandlePendingChoice()
@@ -715,11 +716,13 @@ internal static class ModelTakeover
 
         while (!combatEnded && CombatManager.Instance.IsInProgress && step < safetyMaxSteps)
         {
-            if (Time.GetTicksMsec() - overallStart > 90000)
-                throw new TimeoutException("Model takeover timed out after 90s");
+            MaybeHeartbeat("combat", player.PlayerCombatState?.TurnNumber ?? 1);
+            if (Time.GetTicksMsec() - lastProgressMs > 45000)
+                throw new TimeoutException("Model takeover stalled with no progress for 45s");
 
             if (await TryHandlePendingChoice())
             {
+                lastProgressMs = Time.GetTicksMsec();
                 consecutiveIdleFrames = 0;
                 continue;
             }
@@ -865,6 +868,7 @@ internal static class ModelTakeover
                             !run.ActionQueueSet.IsEmpty) &&
                            Time.GetTicksMsec() - settleWait < 15000)
                     {
+                        MaybeHeartbeat("settle", currentTurn);
                         if (await TryHandlePendingChoice())
                             continue;
                         await tree.ToSignal(tree, SceneTree.SignalName.ProcessFrame);

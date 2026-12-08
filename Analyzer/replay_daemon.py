@@ -23,7 +23,7 @@ WORKSPACE = REPO.parent
 VENDOR = REPO / "vendor" / "spire-advisor"
 PROBE_DIR = REPO / "Tools" / "ReplayProbe"
 PROBE_NAME = "SpireReviewReplayProbe"
-COMPARE_VERSION = 2
+COMPARE_VERSION = 3
 
 sys.path.insert(0, str(VENDOR / "server"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))

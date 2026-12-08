@@ -562,7 +562,7 @@ internal sealed class HistoryReader(Node screen, NButton button, string journal,
             rightHead.AddThemeConstantOverride("separation", 8);
             rightCol.AddChild(rightHead);
             rightHead.AddChild(ReviewTheme.MakeLabel(
-                ReviewI18n.T($"按回合复盘 · 战 {info.Combat} 回合 {info.Turn}", $"By-Turn Review · Combat {info.Combat} Turn {info.Turn}"),
+                ReviewI18n.T($"按回合复盘 · 第 {info.Turn} 回合", $"By-Turn Review · Turn {info.Turn}"),
                 16, ReviewTheme.Gold));
 
             if (!info.HasStepDiff)
@@ -720,7 +720,7 @@ internal sealed class HistoryReader(Node screen, NButton button, string journal,
                         : ReviewI18n.T(" [全状态等价]", " [Equiv]");
                 }
                 else tag = ReviewI18n.T(" [待分析]", " [Pending]");
-                picker.AddItem(ReviewI18n.T($"战{t.Combat} · 第 {t.Turn} 回合{tag}", $"C{t.Combat} · Turn {t.Turn}{tag}"), idx);
+                picker.AddItem(ReviewI18n.T($"第 {t.Turn} 回合{tag}", $"Turn {t.Turn}{tag}"), idx);
             }
             shopButton.Visible = false;
             mapButton.Visible = false;
@@ -768,7 +768,7 @@ internal sealed class HistoryReader(Node screen, NButton button, string journal,
                     if (Get(e, "floor").ToString() != floor || phases[j] != phases[i]) continue;
                     var turn = Get(e, "turn").ToString();
                     var battle = Get(e, "combat").ToString();
-                    string location = phases[j] == ReviewI18n.T("战斗过程", "Combat") && turn.Length > 0 ? $" · 战{battle} 回合{turn}" : "";
+                    string location = phases[j] == ReviewI18n.T("战斗过程", "Combat") && turn.Length > 0 ? $" · 回合 {turn}" : "";
                     string mark = !IsDisagreement(rawSteps, rawIdxOf[j]) ? ""
                         : IsCombatStep(e, phases[j]) ? ReviewI18n.T(" [局内分歧]", " [Combat Diff]")
                         : ReviewI18n.T(" [局外分歧]", " [Macro Diff]");

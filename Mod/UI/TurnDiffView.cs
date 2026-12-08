@@ -204,12 +204,45 @@ internal static class TurnDiffView
         onStateChanged();
     }
 
+    private static Dictionary<(int Floor, int Combat), string> LoadCombatEnemyTitles(string reportPath)
+    {
+        var map = new Dictionary<(int, int), string>();
+        if (string.IsNullOrEmpty(reportPath) || !File.Exists(reportPath)) return map;
+        try
+        {
+            using var doc = JsonDocument.Parse(File.ReadAllBytes(reportPath));
+            foreach (var s in Items(Get(doc.RootElement, "steps")))
+            {
+                if (Get(s, "kind").ToString() != "Combat") continue;
+                if (!Get(s, "floor").TryGetInt32(out int fl) || !Get(s, "combat").TryGetInt32(out int cb)) continue;
+                var key = (fl, cb);
+                if (map.ContainsKey(key)) continue;
+                var enemies = Items(Get(s, "publicView", "enemies"));
+                if (enemies.Length == 0) continue;
+                var order = new List<string>();
+                var counts = new Dictionary<string, int>(StringComparer.Ordinal);
+                foreach (var e in enemies)
+                {
+                    string name = MonsterName(Get(e, "model").ToString());
+                    if (string.IsNullOrEmpty(name)) continue;
+                    if (!counts.ContainsKey(name)) order.Add(name);
+                    counts[name] = counts.TryGetValue(name, out int c) ? c + 1 : 1;
+                }
+                if (order.Count > 0)
+                    map[key] = string.Join("、", order.Select(n => counts[n] > 1 ? $"{n}×{counts[n]}" : n));
+            }
+        }
+        catch { }
+        return map;
+    }
+
     internal static void Open(Node host, Theme theme, string journalPath, string reportPath, string runId, string character,
         Action<int, int, int> jumpToTurn, Action onStateChanged)
     {
         int workers = Math.Clamp(ReviewConfig.Current.DeepReplayWorkers, 1, 6);
         int timeScale = Math.Clamp(ReviewConfig.Current.WorkerTimeScale, 4, 64);
         string cachePath = CachePath(journalPath, runId);
+        var enemyTitles = LoadCombatEnemyTitles(reportPath);
 
         var (_, body, close) = ReviewTheme.CreateOverlay(
             host,
@@ -245,7 +278,7 @@ internal static class TurnDiffView
                 retryRow.AddChild(retryFailedBtn);
                 body.AddChild(retryRow);
             }
-            RenderResults(body, doneData, (fl, cb, tn) => { close(); jumpToTurn(fl, cb, tn); }, isRunning: false);
+            RenderResults(body, doneData, enemyTitles, (fl, cb, tn) => { close(); jumpToTurn(fl, cb, tn); }, isRunning: false);
             return;
         }
 
@@ -304,7 +337,7 @@ internal static class TurnDiffView
                     body.RemoveChild(child);
                     child.QueueFree();
                 }
-                RenderResults(body, ready, (fl, cb, tn) => { close(); jumpToTurn(fl, cb, tn); }, isRunning: false);
+                RenderResults(body, ready, enemyTitles, (fl, cb, tn) => { close(); jumpToTurn(fl, cb, tn); }, isRunning: false);
                 return;
             }
             if (st.Error != null)
@@ -332,7 +365,7 @@ internal static class TurnDiffView
                         liveResultsHost.RemoveChild(child);
                         child.QueueFree();
                     }
-                    RenderResults(liveResultsHost, partial, (fl, cb, tn) => { close(); jumpToTurn(fl, cb, tn); }, isRunning: true);
+                    RenderResults(liveResultsHost, partial, enemyTitles, (fl, cb, tn) => { close(); jumpToTurn(fl, cb, tn); }, isRunning: true);
                 }
             }
         }
@@ -472,7 +505,7 @@ internal static class TurnDiffView
             : T("操作", "Action");
     }
 
-    private static void RenderResults(VBoxContainer body, JsonElement data, Action<int, int, int> onJump, bool isRunning)
+    private static void RenderResults(VBoxContainer body, JsonElement data, Dictionary<(int Floor, int Combat), string> enemyTitles, Action<int, int, int> onJump, bool isRunning)
     {
         int totalTurns = Get(data, "totalCombatTurns").ValueKind == JsonValueKind.Number ? Get(data, "totalCombatTurns").GetInt32() : 0;
         int checkedTurns = Get(data, "checkedTurns").ValueKind == JsonValueKind.Number ? Get(data, "checkedTurns").GetInt32() : 0;
@@ -522,7 +555,8 @@ internal static class TurnDiffView
             var head = new HBoxContainer();
             head.AddThemeConstantOverride("separation", 8);
             box.AddChild(head);
-            head.AddChild(ReviewTheme.MakeLabel(T($"第 {fl} 层 · 战 {cb} · 回合 {tn}", $"Floor {fl} · Combat {cb} · Turn {tn}"), 14, ReviewTheme.Gold));
+            string enemyPart = enemyTitles.TryGetValue((fl, cb), out var en) && en.Length > 0 ? $" · {en}" : "";
+            head.AddChild(ReviewTheme.MakeLabel(T($"第 {fl} 层{enemyPart} · 第 {tn} 回合", $"Floor {fl}{enemyPart} · Turn {tn}"), 14, ReviewTheme.Gold));
             var spacer = new Control { SizeFlagsHorizontal = Control.SizeFlags.ExpandFill };
             head.AddChild(spacer);
             var jumpBtn = new Button { Text = T("跳转该回合", "Jump to Turn") };

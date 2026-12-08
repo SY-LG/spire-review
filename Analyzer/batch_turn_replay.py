@@ -89,13 +89,10 @@ def diff_post_turn_states(player_snap: dict, model_snap: dict) -> tuple[bool, li
         m_hand = [_card_sig(c) for c in (ms.get("hand") or [])]
         if p_hand != m_hand:
             reasons.append("hand")
-        p_disc = [_card_sig(c) for c in (ps.get("discardPile") or [])]
-        m_disc = [_card_sig(c) for c in (ms.get("discardPile") or [])]
+        p_disc = sorted(_card_sig(c) for c in (ps.get("discardPile") or []))
+        m_disc = sorted(_card_sig(c) for c in (ms.get("discardPile") or []))
         if p_disc != m_disc:
-            if sorted(p_disc) == sorted(m_disc):
-                reasons.append("discardPile_order")
-            else:
-                reasons.append("discardPile")
+            reasons.append("discardPile")
         if _card_multiset(ps.get("exhaustPile") or []) != _card_multiset(ms.get("exhaustPile") or []):
             reasons.append("exhaustPile")
 

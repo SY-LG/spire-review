@@ -72,6 +72,19 @@ class BatchTurnDiffTest(unittest.TestCase):
         self.assertTrue(diff)
         self.assertIn("energy(1->3)", reasons)
 
+    def test_discard_pile_order_ignored(self):
+        a = _make_snap(discardPile=[
+            {"card": "STRIKE", "level": 0, "cost": 1, "enchant": "", "enchantAmount": 0},
+            {"card": "DEFEND", "level": 0, "cost": 1, "enchant": "", "enchantAmount": 0},
+        ])
+        b = _make_snap(discardPile=[
+            {"card": "DEFEND", "level": 0, "cost": 1, "enchant": "", "enchantAmount": 0},
+            {"card": "STRIKE", "level": 0, "cost": 1, "enchant": "", "enchantAmount": 0},
+        ])
+        diff, reasons = diff_post_turn_states(a, b)
+        self.assertFalse(diff)
+        self.assertEqual(reasons, [])
+
     def test_draw_pile_order_difference_detected(self):
         a = _make_snap()
         b = _make_snap(drawPile=[
