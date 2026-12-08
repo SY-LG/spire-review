@@ -8,6 +8,7 @@ using MegaCrit.Sts2.Core.GameActions.Multiplayer;
 using MegaCrit.Sts2.Core.Logging;
 using MegaCrit.Sts2.Core.Multiplayer.Game;
 using MegaCrit.Sts2.Core.Multiplayer.Replay;
+using MegaCrit.Sts2.Core.Multiplayer.Serialization;
 using MegaCrit.Sts2.Core.Nodes;
 using MegaCrit.Sts2.Core.Rooms;
 using MegaCrit.Sts2.Core.Runs;
@@ -53,8 +54,10 @@ internal static class PracticeBranch
         if (IsFastForwarding || !File.Exists(mcrPath)) return;
         try
         {
-            var replay = JsonSerializer.Deserialize(File.ReadAllBytes(mcrPath), JsonSerializationUtility.GetTypeInfo<CombatReplay>())
-                ?? throw new InvalidDataException("Invalid CombatReplay (.mcr)");
+            var packetReader = new PacketReader();
+            packetReader.Reset(File.ReadAllBytes(mcrPath));
+            var replay = new CombatReplay();
+            replay.Deserialize(packetReader);
             if (replay.serializableRun == null)
                 throw new InvalidDataException("CombatReplay missing serializableRun");
 

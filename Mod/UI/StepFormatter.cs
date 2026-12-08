@@ -53,6 +53,7 @@ internal static class StepFormatter
         try
         {
             loc.Add("IsMultiplayer", false);
+            loc.Add("energyPrefix", "colorless");
             ev?.DynamicVars.AddTo(loc);
             relic?.DynamicVars.AddTo(loc);
             if (eventVars is { ValueKind: JsonValueKind.Object } evObj)
@@ -195,7 +196,10 @@ internal static class StepFormatter
             if (relic != null)
             {
                 var title = FormatLoc("relics", optId + ".title", ev, relic, eventVars) ?? optId;
-                var desc = FormatLoc("relics", optId + ".description", ev, relic, eventVars) ?? "";
+                string desc = "";
+                try { desc = StripMarkup(relic.DynamicDescription.GetFormattedText()); } catch { }
+                if (string.IsNullOrEmpty(desc))
+                    desc = FormatLoc("relics", optId + ".description", ev, relic, eventVars) ?? "";
                 return (title, desc);
             }
             foreach (string table in new[] { "relics", "cards", "potions", "events", "ancients" })
