@@ -366,8 +366,11 @@ class BatchTurnJob:
         self.t_start = time.monotonic()
         self.t_work_start: float | None = None
         self.done_work_units = 0.0
-        self.recent_completions: deque[tuple[float, float]] = deque(maxlen=16)
+        self.active_work_units = 0.0
+        self.recent_completions: deque[tuple[float, float]] = deque(maxlen=24)
         self.combat_turn_counts: dict[tuple[int, int], int] = {}
+        self.turn_weights: dict[tuple[int, int, int], float] = {}
+        self.baseline_weights: dict[tuple[int, int], float] = {}
 
         self.pending_turns: list[tuple[int, int, int]] = []
         self.needed_combats: set[tuple[int, int]] = set()
@@ -381,49 +384,58 @@ class BatchTurnJob:
         self.model_sha = ""
         self.active_subworkers = 0
 
-    def _turn_weight(self, turn_num: int) -> float:
-        return 1.0 + 0.35 * max(0, int(turn_num) - 1)
+    def _turn_weight(self, fl: int, cb: int, turn_num: int) -> float:
+        w = self.turn_weights.get((fl, cb, turn_num))
+        if w is not None:
+            return w
+        act_factor = 1.0 + 0.012 * max(0, int(fl) - 1)
+        return (1.5 + 0.9 * max(0, int(turn_num) - 1)) * act_factor
 
     def _baseline_weight(self, combat_key: tuple[int, int]) -> float:
+        w = self.baseline_weights.get(combat_key)
+        if w is not None:
+            return w
         max_t = self.combat_turn_counts.get(combat_key, 4)
-        return 0.6 + 0.35 * max(1, max_t)
+        act_factor = 1.0 + 0.012 * max(0, int(combat_key[0]) - 1)
+        return (1.2 + 0.8 * max(1, max_t)) * act_factor
 
-    def _record_completion(self, weight: float):
+    def _record_completion(self, weight: float, include_in_window: bool = True):
         now = time.monotonic()
         if self.t_work_start is None:
             self.t_work_start = now
         self.done_work_units += weight
-        self.recent_completions.append((now, weight))
+        if include_in_window:
+            self.recent_completions.append((now, weight))
 
     def status_dict(self) -> dict:
         with self.lock:
             now = time.monotonic()
-            rem_units = sum(self._turn_weight(tn) for _, _, tn in self.pending_turns)
+            rem_units = sum(self._turn_weight(fl, cb, tn) for fl, cb, tn in self.pending_turns)
             rem_units += sum(
                 self._baseline_weight(cb_key)
                 for cb_key in self.needed_combats
                 if self.baseline_state.get(cb_key, "none") == "none"
             )
-            # Estimate active in-flight tasks at half weight so ETA doesn't jump down early
-            rem_units += 0.5 * self.active_subworkers * 1.6
+            # Estimate active in-flight tasks at half of their actual weight so ETA stays smooth
+            rem_units += 0.5 * self.active_work_units
             if not self.running:
                 eta = 0
             elif self.t_work_start is None or self.done_work_units <= 0.0:
-                prior_rate = max(0.3, 0.45 * self.max_workers * (self.time_scale / 24.0))
+                prior_rate = max(1.0, 2.0 * self.max_workers * (self.time_scale / 24.0))
                 eta = int(round(rem_units / prior_rate))
             else:
-                rate = None
+                work_elapsed = max(now - self.t_work_start, 0.5)
+                overall_rate = self.done_work_units / work_elapsed
+                win_rate = None
                 if len(self.recent_completions) >= 4:
                     dt_win = self.recent_completions[-1][0] - self.recent_completions[0][0]
                     if dt_win >= 1.5:
                         # Sum work units after the oldest sample timestamp in the sliding window
                         win_units = sum(w for _, w in list(self.recent_completions)[1:])
                         if win_units > 0:
-                            rate = win_units / dt_win
-                if rate is None:
-                    work_elapsed = max(now - self.t_work_start, 0.5)
-                    rate = self.done_work_units / work_elapsed
-                eta = int(round(max(0.0, rem_units) / max(rate, 0.05)))
+                            win_rate = win_units / dt_win
+                rate = (0.7 * win_rate + 0.3 * overall_rate) if win_rate is not None else overall_rate
+                eta = int(round(max(0.0, rem_units) / max(rate, 0.1)))
             diffs = sum(1 for r in self.turn_results.values() if r.get("isDiff") and r.get("status", "ok") == "ok")
             if not self.running and self.error is None:
                 pct = 100.0
@@ -521,14 +533,26 @@ class BatchTurnJob:
 
             combat_turns: dict[tuple[int, int], set[int]] = {}
             diff_turns_by_combat: dict[tuple[int, int], set[int]] = {}
+            steps_per_turn: dict[tuple[int, int, int], int] = {}
             for s in report.get("steps") or []:
                 if s.get("kind") != "Combat" or not s.get("turn"):
                     continue
                 fl, cb, tn = int(s.get("floor") or 0), int(s.get("combat") or 0), int(s["turn"])
                 combat_turns.setdefault((fl, cb), set()).add(tn)
+                steps_per_turn[(fl, cb, tn)] = steps_per_turn.get((fl, cb, tn), 0) + 1
                 if (s.get("status") == "analyzed" and s.get("agreesWithFirst") is False
                         and s.get("equivalentChoice") != "identical_card"):
                     diff_turns_by_combat.setdefault((fl, cb), set()).add(tn)
+
+            # Precompute action-count & act-complexity weights for accurate ETA
+            for (fl, cb), tset in combat_turns.items():
+                act_factor = 1.0 + 0.012 * max(0, fl - 1)
+                prefix_steps = 0
+                for tn in sorted(tset):
+                    cur_steps = max(1, steps_per_turn.get((fl, cb, tn), 1))
+                    self.turn_weights[(fl, cb, tn)] = (1.5 + 0.18 * prefix_steps + 0.30 * cur_steps) * act_factor
+                    prefix_steps += cur_steps
+                self.baseline_weights[(fl, cb)] = (1.2 + 0.18 * prefix_steps) * act_factor
 
             engine, self.model_sha, reset_flags = self.daemon.get_engine(self.model_path)
 
@@ -595,9 +619,15 @@ class BatchTurnJob:
                         task = self._next_task()
                         if task is None:
                             return
+                        kind, fl, cb, tn = task
+                        task_w = (
+                            self._baseline_weight((fl, cb)) if kind == "baseline"
+                            else (0.0 if kind == "skip_no_baseline" else self._turn_weight(fl, cb, tn))
+                        )
                         self.active_subworkers += 1
-                    kind, fl, cb, tn = task
+                        self.active_work_units += task_w
                     mcr = self.mcr_by_combat[(fl, cb)]
+                    t_task_start = time.monotonic()
                     try:
                         if kind == "baseline":
                             ok = False
@@ -621,7 +651,7 @@ class BatchTurnJob:
                                     self.baseline_state[(fl, cb)] = "failed"
                             with self.cv:
                                 self.done_tasks += 1
-                                self._record_completion(self._baseline_weight((fl, cb)))
+                                self._record_completion(task_w, include_in_window=ok)
                                 self.last_floor, self.last_turn, self.stage = fl, 0, "baseline"
                                 self.cv.notify_all()
                         elif kind == "skip_no_baseline":
@@ -630,6 +660,7 @@ class BatchTurnJob:
                                     "floor": fl, "combat": cb, "turn": tn,
                                     "status": "baseline_failed", "isDiff": False,
                                     "reasons": ["baseline_failed"],
+                                    "elapsedSeconds": round(time.monotonic() - t_task_start, 2),
                                     "playerHpAfter": None, "modelHpAfter": None, "modelActions": [],
                                 }
                                 self.done_tasks += 1
@@ -648,16 +679,18 @@ class BatchTurnJob:
                                     break
                                 except Exception as exc:
                                     last_exc = exc
+                            task_elapsed = round(time.monotonic() - t_task_start, 2)
                             if last_exc is not None or res is None:
                                 with self.cv:
                                     self.turn_results[(fl, cb, tn)] = {
                                         "floor": fl, "combat": cb, "turn": tn,
                                         "status": "error", "isDiff": False,
                                         "reasons": [f"error:{type(last_exc).__name__}" if last_exc else "error:Unknown"],
+                                        "elapsedSeconds": task_elapsed,
                                         "playerHpAfter": None, "modelHpAfter": None, "modelActions": [],
                                     }
                                     self.done_tasks += 1
-                                    self._record_completion(self._turn_weight(tn))
+                                    self._record_completion(task_w, include_in_window=False)
                                     self.last_floor, self.last_turn, self.stage = fl, tn, "turn"
                                     self._write_snapshot("running")
                             else:
@@ -680,6 +713,7 @@ class BatchTurnJob:
                                 rec = {
                                     "floor": fl, "combat": cb, "turn": tn,
                                     "status": st_str, "isDiff": is_diff, "reasons": reasons,
+                                    "elapsedSeconds": task_elapsed,
                                     "playerHpAfter": (p_snap or {}).get("state", {}).get("hp") if p_snap else None,
                                     "modelHpAfter": (m_snap or {}).get("state", {}).get("hp") if m_snap else None,
                                     "modelActions": t_actions,
@@ -687,12 +721,13 @@ class BatchTurnJob:
                                 with self.cv:
                                     self.turn_results[(fl, cb, tn)] = rec
                                     self.done_tasks += 1
-                                    self._record_completion(self._turn_weight(tn))
+                                    self._record_completion(task_w, include_in_window=(st_str == "ok"))
                                     self.last_floor, self.last_turn, self.stage = fl, tn, "turn"
                                     self._write_snapshot("running")
                     finally:
                         with self.cv:
                             self.active_subworkers -= 1
+                            self.active_work_units = max(0.0, self.active_work_units - task_w)
                             self.cv.notify_all()
 
             with ThreadPoolExecutor(max_workers=self.max_workers) as pool:

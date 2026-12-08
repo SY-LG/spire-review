@@ -255,32 +255,20 @@ internal static class TurnDiffView
             theme,
             layerOrder: 106);
 
+        void RetryFailed()
+        {
+            StartBackground(journalPath, reportPath, runId, character, onStateChanged);
+            close();
+            Open(host, theme, journalPath, reportPath, runId, character, jumpToTurn, onStateChanged);
+        }
+
         var existingSnap = TryReadSnapshot(journalPath, runId, character);
         bool isActivelyRunning = jobs.TryGetValue(cachePath, out var activeJob) && !activeJob.Done;
         bool hasFinishedSnap = existingSnap is { } es &&
             Get(es, "status").ToString() is "completed" or "partial" && !isActivelyRunning;
         if (hasFinishedSnap && existingSnap is { } doneData)
         {
-            int failedCnt = Get(doneData, "failedTurns").TryGetInt32(out int ft) ? ft : 0;
-            if (failedCnt > 0)
-            {
-                var retryRow = new HBoxContainer();
-                retryRow.AddThemeConstantOverride("separation", 10);
-                retryRow.AddChild(ReviewTheme.MakeLabel(
-                    T($"有 {failedCnt} 个回合上次分析失败（可点右侧重试，其余已完成结果如下）：",
-                      $"{failedCnt} turn(s) failed previously (retry on the right; completed results below):"),
-                    13, ReviewTheme.EnergyOrange));
-                var retryFailedBtn = ReviewTheme.MakeAccentButton(T($"重试 {failedCnt} 个失败回合", $"Retry {failedCnt} Failed"), ReviewTheme.ModelPurple);
-                retryFailedBtn.Pressed += () =>
-                {
-                    StartBackground(journalPath, reportPath, runId, character, onStateChanged);
-                    close();
-                    Open(host, theme, journalPath, reportPath, runId, character, jumpToTurn, onStateChanged);
-                };
-                retryRow.AddChild(retryFailedBtn);
-                body.AddChild(retryRow);
-            }
-            RenderResults(body, doneData, enemyTitles, (fl, cb, tn) => { close(); jumpToTurn(fl, cb, tn); }, isRunning: false);
+            RenderResults(body, doneData, enemyTitles, (fl, cb, tn) => { close(); jumpToTurn(fl, cb, tn); }, isRunning: false, onRetryFailed: RetryFailed);
             return;
         }
 
@@ -339,7 +327,7 @@ internal static class TurnDiffView
                     body.RemoveChild(child);
                     child.QueueFree();
                 }
-                RenderResults(body, ready, enemyTitles, (fl, cb, tn) => { close(); jumpToTurn(fl, cb, tn); }, isRunning: false);
+                RenderResults(body, ready, enemyTitles, (fl, cb, tn) => { close(); jumpToTurn(fl, cb, tn); }, isRunning: false, onRetryFailed: RetryFailed);
                 return;
             }
             if (st.Error != null)
@@ -474,6 +462,10 @@ internal static class TurnDiffView
         if (r.StartsWith("gold(", StringComparison.Ordinal)) return T("金币 ", "Gold ") + r[5..^1];
         if (r.StartsWith("block(", StringComparison.Ordinal)) return T("格挡 ", "Block ") + r[6..^1];
         if (r.StartsWith("energy(", StringComparison.Ordinal)) return T("能量 ", "Energy ") + r[7..^1];
+        if (r == "error:TimeoutError") return T("重放超时（45s 无响应）", "Replay Timeout (45s)");
+        if (r.StartsWith("error:", StringComparison.Ordinal)) return T("执行异常：", "Error: ") + r[6..];
+        if (r == "missing_replay") return T("缺少该战斗录像", "Missing Combat Replay");
+        if (r.StartsWith("replay_", StringComparison.Ordinal)) return T("重放中途终止", "Replay Aborted");
         return r switch
         {
             "combat_ended_diff" => T("是否本回合斩杀不同", "Kill Timing Diff"),
@@ -507,21 +499,55 @@ internal static class TurnDiffView
             : T("操作", "Action");
     }
 
-    private static void RenderResults(VBoxContainer body, JsonElement data, Dictionary<(int Floor, int Combat), string> enemyTitles, Action<int, int, int> onJump, bool isRunning)
+    private static void RenderResults(VBoxContainer body, JsonElement data, Dictionary<(int Floor, int Combat), string> enemyTitles,
+        Action<int, int, int> onJump, bool isRunning, Action? onRetryFailed = null)
     {
         int totalTurns = Get(data, "totalCombatTurns").ValueKind == JsonValueKind.Number ? Get(data, "totalCombatTurns").GetInt32() : 0;
         int checkedTurns = Get(data, "checkedTurns").ValueKind == JsonValueKind.Number ? Get(data, "checkedTurns").GetInt32() : 0;
         int diffCount = Get(data, "turnDiffCount").ValueKind == JsonValueKind.Number ? Get(data, "turnDiffCount").GetInt32() : 0;
         int eqSaved = Get(data, "equivalentTurnsSaved").ValueKind == JsonValueKind.Number ? Get(data, "equivalentTurnsSaved").GetInt32() : 0;
+        int failedCount = Get(data, "failedTurns").ValueKind == JsonValueKind.Number ? Get(data, "failedTurns").GetInt32() : 0;
+        int missingReplays = Get(data, "missingReplays").ValueKind == JsonValueKind.Number ? Get(data, "missingReplays").GetInt32() : 0;
         double elapsed = Get(data, "elapsedSeconds").ValueKind == JsonValueKind.Number ? Get(data, "elapsedSeconds").GetDouble() : 0;
+
+        if (!isRunning && failedCount > 0 && onRetryFailed != null)
+        {
+            var retryRow = new HBoxContainer();
+            retryRow.AddThemeConstantOverride("separation", 10);
+            retryRow.AddChild(ReviewTheme.MakeLabel(
+                T($"有 {failedCount} 个回合分析失败（可点右侧重试，失败详情见列表顶部）：",
+                  $"{failedCount} turn(s) failed (retry on the right; details at top of list):"),
+                13, ReviewTheme.EnergyOrange));
+            var retryFailedBtn = ReviewTheme.MakeAccentButton(T($"重试 {failedCount} 个失败回合", $"Retry {failedCount} Failed"), ReviewTheme.ModelPurple);
+            retryFailedBtn.Pressed += () => onRetryFailed();
+            retryRow.AddChild(retryFailedBtn);
+            body.AddChild(retryRow);
+        }
+
+        int candidateTurns = checkedTurns + failedCount + missingReplays;
+        int alreadyAgreed = !isRunning && totalTurns >= candidateTurns ? totalTurns - candidateTurns : 0;
 
         var summary = new HFlowContainer();
         summary.AddThemeConstantOverride("h_separation", 8);
         summary.AddThemeConstantOverride("v_separation", 6);
         body.AddChild(summary);
-        summary.AddChild(ReviewTheme.MakePill(T($"已检核 {checkedTurns}/{totalTurns} 回合", $"Checked {checkedTurns}/{totalTurns}"), ReviewTheme.Cream, 12, ReviewTheme.CardInnerBg));
+        if (!isRunning)
+        {
+            summary.AddChild(ReviewTheme.MakePill(T($"共 {totalTurns} 回合", $"{totalTurns} Total Turns"), ReviewTheme.Cream, 12, ReviewTheme.CardInnerBg));
+            if (alreadyAgreed > 0)
+                summary.AddChild(ReviewTheme.MakePill(T($"原步一致 {alreadyAgreed}", $"Step-Agreed {alreadyAgreed}"), ReviewTheme.AgreeGreen, 12, ReviewTheme.CardInnerBg));
+            summary.AddChild(ReviewTheme.MakePill(T($"已检核 {checkedTurns}/{candidateTurns}", $"Checked {checkedTurns}/{candidateTurns}"), ReviewTheme.Cream, 12, ReviewTheme.CardInnerBg));
+        }
+        else
+        {
+            summary.AddChild(ReviewTheme.MakePill(T($"已检核 {checkedTurns} 回合", $"Checked {checkedTurns}"), ReviewTheme.Cream, 12, ReviewTheme.CardInnerBg));
+        }
         summary.AddChild(ReviewTheme.MakePill(T($"确认回合分歧 {diffCount} 处", $"True Turn Diffs {diffCount}"), diffCount > 0 ? ReviewTheme.DisagreeRed : ReviewTheme.AgreeGreen, 12));
         summary.AddChild(ReviewTheme.MakePill(T($"全状态等价消除 {eqSaved} 回合", $"Equivalent Saved {eqSaved}"), ReviewTheme.AgreeGreen, 12));
+        if (failedCount > 0)
+            summary.AddChild(ReviewTheme.MakePill(T($"分析失败 {failedCount} 回合", $"Failed {failedCount}"), ReviewTheme.EnergyOrange, 12));
+        if (missingReplays > 0)
+            summary.AddChild(ReviewTheme.MakePill(T($"缺录像 {missingReplays} 回合", $"Missing Replay {missingReplays}"), ReviewTheme.Subtle, 12, ReviewTheme.PanelBg));
         if (!isRunning && elapsed > 0)
             summary.AddChild(ReviewTheme.MakePill(T($"总耗时 {elapsed:F1}s", $"{elapsed:F1}s"), ReviewTheme.Subtle, 12, ReviewTheme.PanelBg));
 
@@ -531,15 +557,59 @@ internal static class TurnDiffView
         list.AddThemeConstantOverride("separation", 8);
         scroll.AddChild(list);
 
-        var diffTurns = Items(Get(data, "turns"))
-            .Where(t => Get(t, "isDiff").ValueKind == JsonValueKind.True && Get(t, "status").ToString() != "baseline_failed")
+        var allTurns = Items(Get(data, "turns"));
+        var failedTurns = allTurns
+            .Where(t => Get(t, "status").ToString() is "error" or "aborted" or "baseline_failed" or "missing_replay")
             .ToArray();
+        var diffTurns = allTurns
+            .Where(t => Get(t, "isDiff").ValueKind == JsonValueKind.True && Get(t, "status").ToString() is "" or "ok")
+            .ToArray();
+
+        if (failedTurns.Length > 0)
+        {
+            list.AddChild(ReviewTheme.MakeLabel(
+                T($"以下 {failedTurns.Length} 个回合未能完成检核：", $"{failedTurns.Length} turn(s) could not be verified:"),
+                13, ReviewTheme.EnergyOrange));
+            foreach (var t in failedTurns)
+            {
+                int fl = Get(t, "floor").GetInt32();
+                int cb = Get(t, "combat").GetInt32();
+                int tn = Get(t, "turn").GetInt32();
+                var card = ReviewTheme.MakeCard(ReviewTheme.CardBg, ReviewTheme.EnergyOrange, 12, 10);
+                var box = new VBoxContainer();
+                box.AddThemeConstantOverride("separation", 6);
+                card.AddChild(box);
+
+                var head = new HBoxContainer();
+                head.AddThemeConstantOverride("separation", 8);
+                box.AddChild(head);
+                string enemyPart = enemyTitles.TryGetValue((fl, cb), out var en) && en.Length > 0 ? $" · {en}" : "";
+                head.AddChild(ReviewTheme.MakeLabel(T($"第 {fl} 层{enemyPart} · 第 {tn} 回合", $"Floor {fl}{enemyPart} · Turn {tn}"), 14, ReviewTheme.EnergyOrange));
+                head.AddChild(new Control { SizeFlagsHorizontal = Control.SizeFlags.ExpandFill });
+                var jumpBtn = new Button { Text = T("跳转该回合", "Jump to Turn") };
+                jumpBtn.AddThemeFontSizeOverride("font_size", 12);
+                jumpBtn.Pressed += () => onJump(fl, cb, tn);
+                head.AddChild(jumpBtn);
+
+                var reasonsFlow = new HFlowContainer();
+                reasonsFlow.AddThemeConstantOverride("h_separation", 6);
+                reasonsFlow.AddThemeConstantOverride("v_separation", 4);
+                foreach (var r in Items(Get(t, "reasons")))
+                    reasonsFlow.AddChild(ReviewTheme.MakePill(TranslateReason(r.ToString()), ReviewTheme.EnergyOrange, 11));
+                box.AddChild(reasonsFlow);
+
+                list.AddChild(card);
+            }
+        }
+
         if (diffTurns.Length == 0)
         {
             list.AddChild(ReviewTheme.MakeLabel(
                 isRunning
                     ? T("已完成回合暂未发现状态分歧，后台仍在继续分析中...", "No turn diffs found so far; background analysis continuing...")
-                    : T("本局所有战斗回合在完整状态对比下均与模型等价！", "All combat turns matched the model's full post-turn state!"),
+                    : failedTurns.Length > 0
+                        ? T("其余已完成检核的战斗回合均与模型等价。", "All other verified combat turns matched the model's full post-turn state.")
+                        : T("本局所有战斗回合在完整状态对比下均与模型等价！", "All combat turns matched the model's full post-turn state!"),
                 15, ReviewTheme.AgreeGreen));
             return;
         }
