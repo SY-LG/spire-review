@@ -1,5 +1,5 @@
 # SpireAdvisor 来源
-固定提交 [7dbeca68faed29c100c9895422b6f6b3d2c0b118](https://github.com/YuuLuo/spire-advisor/tree/7dbeca68faed29c100c9895422b6f6b3d2c0b118)。UPSTREAM.sha256 按上游原始字节列出复用文件，路径相对 spire-advisor/。HostSrc 自带上游源文件的 LF 校验清单。发行包包含 MIT 许可和版权声明。上游 Modelib 目录的独立第三方组件未引入。
+固定提交 [66b1322b3075e1e424f16dd48362c735d384dc7e](https://github.com/YuuLuo/spire-advisor/tree/66b1322b3075e1e424f16dd48362c735d384dc7e)（v1.8.0，含 Calc6r5/Calc6r6 编码器与模型支持）。UPSTREAM.sha256 按上游原始字节列出复用文件，路径相对 spire-advisor/。HostSrc 自带上游源文件的 LF 校验清单。发行包包含 MIT 许可和版权声明。上游 Modelib 目录的独立第三方组件未引入。
 
 DrawKnowledgeTracker.cs 有两处适配：Harmony owner 使用专用 ID（`sylg.spirereview.drawknowledge`），当前 RunContext 从 Mod 的 Scanner 获取。Mod/EncoderBridge.cs 中的 FindAll 和 Rec 摘自同一提交 mod/src/Game/Assist.cs，其余适配在 Mod/。原始 Assist.cs SHA-256 为 5240cab09bb020579bb20f5dc176bbaba1a47fe5cdc530d73e8704b7cfd04aea。只调用只读扫描、捕获和编码入口。游戏程序集仅作编译引用，由 Tools/PublicReference 在 obj 内生成可访问内部成员的本地副本。
 
