@@ -345,8 +345,10 @@ internal sealed class HistoryReader(Node screen, NButton button, string journal,
         var steps = rawIdxOf.Select(idx => rawSteps[idx]).ToArray();
         var phases = rawIdxOf.Select(idx => rawPhases[idx]).ToArray();
 
-        // Top summary strip: split combat vs macro stats
+        // Top summary strip: split combat vs macro stats (each shop counts at most 1 macro diff)
         int combatAgrees = 0, combatDiffs = 0, macroAgrees = 0, macroDiffs = 0;
+        var countedShopDiffs = new HashSet<(string Seg, string Floor)>();
+        var shopPhaseLabel = ReviewI18n.T("商店", "Shop");
         for (int idx = 0; idx < steps.Length; idx++)
         {
             bool isCombat = IsCombatStep(steps[idx], phases[idx]);
@@ -356,7 +358,19 @@ internal sealed class HistoryReader(Node screen, NButton button, string journal,
             }
             else if (IsDisagreement(rawSteps, rawIdxOf[idx]))
             {
-                if (isCombat) combatDiffs++; else macroDiffs++;
+                if (isCombat)
+                {
+                    combatDiffs++;
+                }
+                else
+                {
+                    if (phases[idx] == shopPhaseLabel)
+                    {
+                        var skey = (Get(steps[idx], "segment").ToString(), Get(steps[idx], "floor").ToString());
+                        if (!countedShopDiffs.Add(skey)) continue;
+                    }
+                    macroDiffs++;
+                }
             }
         }
         int agrees = combatAgrees + macroAgrees;
@@ -381,6 +395,9 @@ internal sealed class HistoryReader(Node screen, NButton button, string journal,
             summaryRow.AddChild(ReviewTheme.MakePill(
                 ReviewI18n.T($"局外分歧 {macroDiffs}（{(double)macroAgrees / macroCompared:P0}）", $"Macro Diff {macroDiffs} ({(double)macroAgrees / macroCompared:P0})"),
                 macroDiffs > 0 ? ReviewTheme.EnergyOrange : ReviewTheme.Gold, 12));
+        var turnDiffBadgeHost = new HBoxContainer();
+        turnDiffBadgeHost.AddThemeConstantOverride("separation", 6);
+        summaryRow.AddChild(turnDiffBadgeHost);
 
         if (hiddenTrivial > 0 || showTrivialSteps)
         {
@@ -491,10 +508,19 @@ internal sealed class HistoryReader(Node screen, NButton button, string journal,
         foreach (var ctrl in new Control[] { floors, phase, picker, previous, next, diffFilter, prevDiff, nextDiff, mapButton, shopButton, replayButton })
             nav.AddChild(ctrl);
 
-        // Main two-column detail area
+        // Main two-column detail area + embedded shop overview container
         var split = new HBoxContainer { SizeFlagsVertical = Control.SizeFlags.ExpandFill };
         split.AddThemeConstantOverride("separation", 14);
         body.AddChild(split);
+
+        var shopOverviewHost = new VBoxContainer
+        {
+            Visible = false,
+            SizeFlagsVertical = Control.SizeFlags.ExpandFill,
+            SizeFlagsHorizontal = Control.SizeFlags.ExpandFill
+        };
+        shopOverviewHost.AddThemeConstantOverride("separation", 10);
+        body.AddChild(shopOverviewHost);
 
         var leftCard = ReviewTheme.MakeCard(padH: 14, padV: 12);
         leftCard.SizeFlagsHorizontal = Control.SizeFlags.ExpandFill;
@@ -520,14 +546,40 @@ internal sealed class HistoryReader(Node screen, NButton button, string journal,
         foreach (var key in floorKeys)
             floors.AddItem(key.Length == 0 ? ReviewI18n.T("楼层未知", "Unknown") : ReviewI18n.T($"第 {key} 层", $"Floor {key}"));
 
-        int[] allDiffIndexes = Enumerable.Range(0, steps.Length).Where(i => IsDisagreement(rawSteps, rawIdxOf[i])).ToArray();
-        int[] combatDiffIndexes = allDiffIndexes.Where(i => IsCombatStep(steps[i], phases[i])).ToArray();
-        int[] macroDiffIndexes = allDiffIndexes.Where(i => !IsCombatStep(steps[i], phases[i])).ToArray();
-        int[] CurrentDiffIndexes() => diffScope switch { 1 => combatDiffIndexes, 2 => macroDiffIndexes, _ => allDiffIndexes };
+        var seenShopMacroDiff = new HashSet<(string Seg, string Floor)>();
+        var allDiffList = new List<int>();
+        var combatDiffList = new List<int>();
+        var macroDiffList = new List<int>();
+        for (int i = 0; i < steps.Length; i++)
+        {
+            if (!IsDisagreement(rawSteps, rawIdxOf[i])) continue;
+            if (IsCombatStep(steps[i], phases[i]))
+            {
+                allDiffList.Add(i);
+                combatDiffList.Add(i);
+            }
+            else
+            {
+                if (phases[i] == shopPhaseLabel)
+                {
+                    var skey = (Get(steps[i], "segment").ToString(), Get(steps[i], "floor").ToString());
+                    if (!seenShopMacroDiff.Add(skey)) continue;
+                }
+                allDiffList.Add(i);
+                macroDiffList.Add(i);
+            }
+        }
+        int[] allDiffIndexes = allDiffList.ToArray();
+        int[] combatDiffIndexes = combatDiffList.ToArray();
+        int[] macroDiffIndexes = macroDiffList.ToArray();
+        int[] turnDiffIndexes = Array.Empty<int>();
+        int[] CurrentDiffIndexes() => diffScope switch { 1 => combatDiffIndexes, 2 => macroDiffIndexes, 3 => turnDiffIndexes, _ => allDiffIndexes };
 
         const int ByTurnPhaseId = -2;
+        const int ShopOverviewPhaseId = -3;
         int current = -1;
         bool byTurnMode = false;
+        bool shopOverviewMode = false;
         var currentFloorTurns = new List<(int Floor, int Combat, int Turn, int FirstRawIdx, bool HasStepDiff)>();
         int currentTurnIdx = -1;
         Action<int>? focusFloor = null;
@@ -537,6 +589,49 @@ internal sealed class HistoryReader(Node screen, NButton button, string journal,
             var pool = CurrentDiffIndexes();
             prevDiff.Disabled = current < 0 || !pool.Any(d => d < current);
             nextDiff.Disabled = current < 0 || !pool.Any(d => d > current);
+        }
+
+        void RefreshTurnDiffBadgeAndFilter()
+        {
+            if (!GodotObject.IsInstanceValid(turnDiffBadgeHost) || !GodotObject.IsInstanceValid(diffFilter)) return;
+            ClearChildren(turnDiffBadgeHost);
+            var sum = TurnDiffView.TryReadSummary(journal, id, character);
+            var live = TurnDiffView.GetLiveState(journal, id);
+            if (sum is not { } s || (!s.Completed && !s.FinishedWithGaps) || live.Running)
+            {
+                turnDiffIndexes = Array.Empty<int>();
+                int idx3 = diffFilter.GetItemIndex(3);
+                if (idx3 >= 0) diffFilter.RemoveItem(idx3);
+                if (diffScope == 3) { diffScope = 0; diffFilter.Select(0); }
+                RefreshDiffButtons();
+                return;
+            }
+            turnDiffBadgeHost.AddChild(ReviewTheme.MakePill(
+                ReviewI18n.T($"回合分歧 {s.Diffs}/{s.Total}", $"Turn Diff {s.Diffs}/{s.Total}"),
+                s.Diffs > 0 ? ReviewTheme.ModelPurple : ReviewTheme.AgreeGreen, 12));
+
+            var tMap = TurnDiffView.ReadTurnMap(journal, id, character);
+            var seenTurns = new HashSet<(int, int, int)>();
+            var tIdxList = new List<int>();
+            for (int i = 0; i < steps.Length; i++)
+            {
+                if (!Get(steps[i], "floor").TryGetInt32(out int fl) ||
+                    !Get(steps[i], "combat").TryGetInt32(out int cb) ||
+                    !Get(steps[i], "turn").TryGetInt32(out int tn)) continue;
+                var key = (fl, cb, tn);
+                if (!seenTurns.Add(key)) continue;
+                if (tMap.TryGetValue(key, out var tr) &&
+                    Get(tr, "status").ToString() is "" or "ok" &&
+                    Get(tr, "isDiff").ValueKind == JsonValueKind.True)
+                    tIdxList.Add(i);
+            }
+            turnDiffIndexes = tIdxList.ToArray();
+            string label3 = ReviewI18n.T($"回合分歧 ({turnDiffIndexes.Length})", $"Turn Diff ({turnDiffIndexes.Length})");
+            int existingIdx3 = diffFilter.GetItemIndex(3);
+            if (existingIdx3 >= 0) diffFilter.SetItemText(existingIdx3, label3);
+            else diffFilter.AddItem(label3, 3);
+            if (diffScope == 3) diffFilter.Select(diffFilter.GetItemIndex(3));
+            RefreshDiffButtons();
         }
 
         static (string PillText, Color PillColor, string TagText) ClassifyTurnDiff(bool hasStepDiff, bool hasRes, JsonElement res)
@@ -568,9 +663,12 @@ internal sealed class HistoryReader(Node screen, NButton button, string journal,
             byTurnMode = true;
             currentTurnIdx = turnListIdx;
             var info = currentFloorTurns[turnListIdx];
+            int visIdx = Array.FindIndex(rawIdxOf, r => r == info.FirstRawIdx);
+            if (visIdx >= 0) current = visIdx;
             picker.Select(turnListIdx);
             previous.Disabled = turnListIdx == 0;
             next.Disabled = turnListIdx + 1 == currentFloorTurns.Count;
+            RefreshDiffButtons();
 
             // Left column: show opening public state of this turn (without single-step hand highlight)
             RenderStepDetail(rawSteps, info.FirstRawIdx, leftCol, rightCol, highlightHandChoices: false);
@@ -732,23 +830,64 @@ internal sealed class HistoryReader(Node screen, NButton button, string journal,
                 var (_, _, tag) = ClassifyTurnDiff(t.HasStepDiff, hasTr, tr);
                 picker.AddItem(ReviewI18n.T($"第 {t.Turn} 回合{tag}", $"Turn {t.Turn}{tag}"), idx);
             }
+            shopOverviewMode = false;
+            shopOverviewHost.Visible = false;
+            split.Visible = true;
+            picker.Visible = true;
             shopButton.Visible = false;
             mapButton.Visible = false;
             replayButton.Visible = true;
             RenderByTurn(Math.Clamp(currentTurnIdx < 0 ? 0 : currentTurnIdx, 0, currentFloorTurns.Count - 1));
         }
 
+        void EnterShopOverviewPhase(int stepIdx)
+        {
+            if (stepIdx < 0 || stepIdx >= steps.Length) return;
+            byTurnMode = false;
+            currentTurnIdx = -1;
+            shopOverviewMode = true;
+            current = stepIdx;
+            var s = steps[stepIdx];
+            string floor = Get(s, "floor").ToString();
+            string seg = Get(s, "segment").ToString();
+
+            focusFloor?.Invoke(int.TryParse(floor, out int n) ? n : -1);
+            int ovItemIdx = phase.GetItemIndex(ShopOverviewPhaseId);
+            if (ovItemIdx >= 0) phase.Select(ovItemIdx);
+
+            split.Visible = false;
+            shopOverviewHost.Visible = true;
+            picker.Visible = false;
+            shopButton.Visible = false;
+            mapButton.Visible = false;
+            replayButton.Visible = false;
+            previous.Disabled = stepIdx == 0;
+            next.Disabled = stepIdx + 1 == steps.Length;
+            RefreshDiffButtons();
+
+            ClearChildren(shopOverviewHost);
+            var shopSteps = rawSteps.Where((rs, idx) =>
+                rawPhases[idx] == shopPhaseLabel &&
+                Get(rs, "floor").ToString() == floor &&
+                Get(rs, "segment").ToString() == seg).ToArray();
+            ShopReviewView.RenderEmbedded(shopOverviewHost, journal, id, character, shopSteps, rawSteps);
+        }
+
         onTurnAnalysisUpdated = () =>
         {
-            if (byTurnMode && current >= 0 && overlay != null && GodotObject.IsInstanceValid(overlay))
+            if (overlay == null || !GodotObject.IsInstanceValid(overlay)) return;
+            RefreshTurnDiffBadgeAndFilter();
+            if (byTurnMode && current >= 0)
                 EnterByTurnPhase(Get(steps[current], "floor").ToString());
         };
 
-        void Select(int i)
+        void Select(int i, bool allowShopOverview = true)
         {
             if (i < 0 || i >= steps.Length) return;
             bool wasByTurn = byTurnMode;
+            bool wasShopOverview = shopOverviewMode;
             byTurnMode = false;
+            shopOverviewMode = false;
             currentTurnIdx = -1;
             var s = steps[i];
             var floor = Get(s, "floor").ToString();
@@ -762,15 +901,35 @@ internal sealed class HistoryReader(Node screen, NButton button, string journal,
                 for (int j = 0; j < steps.Length; j++)
                     if (Get(steps[j], "floor").ToString() == floor && seen.Add(phases[j]))
                     {
-                        phase.AddItem(phases[j], j);
-                        if (phases[j] == combatPhaseName)
-                            phase.AddItem(ReviewI18n.T("战斗（按回合）", "Combat (By Turn)"), ByTurnPhaseId);
+                        if (phases[j] == shopPhaseLabel)
+                        {
+                            phase.AddItem(ReviewI18n.T("商店（总览）", "Shop (Overview)"), ShopOverviewPhaseId);
+                            phase.AddItem(ReviewI18n.T("商店（逐操作）", "Shop (Steps)"), j);
+                        }
+                        else
+                        {
+                            phase.AddItem(phases[j], j);
+                            if (phases[j] == combatPhaseName)
+                                phase.AddItem(ReviewI18n.T("战斗（按回合）", "Combat (By Turn)"), ByTurnPhaseId);
+                        }
                     }
             }
 
-            if (wasByTurn || current < 0 || Get(steps[current], "floor").ToString() != floor || phases[current] != phases[i])
+            if (allowShopOverview && phases[i] == shopPhaseLabel)
             {
-                phase.Select(Array.FindIndex(Enumerable.Range(0, phase.ItemCount).Select(k => phase.GetItemText(k)).ToArray(), x => x == phases[i]));
+                EnterShopOverviewPhase(i);
+                return;
+            }
+
+            shopOverviewHost.Visible = false;
+            split.Visible = true;
+            picker.Visible = true;
+
+            if (wasByTurn || wasShopOverview || current < 0 || Get(steps[current], "floor").ToString() != floor || phases[current] != phases[i])
+            {
+                string targetPhaseText = phases[i] == shopPhaseLabel ? ReviewI18n.T("商店（逐操作）", "Shop (Steps)") : phases[i];
+                int pIdx = Array.FindIndex(Enumerable.Range(0, phase.ItemCount).Select(k => phase.GetItemText(k)).ToArray(), x => x == targetPhaseText);
+                if (pIdx >= 0) phase.Select(pIdx);
                 picker.Clear();
                 for (int j = 0; j < steps.Length; j++)
                 {
@@ -793,7 +952,7 @@ internal sealed class HistoryReader(Node screen, NButton button, string journal,
             next.Disabled = i + 1 == steps.Length;
             RefreshDiffButtons();
 
-            shopButton.Visible = phases[i] == ReviewI18n.T("商店", "Shop");
+            shopButton.Visible = false;
             bool isCombatPhase = phases[i] == ReviewI18n.T("战斗过程", "Combat");
             replayButton.Visible = isCombatPhase;
             if (isCombatPhase)
@@ -816,7 +975,7 @@ internal sealed class HistoryReader(Node screen, NButton button, string journal,
 
         diffFilter.ItemSelected += idx =>
         {
-            diffScope = (int)idx;
+            diffScope = diffFilter.GetItemId((int)idx);
             RefreshDiffButtons();
         };
 
@@ -877,38 +1036,71 @@ internal sealed class HistoryReader(Node screen, NButton button, string journal,
                 currentTurnIdx = 0;
                 EnterByTurnPhase(Get(steps[current], "floor").ToString());
             }
+            else if (itemId == ShopOverviewPhaseId && current >= 0)
+            {
+                EnterShopOverviewPhase(current);
+            }
             else
             {
-                Select(itemId);
+                Select(itemId, allowShopOverview: false);
             }
         };
         picker.ItemSelected += idx =>
         {
             int itemId = picker.GetItemId((int)idx);
             if (byTurnMode) RenderByTurn(itemId);
-            else Select(itemId);
+            else Select(itemId, allowShopOverview: false);
         };
         previous.Pressed += () =>
         {
             if (byTurnMode) RenderByTurn(currentTurnIdx - 1);
-            else Select(current - 1);
+            else if (shopOverviewMode)
+            {
+                string fl = Get(steps[current], "floor").ToString();
+                int prevIdx = current - 1;
+                while (prevIdx >= 0 && Get(steps[prevIdx], "floor").ToString() == fl && phases[prevIdx] == shopPhaseLabel)
+                    prevIdx--;
+                if (prevIdx >= 0) Select(prevIdx);
+            }
+            else Select(current - 1, allowShopOverview: false);
         };
         next.Pressed += () =>
         {
             if (byTurnMode) RenderByTurn(currentTurnIdx + 1);
-            else Select(current + 1);
+            else if (shopOverviewMode)
+            {
+                string fl = Get(steps[current], "floor").ToString();
+                int nextIdx = current + 1;
+                while (nextIdx < steps.Length && Get(steps[nextIdx], "floor").ToString() == fl && phases[nextIdx] == shopPhaseLabel)
+                    nextIdx++;
+                if (nextIdx < steps.Length) Select(nextIdx);
+            }
+            else Select(current + 1, allowShopOverview: false);
         };
+        void JumpToDiffTarget(int target)
+        {
+            if (target < 0) return;
+            if (diffScope == 3 && jumpToTurnHandler != null &&
+                Get(steps[target], "floor").TryGetInt32(out int fl) &&
+                Get(steps[target], "combat").TryGetInt32(out int cb) &&
+                Get(steps[target], "turn").TryGetInt32(out int tn))
+            {
+                jumpToTurnHandler(fl, cb, tn);
+                return;
+            }
+            Select(target);
+        }
         prevDiff.Pressed += () =>
         {
             var pool = CurrentDiffIndexes();
             int target = pool.LastOrDefault(d => d < current, -1);
-            if (target >= 0) Select(target);
+            JumpToDiffTarget(target);
         };
         nextDiff.Pressed += () =>
         {
             var pool = CurrentDiffIndexes();
             int target = pool.FirstOrDefault(d => d > current, -1);
-            if (target >= 0) Select(target);
+            JumpToDiffTarget(target);
         };
 
         jumpToTurnHandler = (fl, cb, tn) =>
@@ -931,6 +1123,7 @@ internal sealed class HistoryReader(Node screen, NButton button, string journal,
             }
         };
 
+        RefreshTurnDiffBadgeAndFilter();
         Select(0);
     }
 

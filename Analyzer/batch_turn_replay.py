@@ -17,7 +17,7 @@ def diff_post_turn_states(player_snap: dict, model_snap: dict) -> tuple[bool, li
     m_end = bool(model_snap.get("combatEnded"))
     if p_end != m_end:
         reasons.append("combat_ended_diff")
-    if bool(player_snap.get("victory")) != bool(model_snap.get("victory")):
+    elif p_end and bool(player_snap.get("victory")) != bool(model_snap.get("victory")):
         reasons.append("victory_diff")
 
     ps = player_snap.get("state") or {}

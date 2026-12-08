@@ -254,11 +254,17 @@ public static partial class Recorder
         {
             Attempt? attempt = null;
             Safe(() => {
-                if (writer == null || ____player.RunState.CurrentRoom is not MegaCrit.Sts2.Core.Rooms.MerchantRoom ||
-                    ____potionSlotIndex >= ____player.PotionSlots.Count) return;
+                if (writer == null || ____potionSlotIndex >= ____player.PotionSlots.Count) return;
+                if (MegaCrit.Sts2.Core.Combat.CombatManager.Instance.IsInProgress) return;
+                DecisionKind? kind = ____player.RunState.CurrentRoom is MegaCrit.Sts2.Core.Rooms.MerchantRoom
+                    ? DecisionKind.Shop
+                    : MegaCrit.Sts2.Core.Nodes.Screens.Overlays.NOverlayStack.Instance?.Peek() is MegaCrit.Sts2.Core.Nodes.Screens.NRewardsScreen
+                        ? DecisionKind.Reward
+                        : null;
+                if (kind == null) return;
                 int slot = (int)____potionSlotIndex;
                 if (____player.PotionSlots[slot] is { } potion &&
-                    StartRoom(DecisionKind.Shop, Verb.DiscardPotion, ordinal: slot) is { } ticket)
+                    StartRoom(kind.Value, Verb.DiscardPotion, ordinal: slot) is { } ticket)
                     attempt = new(ticket, potion, ____player, slot);
             });
             __state = attempt;

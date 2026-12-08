@@ -175,7 +175,6 @@ internal static class ShopReviewView
         var first = steps.FirstOrDefault(s => Get(s, "kind").ToString() == "Shop");
         if (first.ValueKind != JsonValueKind.Object) first = steps[0];
         var floorStr = Get(first, "floor").ToString();
-        int floorNum = int.TryParse(floorStr, out int fVal) ? fVal : 0;
 
         var (_, body, _) = ReviewTheme.CreateOverlay(
             host,
@@ -184,6 +183,17 @@ internal static class ShopReviewView
             new Vector2(1060, 680),
             theme,
             layerOrder: 105);
+
+        RenderEmbedded(body, journalPath, runId, character, steps, allRawSteps);
+    }
+
+    internal static void RenderEmbedded(VBoxContainer body, string journalPath, string runId, string character, JsonElement[] steps, JsonElement[]? allRawSteps = null)
+    {
+        if (steps.Length == 0) return;
+        var first = steps.FirstOrDefault(s => Get(s, "kind").ToString() == "Shop");
+        if (first.ValueKind != JsonValueKind.Object) first = steps[0];
+        var floorStr = Get(first, "floor").ToString();
+        int floorNum = int.TryParse(floorStr, out int fVal) ? fVal : 0;
 
         // Top section: Opening shelf card
         var shelf = Get(first, "shopOpening");

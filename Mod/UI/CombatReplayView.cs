@@ -163,11 +163,11 @@ internal static class CombatReplayView
             var modeBar = new HBoxContainer();
             modeBar.AddThemeConstantOverride("separation", 8);
             body.AddChild(modeBar);
-            modeBar.AddChild(ReviewTheme.MakeLabel(T("推演起点：", "Takeover Start:"), 13, ReviewTheme.Muted));
-            fullBtn = new Button { Text = T("从第 1 回合整场重打", "Full Replay (Turn 1)") };
-            midBtn = new Button { Text = T($"从第 {focusTurn} 回合接管", $"Take Over from Turn {focusTurn}") };
-            modeBar.AddChild(fullBtn);
+            modeBar.AddChild(ReviewTheme.MakeLabel(T("推演范围：", "Takeover Scope:"), 13, ReviewTheme.Muted));
+            midBtn = new Button { Text = T($"自当前第 {focusTurn} 回合接管", $"From Current Turn {focusTurn}") };
+            fullBtn = new Button { Text = T("改从第 1 回合整场重打", "Restart Full Fight (Turn 1)") };
             modeBar.AddChild(midBtn);
+            modeBar.AddChild(fullBtn);
         }
 
         var contentHost = new VBoxContainer { SizeFlagsVertical = Control.SizeFlags.ExpandFill, SizeFlagsHorizontal = Control.SizeFlags.ExpandFill };
@@ -214,8 +214,8 @@ internal static class CombatReplayView
                 fromTurn > 1
                     ? T($"正在后台静音引擎中先复现第 1~{fromTurn - 1} 回合实战，再由模型自第 {fromTurn} 回合接管...",
                         $"Replaying turns 1-{fromTurn - 1} then handing off to model at turn {fromTurn}...")
-                    : T("正在后台静音引擎中由模型接管重打本场战斗（首次预热约 25 秒，后续场次约 5~8 秒）...",
-                        "Running model takeover in warm headless engine (~25s first time, ~5-8s afterwards)..."),
+                    : T("正在后台静音引擎中由模型接管推演本场战斗...",
+                        "Running model takeover in headless engine..."),
                 15, ReviewTheme.Gold, wrap: true);
             statusCard.AddChild(statusLbl);
             contentHost.AddChild(statusCard);

@@ -162,6 +162,15 @@ internal static class ModelTakeover
         static bool Prefix() => !inShopTakeover;
     }
 
+    [HarmonyPatch(typeof(CardPileCmd), nameof(CardPileCmd.RemoveFromDeck), typeof(IReadOnlyList<CardModel>), typeof(bool))]
+    private static class ShopRemovePreviewHook
+    {
+        static void Prefix(ref bool showPreview)
+        {
+            if (inShopTakeover) showPreview = false;
+        }
+    }
+
     private sealed class TurnLog
     {
         public int Turn { get; init; }
@@ -322,7 +331,13 @@ internal static class ModelTakeover
                         try { RunManager.Instance.CleanUp(graceful: false); } catch { }
                         SelectionCapture.Clear();
                         pendingChoices.Clear();
-                        workerWriter.WriteLine(JsonSerializer.Serialize(new { type = "done", ok = false, error = ex.Message }));
+                        string errDetail = ex.Message;
+                        if (ex.StackTrace is { } st)
+                        {
+                            var topFrames = string.Join(" <- ", st.Split('\n', StringSplitOptions.RemoveEmptyEntries).Take(3).Select(s => s.Trim()));
+                            if (topFrames.Length > 0) errDetail += " | " + topFrames;
+                        }
+                        workerWriter.WriteLine(JsonSerializer.Serialize(new { type = "done", ok = false, error = errDetail }));
                     }
                     continue;
                 }
@@ -1113,7 +1128,7 @@ internal static class ModelTakeover
                              selDecision.Actions[selRow].Verb == Verb.SelectCard &&
                              selDecision.Actions[selRow].Source.Card is { } removedCard)
                     {
-                        await CardPileCmd.RemoveFromDeck(removedCard);
+                        await CardPileCmd.RemoveFromDeck(removedCard, showPreview: false);
                         player.ExtraFields.CardShopRemovalsUsed++;
                         await PlayerCmd.LoseGold(price, player, GoldLossType.Spent);
                         removalEntry.SetUsed();

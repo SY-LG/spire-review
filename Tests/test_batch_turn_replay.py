@@ -316,6 +316,26 @@ class BatchTurnDiffTest(unittest.TestCase):
                 else:
                     sys.modules["infer"] = orig
 
+    def test_victory_diff_not_emitted_when_only_one_side_ended_combat(self):
+        p_ended = _make_snap()
+        p_ended["combatEnded"] = True
+        p_ended["victory"] = True
+        m_ongoing = _make_snap()
+        m_ongoing["combatEnded"] = False
+        m_ongoing["victory"] = False
+        diff, reasons = diff_post_turn_states(p_ended, m_ongoing)
+        self.assertTrue(diff)
+        self.assertIn("combat_ended_diff", reasons)
+        self.assertNotIn("victory_diff", reasons)
+
+        # When both ended combat with opposite outcomes, victory_diff IS emitted
+        m_lost = _make_snap()
+        m_lost["combatEnded"] = True
+        m_lost["victory"] = False
+        diff2, reasons2 = diff_post_turn_states(p_ended, m_lost)
+        self.assertTrue(diff2)
+        self.assertIn("victory_diff", reasons2)
+
     def test_prioritize_buffers_before_queue_ready_and_reports_miss(self):
         daemon = WarmReplayDaemon(Path("."), "dotnet", 0, 60.0)
         job = BatchTurnJob(daemon, Path("r.json"), Path("m.pt"), Path("o.json"), 1, 24.0)

@@ -633,6 +633,12 @@ def analyze(events, engine=None, *, shop_branches=False):
                     if dest is not None:
                         pending_map = step, act, dest, row
             step.update(actual=player, rows=d["rows"])
+            if (d["kind"] == "Reward" and player.get("status") == "unmatched_input"
+                    and any(e["kind"] == "room_declined" for _, e in actions.get((segment, event.get("action")), []))):
+                # Clicking a blocked reward (e.g., PotionReward when belt is full) is rejected by the game as a no-op.
+                steps.pop()
+                last_step = d["step"]
+                continue
             if room and len(steps) >= 2:
                 prev_s = steps[-2]
                 cur_sig = (segment, event.get("floor"), d["kind"],

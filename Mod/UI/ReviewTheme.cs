@@ -322,12 +322,12 @@ internal static class ReviewTheme
 
     internal static Button MakeAccentButton(string text, Color accent)
     {
-        var btn = new Button { Text = text };
+        var btn = new Button { Text = text, FocusMode = Control.FocusModeEnum.None };
         var normal = Box(new Color(accent.R, accent.G, accent.B, 0.18f), new Color(accent.R, accent.G, accent.B, 0.65f), 6, 1, 12, 6);
         var hover = Box(new Color(accent.R, accent.G, accent.B, 0.30f), accent, 6, 1, 12, 6);
         btn.AddThemeStyleboxOverride("normal", normal);
         btn.AddThemeStyleboxOverride("hover", hover);
-        btn.AddThemeStyleboxOverride("focus", hover);
+        btn.AddThemeStyleboxOverride("focus", normal);
         btn.AddThemeColorOverride("font_color", Cream);
         btn.AddThemeColorOverride("font_hover_color", Colors.White);
         return btn;
