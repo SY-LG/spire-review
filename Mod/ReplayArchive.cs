@@ -89,11 +89,13 @@ public static partial class Recorder
             return;
         try
         {
-            int floor = save.FloorReached;
+            bool isPost = save.PreFinishedRoom != null;
+            // SaveRun(null) fires after AddVisitedMapCoord but before MapPointHistory appends the new room,
+            // so a pre-room save enters floor (FloorReached + 1), while a post-room save belongs to FloorReached.
+            int floor = isPost ? save.FloorReached : save.FloorReached + 1;
             if (floor <= 0) return;
             string destDir = Path.Combine(currentReviewDir, "saves", currentRunId);
             Directory.CreateDirectory(destDir);
-            bool isPost = save.PreFinishedRoom != null;
             string dest = Path.Combine(destDir, isPost ? $"floor{floor}.post.run.json" : $"floor{floor}.run.json");
             byte[] bytes = JsonSerializer.SerializeToUtf8Bytes(save, JsonSerializationUtility.GetTypeInfo<SerializableRun>());
             File.WriteAllBytes(dest, bytes);
