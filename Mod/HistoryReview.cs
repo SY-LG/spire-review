@@ -494,16 +494,16 @@ internal sealed class HistoryReader(Node screen, NButton button, string journal,
         var pickerSlot = new HBoxContainer { SizeFlagsHorizontal = Control.SizeFlags.ExpandFill };
         var picker = new OptionButton { SizeFlagsHorizontal = Control.SizeFlags.ExpandFill, ClipText = true };
         pickerSlot.AddChild(picker);
-        var previous = new Button { Text = ReviewI18n.T("◀ 上步", "◀ Prev"), CustomMinimumSize = new Vector2(76, 0) };
-        var next = new Button { Text = ReviewI18n.T("下步 ▶", "Next ▶"), CustomMinimumSize = new Vector2(76, 0) };
+        var previous = new Button { Text = ReviewI18n.T("◀ 上一步", "◀ Prev"), CustomMinimumSize = new Vector2(82, 0) };
+        var next = new Button { Text = ReviewI18n.T("下一步 ▶", "Next ▶"), CustomMinimumSize = new Vector2(82, 0) };
         var diffFilter = new OptionButton { CustomMinimumSize = new Vector2(156, 0), ClipText = true };
         diffFilter.AddItem(ReviewI18n.T($"全部分歧 ({diffs})", $"All Diff ({diffs})"), 0);
         diffFilter.AddItem(ReviewI18n.T($"局内分歧 ({combatDiffs})", $"Combat ({combatDiffs})"), 1);
         diffFilter.AddItem(ReviewI18n.T($"局外分歧 ({macroDiffs})", $"Macro ({macroDiffs})"), 2);
         diffFilter.Select(Math.Clamp(diffScope, 0, 2));
-        var prevDiff = ReviewTheme.MakeAccentButton(ReviewI18n.T("◀ 上分歧", "◀ Diff"), ReviewTheme.DisagreeRed);
+        var prevDiff = ReviewTheme.MakeAccentButton(ReviewI18n.T("◀ 上一处", "◀ Diff"), ReviewTheme.DisagreeRed);
         prevDiff.CustomMinimumSize = new Vector2(92, 0);
-        var nextDiff = ReviewTheme.MakeAccentButton(ReviewI18n.T("下分歧 ▶", "Diff ▶"), ReviewTheme.DisagreeRed);
+        var nextDiff = ReviewTheme.MakeAccentButton(ReviewI18n.T("下一处 ▶", "Diff ▶"), ReviewTheme.DisagreeRed);
         nextDiff.CustomMinimumSize = new Vector2(92, 0);
         var contextActionSlot = new HBoxContainer { CustomMinimumSize = new Vector2(132, 0) };
         var mapButton = ReviewTheme.MakeAccentButton(ReviewI18n.T("查看当时地图", "View Map"), ReviewTheme.Gold);
@@ -823,10 +823,12 @@ internal sealed class HistoryReader(Node screen, NButton button, string journal,
             for (int r = 0; r < rawSteps.Length; r++)
             {
                 var st = rawSteps[r];
-                if (Get(st, "floor").ToString() != floorStr || Get(st, "kind").ToString() != "Combat") continue;
-                if (!Get(st, "turn").TryGetInt32(out int tn) || tn <= 0) continue;
-                int fl = Get(st, "floor").TryGetInt32(out int fv) ? fv : 0;
-                int cb = Get(st, "combat").TryGetInt32(out int cv) ? cv : 0;
+                if (Get(st, "floor").ToString() != floorStr || Get(st, "kind").ToString() is not ("Combat" or "CardSelect")) continue;
+                var tnEl = Get(st, "turn");
+                var cbEl = Get(st, "combat");
+                if (tnEl.ValueKind != JsonValueKind.Number || !tnEl.TryGetInt32(out int tn) || tn <= 0) continue;
+                if (cbEl.ValueKind != JsonValueKind.Number || !cbEl.TryGetInt32(out int cb) || cb <= 0) continue;
+                int fl = Get(st, "floor").ValueKind == JsonValueKind.Number && Get(st, "floor").TryGetInt32(out int fv) ? fv : 0;
                 if (!seenTurns.Add((fl, cb, tn))) continue;
                 bool hasDiff = false;
                 for (int k = r; k < rawSteps.Length; k++)

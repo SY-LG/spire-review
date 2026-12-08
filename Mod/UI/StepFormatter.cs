@@ -757,6 +757,7 @@ internal static class StepFormatter
                 "Shop" => shopPhase,
                 "Combat" => combatPhase,
                 "Reward" or "CardReward" => room is "Monster" or "Elite" or "Boss" || prior == combatPhase || prior == postReward ? postReward : roomReward,
+                "CardSelect" when Get(s, "combat").ValueKind == JsonValueKind.Number && Get(s, "turn").ValueKind == JsonValueKind.Number => combatPhase,
                 "CardSelect" when prior == combatPhase || prior == postReward || prior == shopPhase || prior == eventPhase || prior == restPhase || prior == roomReward => prior,
                 "CardSelect" => room switch { "Shop" => shopPhase, "Event" => eventPhase, "RestSite" => restPhase, _ => T("选牌", "Card Select") },
                 _ => Kind(s)

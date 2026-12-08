@@ -544,7 +544,48 @@ def analyze(events, engine=None, *, shop_branches=False):
     for e in events:
         if e["kind"] == "room_submitted" and e["data"].get("kind") == "Map":
             map_votes[e["segment"], e["floor"]] += 1
-    total_frames = sum(1 for e in events if e["kind"] == "decision_frame")
+    # Drop intermediate CardReward peek-and-skip cycles when the exact same card offer is re-opened later in the same reward screen.
+    skip_frame_positions = set()
+    block_card_rewards = defaultdict(list)  # (segment, floor, offer_sig) -> list of (pos, prev_reward_pos, is_skip)
+    last_reward_open = None  # (pos, segment, floor)
+    for pos, e in enumerate(events):
+        if e["kind"] != "decision_frame":
+            continue
+        dk = e["data"].get("kind")
+        eseg, efl = e.get("segment"), e.get("floor")
+        if dk in ("Map", "Combat"):
+            block_card_rewards.clear()
+            last_reward_open = None
+            continue
+        p_act, _ = actual(e, actions, choices)
+        if dk == "Reward":
+            rows_e = e["data"].get("rows") or []
+            p_rows = p_act.get("rows") or []
+            if (p_act.get("status") == "confirmed" and len(p_rows) == 1
+                    and 0 <= p_rows[0] < len(rows_e) and rows_e[p_rows[0]].get("label") == "CardReward"):
+                last_reward_open = (pos, eseg, efl)
+            else:
+                last_reward_open = None
+        elif dk == "CardReward":
+            rows_e = e["data"].get("rows") or []
+            offer_sig = tuple(r.get("label") for r in rows_e if r.get("kind") == "Card")
+            p_rows = p_act.get("rows") or []
+            is_skip = (p_act.get("status") == "confirmed" and len(p_rows) == 1
+                       and 0 <= p_rows[0] < len(rows_e) and rows_e[p_rows[0]].get("label") == "Skip")
+            prev_r = last_reward_open[0] if (last_reward_open and last_reward_open[1] == eseg and last_reward_open[2] == efl) else None
+            last_reward_open = None
+            if offer_sig:
+                entries = block_card_rewards[(eseg, efl, offer_sig)]
+                for old_pos, old_rpos, old_skip in entries:
+                    if old_skip:
+                        skip_frame_positions.add(old_pos)
+                        if old_rpos is not None:
+                            skip_frame_positions.add(old_rpos)
+                entries.append((pos, prev_r, is_skip))
+        else:
+            last_reward_open = None
+
+    total_frames = sum(1 for pos, e in enumerate(events) if e["kind"] == "decision_frame" and pos not in skip_frame_positions)
     done_frames = 0
     if engine is not None and total_frames > 0:
         print(f"PROGRESS 0/{total_frames} 0 analyzing", file=sys.stderr, flush=True)
@@ -564,6 +605,9 @@ def analyze(events, engine=None, *, shop_branches=False):
                 or (kind == "choice_result" and (segment, event["data"]["choice"]) not in represented_choices)):
             group = None
         if kind != "decision_frame":
+            continue
+        if pos in skip_frame_positions:
+            last_step = event["data"]["step"]
             continue
         prior_map, pending_map = pending_map, None
         done_frames += 1
