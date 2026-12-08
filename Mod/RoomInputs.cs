@@ -120,6 +120,7 @@ public static partial class Recorder
 
     private static string? RoomLabel(LegalAction row) => row.Source.Object switch
     {
+        IReadOnlyList<CardModel> bundle => string.Join("|", bundle.Select(c => c.Id.Entry + (c.CurrentUpgradeLevel > 0 ? "+" + c.CurrentUpgradeLevel : ""))),
         RelicModel relic => relic.Id.Entry,
         CardModel c => c.Id.Entry,
         MerchantCardEntry e => e.CreationResult?.Card.Id.Entry,
@@ -373,6 +374,27 @@ public static partial class Recorder
                 task, __instance._options.Count + index);
         }
         static void Postfix(Offer? __state) => ConfirmOffer(__state);
+    }
+
+    [HarmonyPatch(typeof(NChooseABundleSelectionScreen), "ConfirmSelection")]
+    private static class BundleConfirm
+    {
+        static void Prefix(NChooseABundleSelectionScreen __instance, out Ticket? __state)
+        {
+            __state = null;
+            if (writer == null || __instance._selectedBundle?.Bundle is not { } bundle) return;
+            __state = StartRoom(DecisionKind.Bundle, Verb.ChooseOption, bundle);
+        }
+        static void Postfix(NChooseABundleSelectionScreen __instance, Ticket? __state) =>
+            FinishRoom(__state, __instance._completionSource.Task.IsCompletedSuccessfully);
+    }
+
+    [HarmonyPatch(typeof(NChooseABundleSelectionScreen), "OnSkipButtonReleased")]
+    private static class BundleSkip
+    {
+        static void Prefix(out Ticket? __state) => __state = StartRoom(DecisionKind.Bundle, Verb.Skip);
+        static void Postfix(NChooseABundleSelectionScreen __instance, Ticket? __state) =>
+            FinishRoom(__state, __instance._completionSource.Task.IsCompletedSuccessfully);
     }
 
     [HarmonyPatch(typeof(MegaCrit.Sts2.Core.Nodes.Screens.Overlays.NOverlayStack), "Push")]

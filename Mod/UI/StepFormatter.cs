@@ -158,6 +158,7 @@ internal static class StepFormatter
         "Shop" => T("商店", "Shop"),
         "Reward" => T("奖励", "Reward"),
         "CardReward" => T("选卡奖励", "Card Reward"),
+        "Bundle" => T("选卡包", "Choose Bundle"),
         _ => T("记录缺口", "Gap")
     };
 
@@ -283,6 +284,16 @@ internal static class StepFormatter
                 name = Get(Items(Get(s, "candidates")).FirstOrDefault(c => Get(c, "row").ToString() == n.ToString()), "card").ToString();
             if (name.Length == 0 && Get(row, "kind").ToString() == "PotionSlot" && Get(row, "source").TryGetInt32(out int potion))
                 name = T($"药水槽 {potion + 1}", $"Potion Slot {potion + 1}");
+            else if (Get(row, "kind").ToString() == "Bundle" && name.Length > 0)
+            {
+                name = string.Join(" + ", name.Split('|').Select(tok =>
+                {
+                    int plus = tok.IndexOf('+');
+                    string cid = plus >= 0 ? tok[..plus] : tok;
+                    string suf = plus >= 0 ? tok[plus..] : "";
+                    return Loc("cards", cid + ".title", cid) + suf;
+                }));
+            }
             else if (name.Length > 0)
                 name = ItemName(name);
         }
