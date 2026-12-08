@@ -129,8 +129,10 @@ internal static class CombatReplayView
         info.ArgumentList.Add(IdleTimeoutSeconds());
 
         using var proc = Process.Start(info) ?? throw new IOException("Failed to launch combat_replay.py --shop-save");
+        var stdoutTask = proc.StandardOutput.ReadToEndAsync();
         string err = proc.StandardError.ReadToEnd();
         proc.WaitForExit();
+        stdoutTask.Wait();
         if (proc.ExitCode != 0 || !File.Exists(cachePath))
             throw new InvalidOperationException(err.Trim().Split('\n').TakeLast(4).Aggregate("", (s, l) => s + l + " "));
 
@@ -197,9 +199,10 @@ internal static class CombatReplayView
                 try
                 {
                     using var doc = JsonDocument.Parse(File.ReadAllBytes(cachePath));
-                    if (MatchesCurrentModel(doc.RootElement, character))
+                    if (MatchesCurrentModel(doc.RootElement, character) &&
+                        Get(doc.RootElement, "status").ToString() == "completed")
                     {
-                        RenderComparison(contentHost, playerCombatSteps, doc.RootElement.Clone(), focusTurn, fromTurn);
+                        RenderComparison(contentHost, playerCombatSteps, doc.RootElement.Clone(), focusTurn, fromTurn, () => LoadMode(fromTurn));
                         return;
                     }
                 }
@@ -242,7 +245,7 @@ internal static class CombatReplayView
                 body.RemoveChild(child);
                 child.QueueFree();
             }
-            RenderComparison(body, playerCombatSteps, modelData, focusTurn, fromTurn);
+            RenderComparison(body, playerCombatSteps, modelData, focusTurn, fromTurn, onRetry);
         }
         catch (Exception ex)
         {
@@ -320,8 +323,10 @@ internal static class CombatReplayView
         info.ArgumentList.Add(IdleTimeoutSeconds());
 
         using var proc = Process.Start(info) ?? throw new IOException("Failed to launch combat_replay.py");
+        var stdoutTask = proc.StandardOutput.ReadToEndAsync();
         string err = proc.StandardError.ReadToEnd();
         proc.WaitForExit();
+        stdoutTask.Wait();
         if (proc.ExitCode != 0 || !File.Exists(cachePath))
             throw new InvalidOperationException(err.Trim().Split('\n').TakeLast(4).Aggregate("", (s, l) => s + l + " "));
 
@@ -329,7 +334,7 @@ internal static class CombatReplayView
         return doc.RootElement.Clone();
     }
 
-    private static void RenderComparison(VBoxContainer body, JsonElement[] playerSteps, JsonElement modelData, int focusTurn, int fromTurn)
+    private static void RenderComparison(VBoxContainer body, JsonElement[] playerSteps, JsonElement modelData, int focusTurn, int fromTurn, Action? onRetry = null)
     {
         // Aggregate player turns from recorded steps
         var playerTurns = new SortedDictionary<int, List<JsonElement>>();
@@ -393,7 +398,30 @@ internal static class CombatReplayView
         mHead.AddChild(ReviewTheme.MakeLabel(
             effectiveFromTurn > 1 ? T($"模型自第 {effectiveFromTurn} 回合接管", $"Model Takeover (T{effectiveFromTurn}+)") : T("模型整场重打", "Model Full Takeover"),
             15, ReviewTheme.ModelPurple));
-        mHead.AddChild(ReviewTheme.MakePill(mVictory ? T("胜利", "Victory") : T("战败", "Defeat"), mVictory ? ReviewTheme.AgreeGreen : ReviewTheme.DisagreeRed, 12));
+        string mStatus = Get(modelData, "status").ToString();
+        bool isAborted = mStatus != "completed";
+        string abortReason = Get(modelData, "abortReason").ToString();
+        string abortLabel = abortReason switch
+        {
+            "max_steps_reached" => T("达到动作上限中止", "Stopped at Step Cap"),
+            "turn_advance_timeout" => T("换回合超时中止", "Turn Advance Timeout"),
+            "settle_timeout" => T("回合结算超时中止", "Settle Timeout"),
+            _ => T("推演中途终止", "Takeover Aborted")
+        };
+        if (isAborted)
+        {
+            mHead.AddChild(ReviewTheme.MakePill(abortLabel, ReviewTheme.EnergyOrange, 12));
+            if (onRetry != null)
+            {
+                var retryBtn = ReviewTheme.MakeAccentButton(T("重新推演", "Retry"), ReviewTheme.ModelPurple);
+                retryBtn.Pressed += onRetry;
+                mHead.AddChild(retryBtn);
+            }
+        }
+        else
+        {
+            mHead.AddChild(ReviewTheme.MakePill(mVictory ? T("胜利", "Victory") : T("战败", "Defeat"), mVictory ? ReviewTheme.AgreeGreen : ReviewTheme.DisagreeRed, 12));
+        }
         mBox.AddChild(mHead);
         var mFlow = new HFlowContainer();
         mFlow.AddThemeConstantOverride("h_separation", 8);

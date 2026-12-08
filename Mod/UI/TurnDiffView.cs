@@ -131,8 +131,16 @@ internal static class TurnDiffView
                     if (proc == null) return;
                     string outTxt = proc.StandardOutput.ReadToEnd();
                     proc.WaitForExit(10000);
-                    if (proc.ExitCode == 0 && outTxt.Contains("true", StringComparison.OrdinalIgnoreCase))
-                        return;
+                    if (proc.ExitCode == 0 && !string.IsNullOrWhiteSpace(outTxt))
+                    {
+                        try
+                        {
+                            using var doc = JsonDocument.Parse(outTxt);
+                            if (Get(doc.RootElement, "prioritized").ValueKind == JsonValueKind.True)
+                                return;
+                        }
+                        catch { }
+                    }
                     Thread.Sleep(400);
                 }
             }

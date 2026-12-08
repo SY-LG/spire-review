@@ -539,6 +539,29 @@ internal sealed class HistoryReader(Node screen, NButton button, string journal,
             nextDiff.Disabled = current < 0 || !pool.Any(d => d > current);
         }
 
+        static (string PillText, Color PillColor, string TagText) ClassifyTurnDiff(bool hasStepDiff, bool hasRes, JsonElement res)
+        {
+            if (!hasStepDiff)
+                return (ReviewI18n.T("全程与模型一致", "Fully Agreed"), ReviewTheme.AgreeGreen, ReviewI18n.T(" [一致]", " [OK]"));
+            if (!hasRes)
+                return (ReviewI18n.T("待深度分析", "Pending Analysis"), ReviewTheme.Muted, ReviewI18n.T(" [待分析]", " [Pending]"));
+            string st = Get(res, "status").ToString();
+            if (st is "" or "ok")
+            {
+                bool isDiff = Get(res, "isDiff").ValueKind == JsonValueKind.True;
+                return isDiff
+                    ? (ReviewI18n.T("存在回合分歧", "Turn Diff"), ReviewTheme.DisagreeRed, ReviewI18n.T(" [回合分歧]", " [Turn Diff]"))
+                    : (ReviewI18n.T("★ 全状态等价", "★ State Equivalent"), ReviewTheme.AgreeGreen, ReviewI18n.T(" [全状态等价]", " [Equiv]"));
+            }
+            return st switch
+            {
+                "baseline_failed" => (ReviewI18n.T("基线录像异常", "Baseline Skipped"), ReviewTheme.EnergyOrange, ReviewI18n.T(" [基线异常]", " [Err]")),
+                "missing_replay" => (ReviewI18n.T("缺少战斗录像", "Missing Replay"), ReviewTheme.Muted, ReviewI18n.T(" [缺录像]", " [No Replay]")),
+                "aborted" => (ReviewI18n.T("重放中途终止", "Replay Aborted"), ReviewTheme.EnergyOrange, ReviewI18n.T(" [中止]", " [Aborted]")),
+                _ => (ReviewI18n.T("分析失败", "Analysis Failed"), ReviewTheme.EnergyOrange, ReviewI18n.T(" [失败]", " [Failed]")),
+            };
+        }
+
         void RenderByTurn(int turnListIdx)
         {
             if ((uint)turnListIdx >= currentFloorTurns.Count) return;
@@ -565,16 +588,8 @@ internal sealed class HistoryReader(Node screen, NButton button, string journal,
                 ReviewI18n.T($"按回合复盘 · 第 {info.Turn} 回合", $"By-Turn Review · Turn {info.Turn}"),
                 16, ReviewTheme.Gold));
 
-            if (!info.HasStepDiff)
-                rightHead.AddChild(ReviewTheme.MakePill(ReviewI18n.T("全程与模型一致", "Fully Agreed"), ReviewTheme.AgreeGreen, 12));
-            else if (hasResult && resStatus == "baseline_failed")
-                rightHead.AddChild(ReviewTheme.MakePill(ReviewI18n.T("基线录像异常", "Baseline Skipped"), ReviewTheme.EnergyOrange, 12));
-            else if (hasResult && Get(turnRes, "isDiff").ValueKind == JsonValueKind.True)
-                rightHead.AddChild(ReviewTheme.MakePill(ReviewI18n.T("存在回合分歧", "Turn Diff"), ReviewTheme.DisagreeRed, 12));
-            else if (hasResult)
-                rightHead.AddChild(ReviewTheme.MakePill(ReviewI18n.T("★ 全状态等价", "★ State Equivalent"), ReviewTheme.AgreeGreen, 12));
-            else
-                rightHead.AddChild(ReviewTheme.MakePill(ReviewI18n.T("待深度分析", "Pending Analysis"), ReviewTheme.Muted, 12, ReviewTheme.CardInnerBg));
+            var (pillText, pillColor, _) = ClassifyTurnDiff(info.HasStepDiff, hasResult, turnRes);
+            rightHead.AddChild(ReviewTheme.MakePill(pillText, pillColor, 12, pillColor == ReviewTheme.Muted ? ReviewTheme.CardInnerBg : null));
 
             // Player actions in this turn
             var playerTurnSteps = rawSteps.Where(st =>
@@ -631,16 +646,18 @@ internal sealed class HistoryReader(Node screen, NButton button, string journal,
                         12, ReviewTheme.Muted));
 
                 var reasons = Items(Get(turnRes, "reasons"));
+                bool statusOk = resStatus is "" or "ok";
                 if (reasons.Length > 0)
                 {
                     var rFlow = new HFlowContainer();
                     rFlow.AddThemeConstantOverride("h_separation", 6);
                     rFlow.AddThemeConstantOverride("v_separation", 4);
+                    Color reasonColor = statusOk ? ReviewTheme.DisagreeRed : ReviewTheme.EnergyOrange;
                     foreach (var r in reasons)
-                        rFlow.AddChild(ReviewTheme.MakePill(TurnDiffView.TranslateReason(r.ToString()), ReviewTheme.DisagreeRed, 11));
+                        rFlow.AddChild(ReviewTheme.MakePill(TurnDiffView.TranslateReason(r.ToString()), reasonColor, 11));
                     mBox.AddChild(rFlow);
                 }
-                else
+                else if (statusOk)
                 {
                     mBox.AddChild(ReviewTheme.MakeLabel(
                         ReviewI18n.T("回合末血量、格挡、Buff、遗物计数、药水、敌人及有序抽牌堆与玩家实战完全一致。", "Full post-turn state (HP, powers, relics, potions, ordered draw pile) is identical to actual play."),
@@ -711,15 +728,8 @@ internal sealed class HistoryReader(Node screen, NButton button, string journal,
             for (int idx = 0; idx < currentFloorTurns.Count; idx++)
             {
                 var t = currentFloorTurns[idx];
-                string tag;
-                if (!t.HasStepDiff) tag = ReviewI18n.T(" [一致]", " [OK]");
-                else if (turnMap.TryGetValue((t.Floor, t.Combat, t.Turn), out var tr))
-                {
-                    tag = Get(tr, "status").ToString() == "baseline_failed" ? ReviewI18n.T(" [基线异常]", " [Err]")
-                        : Get(tr, "isDiff").ValueKind == JsonValueKind.True ? ReviewI18n.T(" [回合分歧]", " [Turn Diff]")
-                        : ReviewI18n.T(" [全状态等价]", " [Equiv]");
-                }
-                else tag = ReviewI18n.T(" [待分析]", " [Pending]");
+                bool hasTr = turnMap.TryGetValue((t.Floor, t.Combat, t.Turn), out var tr);
+                var (_, _, tag) = ClassifyTurnDiff(t.HasStepDiff, hasTr, tr);
                 picker.AddItem(ReviewI18n.T($"第 {t.Turn} 回合{tag}", $"Turn {t.Turn}{tag}"), idx);
             }
             shopButton.Visible = false;

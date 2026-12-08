@@ -741,6 +741,16 @@ def analyze(events, engine=None, *, shop_branches=False):
             "steps": steps}
 
 
+def _hand_card_signature(c):
+    return (
+        c.get("card"),
+        c.get("level", 0),
+        c.get("cost"),
+        c.get("enchant") or "",
+        c.get("enchantAmount", 0),
+    )
+
+
 def annotate_combat_equivalence(steps):
     """Tag identical-card choices and same-turn reordered plays without altering model rankings."""
     for i, s in enumerate(steps):
@@ -757,7 +767,7 @@ def annotate_combat_equivalence(steps):
         a_row, r_row = rows[a_idx], rows[r_idx]
         if a_row.get("verb") != 3 or r_row.get("verb") != 3:
             continue
-        hand = {c.get("instance"): (c.get("card"), c.get("level", 0))
+        hand = {c.get("instance"): _hand_card_signature(c)
                 for c in (s.get("publicView") or {}).get("hand", []) if c.get("instance") is not None}
         a_card = hand.get(a_row.get("instance"))
         r_card = hand.get(r_row.get("instance"))
@@ -781,7 +791,7 @@ def annotate_combat_equivalence(steps):
             nr = nrows[ni]
             if nr.get("verb") != 3 or nr.get("targetId") != r_row.get("targetId"):
                 continue
-            nhand = {c.get("instance"): (c.get("card"), c.get("level", 0))
+            nhand = {c.get("instance"): _hand_card_signature(c)
                      for c in (nj.get("publicView") or {}).get("hand", []) if c.get("instance") is not None}
             if (nr.get("instance") == r_row.get("instance")
                     or (r_card is not None and nhand.get(nr.get("instance")) == r_card)):

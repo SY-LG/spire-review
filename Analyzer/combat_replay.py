@@ -192,7 +192,18 @@ def main():
         }, token=token)
         if not resp.get("ok"):
             sys.exit(resp.get("error", "Warm shop replay failed"))
-        print(json.dumps(resp["result"], ensure_ascii=False))
+        res = resp["result"]
+        if args.output:
+            print(json.dumps({
+                "status": res.get("status"),
+                "floor": res.get("floor"),
+                "startGold": res.get("startGold"),
+                "finalGold": res.get("finalGold"),
+                "stepsCount": len(res.get("steps") or []),
+                "elapsedSeconds": res.get("elapsedSeconds"),
+            }, ensure_ascii=False))
+        else:
+            print(json.dumps(res, ensure_ascii=False))
         return
 
     if not args.mcr:

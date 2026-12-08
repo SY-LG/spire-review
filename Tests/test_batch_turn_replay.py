@@ -184,6 +184,148 @@ class BatchTurnDiffTest(unittest.TestCase):
             daemon._acquire_slot(high_priority=True, time_scale=24.0)
         self.assertIn("boom_spawn", str(ctx.exception))
 
+    def test_identical_card_respects_cost_and_enchant(self):
+        from review import annotate_combat_equivalence
+        step = {
+            "kind": "Combat", "status": "analyzed", "agreesWithFirst": False,
+            "segment": 0, "combat": 1, "turn": 1, "recommendedRow": 1,
+            "actual": {"status": "confirmed", "rows": [0]},
+            "rows": [
+                {"verb": 3, "instance": 10, "targetId": 1},
+                {"verb": 3, "instance": 20, "targetId": 1},
+            ],
+            "publicView": {
+                "hand": [
+                    {"instance": 10, "card": "STRIKE", "level": 0, "cost": 0},
+                    {"instance": 20, "card": "STRIKE", "level": 0, "cost": 1, "enchant": "SHARP"},
+                ],
+            },
+        }
+        annotate_combat_equivalence([step])
+        self.assertNotIn("equivalentChoice", step)
+
+    def test_batch_job_includes_combat_card_select_and_ignores_out_of_combat(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            rep_dir = root / "reports"
+            rep_dir.mkdir()
+            mcr_dir = root / "replays" / "RUN_CS"
+            mcr_dir.mkdir(parents=True)
+            (mcr_dir / "floor3-combat1.mcr").write_bytes(b"mcr")
+            report_path = rep_dir / "rep.json"
+            report_path.write_text(json.dumps({
+                "runId": "RUN_CS",
+                "steps": [
+                    {"kind": "Combat", "floor": 3, "combat": 1, "turn": 1, "status": "analyzed", "agreesWithFirst": True},
+                    {"kind": "CardSelect", "floor": 3, "combat": 1, "turn": 1, "status": "analyzed", "agreesWithFirst": False},
+                    {"kind": "CardSelect", "floor": 4, "combat": None, "turn": None, "status": "analyzed", "agreesWithFirst": False},
+                ],
+            }), encoding="utf-8")
+            out_path = rep_dir / "turns-RUN_CS.json"
+            fake = _FakeDaemon("SHA_CS", {
+                ("floor3-combat1.mcr", 0, 0): {"baselinePostTurns": {"1": _make_snap(hp=50)}},
+                ("floor3-combat1.mcr", 1, 1): {"status": "turn_completed", "postTurnState": _make_snap(hp=48), "turns": []},
+            })
+            job = BatchTurnJob(fake, report_path, root / "m.pt", out_path, max_workers=1, time_scale=24.0)
+            job.run()
+            self.assertEqual(fake.exec_calls, 2)
+            res = json.loads(out_path.read_text(encoding="utf-8"))
+            self.assertEqual(res["totalCombatTurns"], 1)
+            self.assertEqual(res["checkedTurns"], 1)
+            self.assertEqual(res["turnDiffCount"], 1)
+
+    def test_batch_job_filters_stale_cached_turns_and_changed_mcr(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            rep_dir = root / "reports"
+            rep_dir.mkdir()
+            mcr_dir = root / "replays" / "RUN_CACHE"
+            mcr_dir.mkdir(parents=True)
+            (mcr_dir / "floor1-combat1.mcr").write_bytes(b"new_mcr_bytes")
+            report_path = rep_dir / "rep.json"
+            report_path.write_text(json.dumps({
+                "runId": "RUN_CACHE",
+                "steps": [
+                    {"kind": "Combat", "floor": 1, "combat": 1, "turn": 1, "status": "analyzed", "agreesWithFirst": False},
+                ],
+            }), encoding="utf-8")
+            out_path = rep_dir / "turns-RUN_CACHE.json"
+            out_path.write_text(json.dumps({
+                "modVersion": MOD_VERSION,
+                "runId": "RUN_CACHE",
+                "model": {"file": "m.pt", "sha256": "SHA_C"},
+                "turns": [
+                    {"floor": 29, "combat": 5, "turn": 3, "status": "ok", "isDiff": True, "reasons": ["hp(50->40)"]},
+                    {"floor": 1, "combat": 1, "turn": 1, "status": "ok", "isDiff": False, "reasons": [], "mcrSha": "old_sha_mismatch"},
+                ],
+            }), encoding="utf-8")
+            fake = _FakeDaemon("SHA_C", {
+                ("floor1-combat1.mcr", 0, 0): {"baselinePostTurns": {"1": _make_snap(hp=50)}},
+                ("floor1-combat1.mcr", 1, 1): {"status": "turn_completed", "postTurnState": _make_snap(hp=45), "turns": []},
+            })
+            job = BatchTurnJob(fake, report_path, root / "m.pt", out_path, max_workers=1, time_scale=24.0)
+            job.run()
+            self.assertEqual(fake.exec_calls, 2)
+            res = json.loads(out_path.read_text(encoding="utf-8"))
+            self.assertEqual(res["checkedTurns"], 1)
+            self.assertEqual(res["turnDiffCount"], 1)
+            self.assertEqual([(t["floor"], t["turn"]) for t in res["turns"]], [(1, 1)])
+
+    def test_get_engine_reloads_when_model_file_changes_at_same_path(self):
+        import types
+        with tempfile.TemporaryDirectory() as tmp:
+            mpath = Path(tmp) / "model.pt"
+            mpath.write_bytes(b"weights-v1")
+            load_calls = []
+
+            class _FakeModel:
+                def __init__(self, rf):
+                    self.reset_flags = rf
+
+            class _FakeEngine:
+                @staticmethod
+                def from_loaded_model(model, ux_guard=True, allow_auto_switch=False):
+                    return f"engine-{model.reset_flags}"
+
+            fake_infer = types.ModuleType("infer")
+            fake_infer.AdvisorEngine = _FakeEngine
+            fake_infer.resolve_device = lambda d: d
+
+            def _fake_load(p, device=None, vocab_dir=None):
+                load_calls.append(p.read_bytes())
+                return _FakeModel(len(load_calls))
+
+            fake_infer.load_model = _fake_load
+            orig = sys.modules.get("infer")
+            sys.modules["infer"] = fake_infer
+            try:
+                daemon = WarmReplayDaemon(Path("."), "dotnet", 0, 60.0)
+                e1, sha1, rf1 = daemon.get_engine(mpath)
+                e1b, sha1b, rf1b = daemon.get_engine(mpath)
+                self.assertEqual((e1, sha1, rf1), (e1b, sha1b, rf1b))
+                self.assertEqual(len(load_calls), 1)
+                mpath.write_bytes(b"weights-v2-changed")
+                e2, sha2, rf2 = daemon.get_engine(mpath)
+                self.assertNotEqual(sha1, sha2)
+                self.assertEqual(rf2, 2)
+                self.assertEqual(e2, "engine-2")
+                self.assertEqual(len(load_calls), 2)
+            finally:
+                if orig is None:
+                    sys.modules.pop("infer", None)
+                else:
+                    sys.modules["infer"] = orig
+
+    def test_prioritize_buffers_before_queue_ready_and_reports_miss(self):
+        daemon = WarmReplayDaemon(Path("."), "dotnet", 0, 60.0)
+        job = BatchTurnJob(daemon, Path("r.json"), Path("m.pt"), Path("o.json"), 1, 24.0)
+        # Early prioritize before queue_ready should buffer and return True
+        self.assertTrue(job.prioritize(5, 2, 3))
+        self.assertEqual(job.deferred_priorities, [(5, 2, 3)])
+        # Once queue is ready, missing target returns False
+        job.queue_ready = True
+        self.assertFalse(job.prioritize(9, 9, 9))
+
 
 if __name__ == "__main__":
     unittest.main()

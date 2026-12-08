@@ -637,9 +637,11 @@ internal static class ModelTakeover
         int safetyMaxSteps = 250;
         int turnsCompleted = 0;
         bool stoppedByTurnLimit = false;
+        string? abortReason = null;
         ulong overallStart = Time.GetTicksMsec();
         ulong overallLimitMs = (ulong)Math.Clamp(activeMaxSeconds, 30, 1800) * 1000UL;
         ulong lastProgressMs = overallStart;
+        int lastObservedTurn = player.PlayerCombatState?.TurnNumber ?? fromTurn;
         int consecutiveIdleFrames = 0;
 
         async Task<bool> TryHandlePendingChoice()
@@ -721,8 +723,14 @@ internal static class ModelTakeover
 
         while (!combatEnded && CombatManager.Instance.IsInProgress && step < safetyMaxSteps)
         {
-            MaybeHeartbeat("combat", player.PlayerCombatState?.TurnNumber ?? 1);
+            int liveTurn = player.PlayerCombatState?.TurnNumber ?? 1;
+            MaybeHeartbeat("combat", liveTurn);
             ulong nowMs = Time.GetTicksMsec();
+            if (liveTurn != lastObservedTurn)
+            {
+                lastObservedTurn = liveTurn;
+                lastProgressMs = nowMs;
+            }
             if (nowMs - overallStart > overallLimitMs)
                 throw new TimeoutException($"COMBAT_TIMEOUT_LIMIT:{activeMaxSeconds}");
             if (nowMs - lastProgressMs > 45000)
@@ -797,6 +805,7 @@ internal static class ModelTakeover
                     prob = bestProb
                 });
                 run.ActionQueueSet.EnqueueWithoutSynchronizing(new PlayCardAction(card, target));
+                lastProgressMs = Time.GetTicksMsec();
             }
             else if (act.Verb == Verb.UsePotion && act.Source.Kind == RefKind.PotionSlot &&
                      player.GetPotionAtSlotIndex(act.Source.Index) is { } potion)
@@ -813,6 +822,7 @@ internal static class ModelTakeover
                     prob = bestProb
                 });
                 run.ActionQueueSet.EnqueueWithoutSynchronizing(new UsePotionAction(potion, target, true));
+                lastProgressMs = Time.GetTicksMsec();
             }
             else if (act.Verb == Verb.DiscardPotion && act.Source.Kind == RefKind.PotionSlot)
             {
@@ -826,6 +836,7 @@ internal static class ModelTakeover
                     prob = bestProb
                 });
                 run.ActionQueueSet.EnqueueWithoutSynchronizing(new DiscardPotionGameAction(player, (uint)act.Source.Index, true));
+                lastProgressMs = Time.GetTicksMsec();
             }
             else
             {
@@ -837,6 +848,7 @@ internal static class ModelTakeover
                     prob = bestProb
                 });
                 run.ActionQueueSet.EnqueueWithoutSynchronizing(new EndPlayerTurnAction(player, currentTurn));
+                lastProgressMs = Time.GetTicksMsec();
 
                 ulong turnWait = Time.GetTicksMsec();
                 bool sentReady = false;
@@ -847,7 +859,10 @@ internal static class ModelTakeover
                 {
                     MaybeHeartbeat("enemy_turn", currentTurn);
                     if (await TryHandlePendingChoice())
+                    {
+                        lastProgressMs = Time.GetTicksMsec();
                         continue;
+                    }
                     if (!sentReady &&
                         run.ActionQueueSynchronizer.CombatState == ActionSynchronizerCombatState.EndTurnPhaseOne &&
                         run.ActionExecutor.CurrentlyRunningAction == null &&
@@ -857,6 +872,7 @@ internal static class ModelTakeover
                         {
                             sentReady = true;
                             run.ActionQueueSet.EnqueueWithoutSynchronizing(new ReadyToBeginEnemyTurnAction(player, null));
+                            lastProgressMs = Time.GetTicksMsec();
                         }
                     }
                     else
@@ -865,6 +881,16 @@ internal static class ModelTakeover
                     }
                     await tree.ToSignal(tree, SceneTree.SignalName.ProcessFrame);
                 }
+
+                if (!combatEnded && CombatManager.Instance.IsInProgress &&
+                    player.PlayerCombatState?.TurnNumber == currentTurn)
+                {
+                    abortReason = "turn_advance_timeout";
+                    break;
+                }
+
+                lastProgressMs = Time.GetTicksMsec();
+                lastObservedTurn = player.PlayerCombatState?.TurnNumber ?? (currentTurn + 1);
                 turnsCompleted++;
                 if (maxTurns > 0 && turnsCompleted >= maxTurns && !combatEnded && CombatManager.Instance.IsInProgress)
                 {
@@ -878,8 +904,21 @@ internal static class ModelTakeover
                     {
                         MaybeHeartbeat("settle", currentTurn);
                         if (await TryHandlePendingChoice())
+                        {
+                            lastProgressMs = Time.GetTicksMsec();
                             continue;
+                        }
                         await tree.ToSignal(tree, SceneTree.SignalName.ProcessFrame);
+                    }
+                    bool settled = combatEnded || !CombatManager.Instance.IsInProgress ||
+                        (player.PlayerCombatState?.TurnNumber > currentTurn &&
+                         run.ActionQueueSynchronizer.CombatState == ActionSynchronizerCombatState.PlayPhase &&
+                         run.ActionExecutor.CurrentlyRunningAction == null &&
+                         run.ActionQueueSet.IsEmpty);
+                    if (!settled)
+                    {
+                        abortReason = "settle_timeout";
+                        break;
                     }
                     stoppedByTurnLimit = !combatEnded;
                     break;
@@ -889,7 +928,10 @@ internal static class ModelTakeover
             await tree.ToSignal(tree, SceneTree.SignalName.ProcessFrame);
         }
 
-        if (!stoppedByTurnLimit)
+        if (!combatEnded && !stoppedByTurnLimit && abortReason == null && step >= safetyMaxSteps)
+            abortReason = "max_steps_reached";
+
+        if (!stoppedByTurnLimit && abortReason == null)
         {
             ulong endWait = Time.GetTicksMsec();
             while (!combatEnded && Time.GetTicksMsec() - endWait < 2000)
@@ -907,6 +949,7 @@ internal static class ModelTakeover
         var result = new
         {
             status = combatEnded ? "completed" : stoppedByTurnLimit ? "turn_completed" : "aborted",
+            abortReason,
             victory = combatWon || (finalHp > 0 && combatEnded),
             fromTurn,
             maxTurns,

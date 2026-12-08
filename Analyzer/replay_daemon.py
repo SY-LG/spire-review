@@ -375,10 +375,13 @@ class BatchTurnJob:
         self.pending_turns: list[tuple[int, int, int]] = []
         self.needed_combats: set[tuple[int, int]] = set()
         self.priority_combats: list[tuple[int, int]] = []
+        self.deferred_priorities: list[tuple[int, int, int]] = []
+        self.queue_ready = False
         self.baseline_state: dict[tuple[int, int], str] = {}
         self.baselines: dict[tuple[int, int], dict] = {}
         self.turn_results: dict[tuple[int, int, int], dict] = {}
         self.mcr_by_combat: dict[tuple[int, int], Path] = {}
+        self.mcr_sha_by_combat: dict[tuple[int, int], str] = {}
         self.total_combat_turns = 0
         self.run_id = ""
         self.model_sha = ""
@@ -458,21 +461,37 @@ class BatchTurnJob:
                 "error": self.error,
             }
 
-    def prioritize(self, floor: int, combat: int, turn: int = 0):
-        with self.cv:
-            if turn > 0:
-                key = (floor, combat, turn)
-                if key in self.pending_turns:
-                    self.pending_turns.remove(key)
-                    self.pending_turns.insert(0, key)
-            else:
-                matching = [k for k in self.pending_turns if k[0] == floor and k[1] == combat]
-                for k in reversed(matching):
-                    self.pending_turns.remove(k)
-                    self.pending_turns.insert(0, k)
-            if (floor, combat) in self.needed_combats and (floor, combat) not in self.priority_combats:
+    def _apply_prioritize_locked(self, floor: int, combat: int, turn: int = 0) -> bool:
+        moved = False
+        if turn > 0:
+            key = (floor, combat, turn)
+            if key in self.pending_turns:
+                self.pending_turns.remove(key)
+                self.pending_turns.insert(0, key)
+                moved = True
+            elif key in self.turn_results:
+                moved = True
+        else:
+            matching = [k for k in self.pending_turns if k[0] == floor and k[1] == combat]
+            for k in reversed(matching):
+                self.pending_turns.remove(k)
+                self.pending_turns.insert(0, k)
+                moved = True
+        if (floor, combat) in self.needed_combats:
+            if (floor, combat) not in self.priority_combats:
                 self.priority_combats.insert(0, (floor, combat))
-            self.cv.notify_all()
+            moved = True
+        return moved
+
+    def prioritize(self, floor: int, combat: int, turn: int = 0) -> bool:
+        with self.cv:
+            if not self.queue_ready:
+                self.deferred_priorities.append((floor, combat, turn))
+                return True
+            ok = self._apply_prioritize_locked(floor, combat, turn)
+            if ok:
+                self.cv.notify_all()
+            return ok
 
     def _write_snapshot(self, final_status: str) -> dict:
         ordered = [self.turn_results[k] for k in sorted(self.turn_results.keys())]
@@ -535,9 +554,15 @@ class BatchTurnJob:
             diff_turns_by_combat: dict[tuple[int, int], set[int]] = {}
             steps_per_turn: dict[tuple[int, int, int], int] = {}
             for s in report.get("steps") or []:
-                if s.get("kind") != "Combat" or not s.get("turn"):
+                kind = s.get("kind")
+                if not s.get("turn"):
                     continue
-                fl, cb, tn = int(s.get("floor") or 0), int(s.get("combat") or 0), int(s["turn"])
+                if kind == "Combat":
+                    fl, cb, tn = int(s.get("floor") or 0), int(s.get("combat") or 0), int(s["turn"])
+                elif kind == "CardSelect" and s.get("combat"):
+                    fl, cb, tn = int(s.get("floor") or 0), int(s.get("combat") or 0), int(s["turn"])
+                else:
+                    continue
                 combat_turns.setdefault((fl, cb), set()).add(tn)
                 steps_per_turn[(fl, cb, tn)] = steps_per_turn.get((fl, cb, tn), 0) + 1
                 if (s.get("status") == "analyzed" and s.get("agreesWithFirst") is False
@@ -558,11 +583,16 @@ class BatchTurnJob:
 
             self.total_combat_turns = sum(len(v) for v in combat_turns.values())
             work_combats = []
+            candidate_turns: set[tuple[int, int, int]] = set()
             for (fl, cb), dturns in sorted(diff_turns_by_combat.items()):
                 mcr = replays_dir / f"floor{fl}-combat{cb}.mcr"
                 if mcr.is_file():
+                    mcr_sha = hashlib.sha256(mcr.read_bytes()).hexdigest()[:16]
                     work_combats.append((fl, cb, mcr, sorted(dturns)))
                     self.mcr_by_combat[(fl, cb)] = mcr
+                    self.mcr_sha_by_combat[(fl, cb)] = mcr_sha
+                    for tn in dturns:
+                        candidate_turns.add((fl, cb, tn))
                 else:
                     for tn in sorted(dturns):
                         self.turn_results[(fl, cb, tn)] = {
@@ -580,8 +610,14 @@ class BatchTurnJob:
                             and prev_sha == self.model_sha
                             and version_gte(prev_doc.get("modVersion"), MIN_TURN_DIFF_VERSION)):
                         for item in prev_doc.get("turns") or []:
+                            key = (int(item["floor"]), int(item["combat"]), int(item["turn"]))
+                            if key not in candidate_turns:
+                                continue
+                            item_mcr_sha = item.get("mcrSha")
+                            if item_mcr_sha is not None and item_mcr_sha != self.mcr_sha_by_combat.get((key[0], key[1])):
+                                continue
                             if item.get("status", "ok") == "ok" and "missing_baseline" not in (item.get("reasons") or []):
-                                self.turn_results[(int(item["floor"]), int(item["combat"]), int(item["turn"]))] = item
+                                self.turn_results[key] = item
                 except Exception:
                     pass
 
@@ -593,6 +629,10 @@ class BatchTurnJob:
                     if (fl, cb, tn) not in self.turn_results
                 ]
                 self.needed_combats = {(fl, cb) for fl, cb, _ in self.pending_turns}
+                self.queue_ready = True
+                for p_fl, p_cb, p_tn in self.deferred_priorities:
+                    self._apply_prioritize_locked(p_fl, p_cb, p_tn)
+                self.deferred_priorities.clear()
                 self.total_tasks = max(1, len(self.needed_combats) + len(self.pending_turns))
 
             if not self.pending_turns:
@@ -714,6 +754,7 @@ class BatchTurnJob:
                                     "floor": fl, "combat": cb, "turn": tn,
                                     "status": st_str, "isDiff": is_diff, "reasons": reasons,
                                     "elapsedSeconds": task_elapsed,
+                                    "mcrSha": self.mcr_sha_by_combat.get((fl, cb)),
                                     "playerHpAfter": (p_snap or {}).get("state", {}).get("hp") if p_snap else None,
                                     "modelHpAfter": (m_snap or {}).get("state", {}).get("hp") if m_snap else None,
                                     "modelActions": t_actions,
@@ -786,13 +827,15 @@ class WarmReplayDaemon:
             return self.game_copy
 
     def get_engine(self, model_path: Path):
-        key = str(model_path.resolve())
+        resolved = model_path.resolve()
+        key = str(resolved)
+        sha = hashlib.sha256(resolved.read_bytes()).hexdigest()
         with self.model_lock:
-            if key not in self.models:
+            cached = self.models.get(key)
+            if cached is None or cached[1] != sha:
                 from infer import AdvisorEngine, load_model, resolve_device
-                model = load_model(model_path.resolve(), device=resolve_device("cpu"), vocab_dir=VENDOR / "vocab")
+                model = load_model(resolved, device=resolve_device("cpu"), vocab_dir=VENDOR / "vocab")
                 engine = AdvisorEngine.from_loaded_model(model, ux_guard=True, allow_auto_switch=False)
-                sha = hashlib.sha256(model_path.read_bytes()).hexdigest()
                 self.models[key] = (engine, sha, int(model.reset_flags))
             return self.models[key]
 
@@ -985,8 +1028,7 @@ class WarmReplayDaemon:
             job = self.batch_jobs.get(key)
         if not job:
             return False
-        job.prioritize(floor, combat, turn)
-        return True
+        return bool(job.prioritize(floor, combat, turn))
 
     def get_batch_status(self, output_path: Path) -> dict | None:
         key = str(output_path.resolve())
