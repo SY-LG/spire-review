@@ -48,12 +48,33 @@ public static partial class Recorder
         if (d?.Kind == DecisionKind.Event && run.CurrentRoom is EventRoom evRoom && evRoom.LocalMutableEvent is { } evModel)
         {
             eventVars = new Dictionary<string, object>();
+            void CopyVars(IEnumerable<KeyValuePair<string, object>>? src)
+            {
+                if (src == null) return;
+                foreach (var kv in src)
+                {
+                    if (kv.Value is StringVar sv)
+                        eventVars[kv.Key] = sv.StringValue ?? "";
+                    else if (kv.Value is DynamicVar dv)
+                        eventVars[kv.Key] = dv.BaseValue;
+                    else if (kv.Value is string s)
+                        eventVars[kv.Key] = s;
+                    else if (kv.Value is decimal or int or long or float or double or bool)
+                        eventVars[kv.Key] = kv.Value;
+                }
+            }
             foreach (var kv in evModel.DynamicVars)
             {
                 if (kv.Value is StringVar sv)
                     eventVars[kv.Key] = sv.StringValue ?? "";
                 else
                     eventVars[kv.Key] = kv.Value.BaseValue;
+            }
+            CopyVars(evModel.Description?.Variables);
+            if (evModel.CurrentOptions != null)
+            {
+                foreach (var opt in evModel.CurrentOptions)
+                    CopyVars(opt.Description?.Variables);
             }
         }
 

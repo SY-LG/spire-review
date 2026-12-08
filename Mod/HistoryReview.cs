@@ -631,9 +631,12 @@ internal sealed class HistoryReader(Node screen, NButton button, string journal,
             var tIdxList = new List<int>();
             for (int i = 0; i < steps.Length; i++)
             {
-                if (!Get(steps[i], "floor").TryGetInt32(out int fl) ||
-                    !Get(steps[i], "combat").TryGetInt32(out int cb) ||
-                    !Get(steps[i], "turn").TryGetInt32(out int tn)) continue;
+                var flEl = Get(steps[i], "floor");
+                var cbEl = Get(steps[i], "combat");
+                var tnEl = Get(steps[i], "turn");
+                if (flEl.ValueKind != JsonValueKind.Number || !flEl.TryGetInt32(out int fl) ||
+                    cbEl.ValueKind != JsonValueKind.Number || !cbEl.TryGetInt32(out int cb) ||
+                    tnEl.ValueKind != JsonValueKind.Number || !tnEl.TryGetInt32(out int tn)) continue;
                 var key = (fl, cb, tn);
                 if (!seenTurns.Add(key)) continue;
                 if (tMap.TryGetValue(key, out var tr) &&
@@ -1096,10 +1099,13 @@ internal sealed class HistoryReader(Node screen, NButton button, string journal,
         void JumpToDiffTarget(int target)
         {
             if (target < 0) return;
+            var flEl = Get(steps[target], "floor");
+            var cbEl = Get(steps[target], "combat");
+            var tnEl = Get(steps[target], "turn");
             if (diffScope == 3 && jumpToTurnHandler != null &&
-                Get(steps[target], "floor").TryGetInt32(out int fl) &&
-                Get(steps[target], "combat").TryGetInt32(out int cb) &&
-                Get(steps[target], "turn").TryGetInt32(out int tn))
+                flEl.ValueKind == JsonValueKind.Number && flEl.TryGetInt32(out int fl) &&
+                cbEl.ValueKind == JsonValueKind.Number && cbEl.TryGetInt32(out int cb) &&
+                tnEl.ValueKind == JsonValueKind.Number && tnEl.TryGetInt32(out int tn))
             {
                 jumpToTurnHandler(fl, cb, tn);
                 return;
