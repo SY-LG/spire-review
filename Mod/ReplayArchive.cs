@@ -83,6 +83,41 @@ public static partial class Recorder
         return null;
     }
 
+    internal static void ArchiveFloorSave(SerializableRun save)
+    {
+        if (PracticeBranch.IsActive || writer == null || string.IsNullOrEmpty(currentRunId) || string.IsNullOrEmpty(currentReviewDir))
+            return;
+        try
+        {
+            int floor = save.FloorReached;
+            if (floor <= 0) return;
+            string destDir = Path.Combine(currentReviewDir, "saves", currentRunId);
+            Directory.CreateDirectory(destDir);
+            bool isPost = save.PreFinishedRoom != null;
+            string dest = Path.Combine(destDir, isPost ? $"floor{floor}.post.run.json" : $"floor{floor}.run.json");
+            byte[] bytes = JsonSerializer.SerializeToUtf8Bytes(save, JsonSerializationUtility.GetTypeInfo<SerializableRun>());
+            File.WriteAllBytes(dest, bytes);
+        }
+        catch (Exception ex)
+        {
+            Log.Warn("SpireReview floor save archive skipped: " + ex.Message);
+        }
+    }
+
+    internal static string? FindArchivedFloorSave(string journalPath, string runId, int floor, bool postRoom = false)
+    {
+        string? reviewDir = Path.GetDirectoryName(journalPath);
+        if (string.IsNullOrEmpty(reviewDir) || floor <= 0) return null;
+        string dir = Path.Combine(reviewDir, "saves", runId);
+        if (postRoom)
+        {
+            string post = Path.Combine(dir, $"floor{floor}.post.run.json");
+            if (File.Exists(post)) return post;
+        }
+        string pre = Path.Combine(dir, $"floor{floor}.run.json");
+        return File.Exists(pre) ? pre : null;
+    }
+
     internal static string? FindArchivedShop(string journalPath, string runId, int floor)
     {
         string? reviewDir = Path.GetDirectoryName(journalPath);

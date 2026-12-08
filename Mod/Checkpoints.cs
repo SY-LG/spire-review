@@ -81,6 +81,7 @@ public static partial class Recorder
                             turn = MegaCrit.Sts2.Core.Combat.CombatManager.Instance.DebugOnlyGetState()?.RoundNumber }
                         : null;
                     checkpoint = new Checkpoint(segment, writer.Cursor, StoredFingerprint(save), boundary);
+                    ArchiveFloorSave(save);
                 });
             __state = checkpoint;
         }

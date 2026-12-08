@@ -116,7 +116,7 @@ public static partial class Recorder
             currentReviewDir = "";
             choices.Clear();
             ClearRoomInputs();
-            if (__instance.NetService.Type != NetGameType.Singleplayer || !ReviewConfig.Current.RecordingEnabled) return;
+            if (PracticeBranch.IsActive || __instance.NetService.Type != NetGameType.Singleplayer || !ReviewConfig.Current.RecordingEnabled) return;
             segment = Guid.NewGuid().ToString("N");
             string directory = System.IO.Path.Combine(ProjectSettings.GlobalizePath(
                 UserDataPathProvider.GetProfileScopedBasePath(SaveManager.Instance.CurrentProfileId)), "spire-review");

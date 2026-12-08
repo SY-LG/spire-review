@@ -419,10 +419,14 @@ internal sealed class HistoryReader(Node screen, NButton button, string journal,
         Action<int, int, int>? jumpToTurnHandler = null;
         Action? refreshTurnBtnCallback = null;
         Action? onTurnAnalysisUpdated = null;
+        Button? practiceBtn = null;
         if (overlay != null && GodotObject.IsInstanceValid(overlay) &&
             overlay.FindChild("HeaderActions", true, false) is HBoxContainer headerActions)
         {
             ClearChildren(headerActions);
+            practiceBtn = ReviewTheme.MakeAccentButton(ReviewI18n.T("▶ 从此步重玩", "▶ Play From Here"), ReviewTheme.AgreeGreen);
+            practiceBtn.CustomMinimumSize = new Vector2(138, 32);
+            headerActions.AddChild(practiceBtn);
             if (!string.IsNullOrEmpty(cachedReportPath) && File.Exists(cachedReportPath))
             {
                 var turnDiffBtn = ReviewTheme.MakeAccentButton(ReviewI18n.T("★ 深度回合分析", "★ Turn Diffs"), ReviewTheme.ModelPurple);
@@ -595,11 +599,106 @@ internal sealed class HistoryReader(Node screen, NButton button, string journal,
         int currentTurnIdx = -1;
         Action<int>? focusFloor = null;
 
+        void RefreshPracticeButton()
+        {
+            if (practiceBtn == null || !GodotObject.IsInstanceValid(practiceBtn)) return;
+            if (current < 0 || current >= steps.Length)
+            {
+                practiceBtn.Disabled = true;
+                return;
+            }
+            var cur = byTurnMode && (uint)currentTurnIdx < currentFloorTurns.Count
+                ? rawSteps[currentFloorTurns[currentTurnIdx].FirstRawIdx]
+                : steps[current];
+            int fl = Get(cur, "floor").ValueKind == JsonValueKind.Number && Get(cur, "floor").TryGetInt32(out int fv) ? fv : 0;
+            bool inCombat = byTurnMode || IsCombatStep(cur, phases[current]);
+            if (inCombat)
+            {
+                int cb = Get(cur, "combat").ValueKind == JsonValueKind.Number && Get(cur, "combat").TryGetInt32(out int cv) ? cv : 0;
+                bool hasMcr = Recorder.FindArchivedReplay(journal, id, fl, cb) != null;
+                practiceBtn.Disabled = !hasMcr;
+                practiceBtn.Text = hasMcr
+                    ? (byTurnMode ? ReviewI18n.T("▶ 从本回合重玩", "▶ Play Turn") : ReviewI18n.T("▶ 从此步重玩", "▶ Play Step"))
+                    : ReviewI18n.T("无本场录像", "No Replay");
+            }
+            else
+            {
+                string kindStr = Get(cur, "kind").ToString();
+                bool wantPost = kindStr is "Reward" or "CardReward" or "Map";
+                bool hasSave = Recorder.FindArchivedFloorSave(journal, id, fl, postRoom: wantPost) != null;
+                practiceBtn.Disabled = !hasSave;
+                practiceBtn.Text = hasSave
+                    ? ReviewI18n.T("▶ 从本层重玩", "▶ Play Floor")
+                    : ReviewI18n.T("无本层快照", "No Floor Save");
+            }
+            ReviewTheme.FitButtonText(practiceBtn, 13, 10, 20);
+        }
+
+        if (practiceBtn != null)
+        {
+            practiceBtn.Pressed += () =>
+            {
+                if (current < 0 || current >= steps.Length) return;
+                var cur = byTurnMode && (uint)currentTurnIdx < currentFloorTurns.Count
+                    ? rawSteps[currentFloorTurns[currentTurnIdx].FirstRawIdx]
+                    : steps[current];
+                int fl = Get(cur, "floor").ValueKind == JsonValueKind.Number && Get(cur, "floor").TryGetInt32(out int fv) ? fv : 0;
+                bool inCombat = byTurnMode || IsCombatStep(cur, phases[current]);
+                Action closeReview = () =>
+                {
+                    if (overlay != null && GodotObject.IsInstanceValid(overlay))
+                        overlay.QueueFree();
+                    overlay = null;
+                    body = null;
+                };
+                if (inCombat)
+                {
+                    int cb = Get(cur, "combat").ValueKind == JsonValueKind.Number && Get(cur, "combat").TryGetInt32(out int cv) ? cv : 0;
+                    int tn = byTurnMode && (uint)currentTurnIdx < currentFloorTurns.Count
+                        ? currentFloorTurns[currentTurnIdx].Turn
+                        : (Get(cur, "turn").ValueKind == JsonValueKind.Number && Get(cur, "turn").TryGetInt32(out int tv) ? tv : 1);
+                    int stepInTurn = 0;
+                    if (!byTurnMode)
+                    {
+                        int curRawIdx = rawIdxOf[current];
+                        string seg = Get(cur, "segment").ToString();
+                        for (int k = 0; k < curRawIdx; k++)
+                        {
+                            var rk = rawSteps[k];
+                            if (Get(rk, "segment").ToString() != seg ||
+                                Get(rk, "floor").ToString() != fl.ToString() ||
+                                Get(rk, "combat").ToString() != cb.ToString() ||
+                                Get(rk, "turn").ToString() != tn.ToString())
+                                continue;
+                            if (Get(rk, "kind").ToString() == "Combat" &&
+                                Get(rk, "actual", "status").ToString() == "confirmed")
+                                stepInTurn++;
+                        }
+                    }
+                    string? mcr = Recorder.FindArchivedReplay(journal, id, fl, cb);
+                    if (mcr == null) return;
+                    string lbl = stepInTurn > 0
+                        ? ReviewI18n.T($"第 {tn} 回合第 {stepInTurn + 1} 步", $"T{tn} Step {stepInTurn + 1}")
+                        : ReviewI18n.T($"第 {tn} 回合", $"Turn {tn}");
+                    PracticeBranch.StartFromCombatReplay(mcr, fl, tn, stepInTurn, lbl, closeReview);
+                }
+                else
+                {
+                    string kindStr = Get(cur, "kind").ToString();
+                    bool wantPost = kindStr is "Reward" or "CardReward" or "Map";
+                    string? savePath = Recorder.FindArchivedFloorSave(journal, id, fl, postRoom: wantPost);
+                    if (savePath == null) return;
+                    PracticeBranch.StartFromFloorSave(savePath, fl, phases[current], closeReview);
+                }
+            };
+        }
+
         void RefreshDiffButtons()
         {
             var pool = CurrentDiffIndexes();
             prevDiff.Disabled = current < 0 || !pool.Any(d => d < current);
             nextDiff.Disabled = current < 0 || !pool.Any(d => d > current);
+            RefreshPracticeButton();
             ReviewTheme.FitButtonText(floors);
             ReviewTheme.FitButtonText(phase);
             ReviewTheme.FitButtonText(diffFilter);
