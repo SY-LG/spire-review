@@ -119,7 +119,7 @@ internal sealed class HistoryReader(Node screen, NButton button, string journal,
             screen,
             ReviewI18n.T($"赛后复盘 · {CharacterName(character)}", $"Post-Game Review · {CharacterName(character)}"),
             ReviewI18n.T($"末层 {finalFloor} · {outcome}", $"Floor {finalFloor} · {outcome}"),
-            new Vector2(1160, 740),
+            new Vector2(1580, 940),
             theme,
             layerOrder: 100,
             onClose: () => { overlay = null; body = null; statusLabel = null; statusBar = null; });
@@ -489,23 +489,34 @@ internal sealed class HistoryReader(Node screen, NButton button, string journal,
         nav.AddThemeConstantOverride("separation", 6);
         navCard.AddChild(nav);
 
-        var floors = new OptionButton { CustomMinimumSize = new Vector2(96, 0) };
-        var phase = new OptionButton { CustomMinimumSize = new Vector2(96, 0) };
+        var floors = new OptionButton { CustomMinimumSize = new Vector2(96, 0), ClipText = true };
+        var phase = new OptionButton { CustomMinimumSize = new Vector2(138, 0), ClipText = true };
+        var pickerSlot = new HBoxContainer { SizeFlagsHorizontal = Control.SizeFlags.ExpandFill };
         var picker = new OptionButton { SizeFlagsHorizontal = Control.SizeFlags.ExpandFill, ClipText = true };
-        var previous = new Button { Text = ReviewI18n.T("◀ 上步", "◀ Prev") };
-        var next = new Button { Text = ReviewI18n.T("下步 ▶", "Next ▶") };
-        var diffFilter = new OptionButton { CustomMinimumSize = new Vector2(118, 0) };
+        pickerSlot.AddChild(picker);
+        var previous = new Button { Text = ReviewI18n.T("◀ 上步", "◀ Prev"), CustomMinimumSize = new Vector2(74, 0) };
+        var next = new Button { Text = ReviewI18n.T("下步 ▶", "Next ▶"), CustomMinimumSize = new Vector2(74, 0) };
+        var diffFilter = new OptionButton { CustomMinimumSize = new Vector2(132, 0), ClipText = true };
         diffFilter.AddItem(ReviewI18n.T($"全部分歧 ({diffs})", $"All Diff ({diffs})"), 0);
         diffFilter.AddItem(ReviewI18n.T($"局内分歧 ({combatDiffs})", $"Combat ({combatDiffs})"), 1);
         diffFilter.AddItem(ReviewI18n.T($"局外分歧 ({macroDiffs})", $"Macro ({macroDiffs})"), 2);
         diffFilter.Select(Math.Clamp(diffScope, 0, 2));
         var prevDiff = ReviewTheme.MakeAccentButton(ReviewI18n.T("◀ 上分歧", "◀ Diff"), ReviewTheme.DisagreeRed);
+        prevDiff.CustomMinimumSize = new Vector2(88, 0);
         var nextDiff = ReviewTheme.MakeAccentButton(ReviewI18n.T("下分歧 ▶", "Diff ▶"), ReviewTheme.DisagreeRed);
+        nextDiff.CustomMinimumSize = new Vector2(88, 0);
+        var contextActionSlot = new HBoxContainer { CustomMinimumSize = new Vector2(124, 0) };
         var mapButton = ReviewTheme.MakeAccentButton(ReviewI18n.T("查看当时地图", "View Map"), ReviewTheme.Gold);
+        mapButton.SizeFlagsHorizontal = Control.SizeFlags.ExpandFill;
         var shopButton = ReviewTheme.MakeAccentButton(ReviewI18n.T("商店复盘", "Shop Review"), ReviewTheme.Aqua);
+        shopButton.SizeFlagsHorizontal = Control.SizeFlags.ExpandFill;
         var replayButton = ReviewTheme.MakeAccentButton(ReviewI18n.T("模型接管推演", "Model Takeover"), ReviewTheme.ModelPurple);
+        replayButton.SizeFlagsHorizontal = Control.SizeFlags.ExpandFill;
+        contextActionSlot.AddChild(mapButton);
+        contextActionSlot.AddChild(shopButton);
+        contextActionSlot.AddChild(replayButton);
 
-        foreach (var ctrl in new Control[] { floors, phase, picker, previous, next, diffFilter, prevDiff, nextDiff, mapButton, shopButton, replayButton })
+        foreach (var ctrl in new Control[] { floors, phase, pickerSlot, previous, next, diffFilter, prevDiff, nextDiff, contextActionSlot })
             nav.AddChild(ctrl);
 
         // Main two-column detail area + embedded shop overview container

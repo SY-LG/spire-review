@@ -159,29 +159,30 @@ internal static class ReviewTheme
         };
         root.AddChild(backdrop);
 
-        var center = new CenterContainer { MouseFilter = Control.MouseFilterEnum.Ignore };
-        center.SetAnchorsAndOffsetsPreset(Control.LayoutPreset.FullRect);
-        root.AddChild(center);
-
         var viewport = parent.GetViewport()?.GetVisibleRect().Size ?? new Vector2(1280, 720);
         var clamped = new Vector2(
-            Math.Min(size.X, Math.Max(640, viewport.X - 64)),
-            Math.Min(size.Y, Math.Max(460, viewport.Y - 48)));
+            Math.Min(size.X, Math.Max(640, viewport.X - 32)),
+            Math.Min(size.Y, Math.Max(460, viewport.Y - 24)));
 
         var shell = new PanelContainer
         {
-            CustomMinimumSize = clamped,
+            Size = clamped,
+            Position = new Vector2(Math.Max(8, (viewport.X - clamped.X) * 0.5f), Math.Max(8, (viewport.Y - clamped.Y) * 0.5f)),
+            CustomMinimumSize = new Vector2(Math.Min(720, clamped.X), Math.Min(480, clamped.Y)),
             MouseFilter = Control.MouseFilterEnum.Stop
         };
         shell.AddThemeStyleboxOverride("panel", Box(PanelBg, GoldBorder, radius: 12, borderWidth: 2, padH: 0, padV: 0, shadow: 20));
-        center.AddChild(shell);
+        root.AddChild(shell);
 
         var outer = new VBoxContainer();
         outer.AddThemeConstantOverride("separation", 0);
         shell.AddChild(outer);
 
-        // Header bar
-        var headerPanel = new PanelContainer();
+        // Header bar (draggable)
+        var headerPanel = new PanelContainer
+        {
+            MouseDefaultCursorShape = Control.CursorShape.Move
+        };
         headerPanel.AddThemeStyleboxOverride("panel", new StyleBoxFlat
         {
             BgColor = PanelHeaderBg,
@@ -191,10 +192,31 @@ internal static class ReviewTheme
             CornerRadiusTopRight = 10,
             ContentMarginLeft = 20,
             ContentMarginRight = 16,
-            ContentMarginTop = 12,
-            ContentMarginBottom = 12
+            ContentMarginTop = 10,
+            ContentMarginBottom = 10
         });
         outer.AddChild(headerPanel);
+
+        bool dragging = false;
+        Vector2 dragOffset = Vector2.Zero;
+        headerPanel.GuiInput += ev =>
+        {
+            if (ev is InputEventMouseButton { ButtonIndex: MouseButton.Left } mb)
+            {
+                dragging = mb.Pressed;
+                if (dragging) dragOffset = mb.GlobalPosition - shell.Position;
+                headerPanel.AcceptEvent();
+            }
+            else if (dragging && ev is InputEventMouseMotion mm)
+            {
+                var vp = parent.GetViewport()?.GetVisibleRect().Size ?? viewport;
+                var nextPos = mm.GlobalPosition - dragOffset;
+                nextPos.X = Math.Clamp(nextPos.X, -(shell.Size.X - 180), vp.X - 180);
+                nextPos.Y = Math.Clamp(nextPos.Y, 0, vp.Y - 56);
+                shell.Position = nextPos;
+                headerPanel.AcceptEvent();
+            }
+        };
 
         var headerRow = new HBoxContainer();
         headerRow.AddThemeConstantOverride("separation", 12);
@@ -229,8 +251,62 @@ internal static class ReviewTheme
         outer.AddChild(bodyMargin);
 
         var body = new VBoxContainer { SizeFlagsVertical = Control.SizeFlags.ExpandFill };
-        body.AddThemeConstantOverride("separation", 12);
+        body.AddThemeConstantOverride("separation", 10);
         bodyMargin.AddChild(body);
+
+        // Bottom-right resize grip overlay
+        var gripLayer = new Control
+        {
+            MouseFilter = Control.MouseFilterEnum.Ignore,
+            SizeFlagsHorizontal = Control.SizeFlags.ExpandFill,
+            SizeFlagsVertical = Control.SizeFlags.ExpandFill
+        };
+        shell.AddChild(gripLayer);
+        var grip = new Control
+        {
+            CustomMinimumSize = new Vector2(18, 18),
+            MouseFilter = Control.MouseFilterEnum.Stop,
+            MouseDefaultCursorShape = Control.CursorShape.Fdiagsize
+        };
+        grip.SetAnchorsAndOffsetsPreset(Control.LayoutPreset.BottomRight);
+        grip.OffsetLeft = -18;
+        grip.OffsetTop = -18;
+        grip.OffsetRight = 0;
+        grip.OffsetBottom = 0;
+        grip.Draw += () =>
+        {
+            var c = new Color(GoldBorder.R, GoldBorder.G, GoldBorder.B, 0.7f);
+            grip.DrawLine(new Vector2(6, 15), new Vector2(15, 6), c, 1.5f);
+            grip.DrawLine(new Vector2(10, 15), new Vector2(15, 10), c, 1.5f);
+        };
+        bool resizing = false;
+        Vector2 resizeOriginMouse = Vector2.Zero;
+        Vector2 resizeOriginSize = Vector2.Zero;
+        grip.GuiInput += ev =>
+        {
+            if (ev is InputEventMouseButton { ButtonIndex: MouseButton.Left } mb)
+            {
+                resizing = mb.Pressed;
+                if (resizing)
+                {
+                    resizeOriginMouse = mb.GlobalPosition;
+                    resizeOriginSize = shell.Size;
+                }
+                grip.AcceptEvent();
+            }
+            else if (resizing && ev is InputEventMouseMotion mm)
+            {
+                var vp = parent.GetViewport()?.GetVisibleRect().Size ?? viewport;
+                var delta = mm.GlobalPosition - resizeOriginMouse;
+                float maxW = Math.Max(720, vp.X - shell.Position.X - 8);
+                float maxH = Math.Max(480, vp.Y - shell.Position.Y - 8);
+                shell.Size = new Vector2(
+                    Math.Clamp(resizeOriginSize.X + delta.X, 720, maxW),
+                    Math.Clamp(resizeOriginSize.Y + delta.Y, 480, maxH));
+                grip.AcceptEvent();
+            }
+        };
+        gripLayer.AddChild(grip);
 
         root.GuiInput += ev =>
         {

@@ -200,10 +200,10 @@ internal static class ShopReviewView
         bool atEntry = shelf.ValueKind == JsonValueKind.Object;
         if (!atEntry) shelf = Get(first, "shopSnapshot");
 
-        var shelfCard = ReviewTheme.MakeCard(padH: 14, padV: 10);
+        var shelfCard = ReviewTheme.MakeCard(padH: 12, padV: 8);
         body.AddChild(shelfCard);
         var shelfBox = new VBoxContainer();
-        shelfBox.AddThemeConstantOverride("separation", 8);
+        shelfBox.AddThemeConstantOverride("separation", 5);
         shelfCard.AddChild(shelfBox);
 
         if (shelf.ValueKind == JsonValueKind.Object)
@@ -211,8 +211,8 @@ internal static class ShopReviewView
             var topRow = new HBoxContainer();
             topRow.AddThemeConstantOverride("separation", 10);
             shelfBox.AddChild(topRow);
-            topRow.AddChild(ReviewTheme.MakeLabel(atEntry ? "开店货架快照" : "首次记录货架", 15, ReviewTheme.Gold));
-            topRow.AddChild(ReviewTheme.MakePill($"{Get(shelf, "gold")} 金币", ReviewTheme.Gold, 13));
+            topRow.AddChild(ReviewTheme.MakeLabel(atEntry ? "开店货架快照" : "首次记录货架", 14, ReviewTheme.Gold));
+            topRow.AddChild(ReviewTheme.MakePill($"{Get(shelf, "gold")} 金币", ReviewTheme.Gold, 12));
 
             var beltItems = Get(shelf, "belt").ValueKind == JsonValueKind.Object
                 ? Get(shelf, "belt").EnumerateObject()
@@ -220,7 +220,17 @@ internal static class ShopReviewView
                     .ToArray()
                 : [];
             string beltText = beltItems.Length > 0 ? string.Join(" · ", beltItems) : "空";
-            topRow.AddChild(ReviewTheme.MakePill($"药水栏 ({Get(shelf, "capacity")} 格)：{beltText}", ReviewTheme.Aqua, 12));
+            topRow.AddChild(ReviewTheme.MakePill($"药水栏 ({Get(shelf, "capacity")} 格)：{beltText}", ReviewTheme.Aqua, 11));
+
+            var shelfGrid = new HBoxContainer();
+            shelfGrid.AddThemeConstantOverride("separation", 16);
+            shelfBox.AddChild(shelfGrid);
+            var shelfLeft = new VBoxContainer { SizeFlagsHorizontal = Control.SizeFlags.ExpandFill };
+            shelfLeft.AddThemeConstantOverride("separation", 4);
+            var shelfRight = new VBoxContainer { SizeFlagsHorizontal = Control.SizeFlags.ExpandFill };
+            shelfRight.AddThemeConstantOverride("separation", 4);
+            shelfGrid.AddChild(shelfLeft);
+            shelfGrid.AddChild(shelfRight);
 
             foreach (var group in Items(Get(shelf, "entries")).GroupBy(e => Get(e, "section").ToString()))
             {
@@ -235,16 +245,16 @@ internal static class ShopReviewView
                     _ => "其他"
                 };
                 var row = new HBoxContainer();
-                row.AddThemeConstantOverride("separation", 8);
-                shelfBox.AddChild(row);
+                row.AddThemeConstantOverride("separation", 6);
+                (group.Key is "CHARACTER_CARD" or "COLORLESS_CARD" ? shelfLeft : shelfRight).AddChild(row);
 
-                var catLbl = ReviewTheme.MakeLabel(category, 13, ReviewTheme.Muted);
-                catLbl.CustomMinimumSize = new Vector2(56, 0);
+                var catLbl = ReviewTheme.MakeLabel(category, 12, ReviewTheme.Muted);
+                catLbl.CustomMinimumSize = new Vector2(46, 0);
                 row.AddChild(catLbl);
 
                 var flow = new HFlowContainer { SizeFlagsHorizontal = Control.SizeFlags.ExpandFill };
-                flow.AddThemeConstantOverride("h_separation", 6);
-                flow.AddThemeConstantOverride("v_separation", 4);
+                flow.AddThemeConstantOverride("h_separation", 5);
+                flow.AddThemeConstantOverride("v_separation", 3);
                 row.AddChild(flow);
 
                 foreach (var entry in group)
@@ -258,7 +268,7 @@ internal static class ShopReviewView
                     flow.AddChild(ReviewTheme.MakePill(
                         label,
                         stocked ? ReviewTheme.Cream : ReviewTheme.Subtle,
-                        12,
+                        11,
                         stocked ? ReviewTheme.CardInnerBg : new Color("111C24")));
                 }
             }
