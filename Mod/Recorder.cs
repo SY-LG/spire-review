@@ -282,6 +282,11 @@ public static partial class Recorder
         static void Prefix() => Safe(() =>
         {
             Write("segment_closed");
+        });
+
+        // Clear writer and archive context in Postfix so RunManager.CleanUp's internal WriteReplay (on defeat) still archives the final combat .mcr.
+        static void Postfix() => Safe(() =>
+        {
             writer?.Dispose();
             writer = null;
             currentRunId = "";

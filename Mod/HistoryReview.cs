@@ -418,6 +418,8 @@ internal sealed class HistoryReader(Node screen, NButton button, string journal,
                     var live = TurnDiffView.GetLiveState(journal, id);
                     if (summary is { Completed: true } ts)
                         turnDiffBtn.Text = ReviewI18n.T($"★ 回合分歧 {ts.Diffs}/{ts.Total}", $"★ Turn Diff {ts.Diffs}/{ts.Total}");
+                    else if (summary is { FinishedWithGaps: true } tg)
+                        turnDiffBtn.Text = ReviewI18n.T($"★ 回合分歧 {tg.Diffs}/{tg.Total}（缺录像）", $"★ Turn Diff {tg.Diffs}/{tg.Total} (Partial)");
                     else if (live.Running)
                         turnDiffBtn.Text = ReviewI18n.T($"深度分析中 {live.Percent:F0}%", $"Analyzing {live.Percent:F0}%");
                     else if (live.Error != null)
@@ -437,7 +439,8 @@ internal sealed class HistoryReader(Node screen, NButton button, string journal,
                 {
                     var summary = TurnDiffView.TryReadSummary(journal, id, character);
                     var live = TurnDiffView.GetLiveState(journal, id);
-                    if (summary is not { Completed: true } && !live.Running && live.Error == null)
+                    bool readyToView = summary is { Completed: true } or { FinishedWithGaps: true };
+                    if (!readyToView && !live.Running && live.Error == null)
                     {
                         TurnDiffView.StartBackground(journal, cachedReportPath!, id, character, RefreshTurnDiffBtn);
                         return;

@@ -569,9 +569,28 @@ internal static class StepFormatter
         return equivalentShopFloors.Contains((Get(s, "segment").ToString(), fl));
     }
 
+    private static bool? ResolveAgreesWithFirst(JsonElement s)
+    {
+        var ag = Get(s, "agreesWithFirst");
+        if (ag.ValueKind == JsonValueKind.True) return true;
+        if (ag.ValueKind == JsonValueKind.False) return false;
+        // Fallback for single-card CardSelect steps (e.g. Campfire Smith / Shop Removal) in reports generated before review.py set agreesWithFirst
+        if (Get(s, "kind").ToString() == "CardSelect" &&
+            Get(s, "actual", "status").ToString() == "confirmed_selection" &&
+            Get(s, "minSelect").TryGetInt32(out int minSel) && minSel == 1 &&
+            Get(s, "maxSelect").TryGetInt32(out int maxSel) && maxSel == 1 &&
+            Get(s, "recommendedRow").TryGetInt32(out int recRow))
+        {
+            var chosen = Items(Get(s, "actual", "rows"));
+            if (chosen.Length == 1 && chosen[0].TryGetInt32(out int actRow))
+                return actRow == recRow;
+        }
+        return null;
+    }
+
     internal static bool IsDisagreement(JsonElement s) =>
         Get(s, "status").ToString() == "analyzed" &&
-        Get(s, "agreesWithFirst").ValueKind == JsonValueKind.False &&
+        ResolveAgreesWithFirst(s) == false &&
         !IsIdenticalCardChoice(s);
 
     internal static bool IsDisagreement(JsonElement[] steps, int index) =>
@@ -583,7 +602,7 @@ internal static class StepFormatter
 
     internal static bool IsAgreement(JsonElement s) =>
         Get(s, "status").ToString() == "analyzed" &&
-        (Get(s, "agreesWithFirst").ValueKind == JsonValueKind.True || IsIdenticalCardChoice(s));
+        (ResolveAgreesWithFirst(s) == true || IsIdenticalCardChoice(s));
 
     internal static bool IsAgreement(JsonElement[] steps, int index) =>
         IsAgreement(steps[index]) ||

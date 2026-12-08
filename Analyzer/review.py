@@ -718,6 +718,11 @@ def analyze(events, engine=None, *, shop_branches=False):
                 step["shopBranch"] = simulate(engine, game, raw, display_vocab(), step.get("shopOpening"), following)
             if player["status"] == "confirmed":
                 step["agreesWithFirst"] = player["rows"] == [chosen]
+            elif (player["status"] == "confirmed_selection"
+                  and d["kind"] == "CardSelect"
+                  and step.get("minSelect") == 1 and step.get("maxSelect") == 1
+                  and len(player.get("rows") or ()) == 1):
+                step["agreesWithFirst"] = player["rows"] == [chosen]
             if d["kind"] == "CardSelect":
                 step["candidatePriority"] = [r for r in ranking if d["rows"][r["row"]]["verb"] == 7]
             selected = player.get("rows", [])

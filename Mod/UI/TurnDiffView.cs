@@ -25,7 +25,7 @@ internal static class TurnDiffView
     internal static string CachePath(string journalPath, string runId) =>
         Path.Combine(Path.GetDirectoryName(journalPath)!, "reports", $"turns-{runId}.json");
 
-    internal static (int Diffs, int Total, bool Completed)? TryReadSummary(string journalPath, string runId, string? character = null)
+    internal static (int Diffs, int Total, bool Completed, bool FinishedWithGaps, int MissingReplays, int FailedTurns)? TryReadSummary(string journalPath, string runId, string? character = null)
     {
         string path = CachePath(journalPath, runId);
         if (!File.Exists(path)) return null;
@@ -38,7 +38,10 @@ internal static class TurnDiffView
             if (st is not ("completed" or "running" or "partial")) return null;
             int diffs = Get(r, "turnDiffCount").ValueKind == JsonValueKind.Number ? Get(r, "turnDiffCount").GetInt32() : 0;
             int total = Get(r, "totalCombatTurns").ValueKind == JsonValueKind.Number ? Get(r, "totalCombatTurns").GetInt32() : 0;
-            return (diffs, total, st == "completed");
+            int missing = Get(r, "missingReplays").ValueKind == JsonValueKind.Number ? Get(r, "missingReplays").GetInt32() : 0;
+            int failed = Get(r, "failedTurns").ValueKind == JsonValueKind.Number ? Get(r, "failedTurns").GetInt32() : 0;
+            bool finishedWithGaps = st == "partial" && failed == 0;
+            return (diffs, total, st == "completed", finishedWithGaps, missing, failed);
         }
         catch
         {
@@ -218,7 +221,10 @@ internal static class TurnDiffView
             layerOrder: 106);
 
         var existingSnap = TryReadSnapshot(journalPath, runId, character);
-        bool hasCompleted = existingSnap is { } es && Get(es, "status").ToString() == "completed";
+        bool hasCompleted = existingSnap is { } es &&
+            (Get(es, "status").ToString() == "completed" ||
+             (Get(es, "status").ToString() == "partial" &&
+              (!Get(es, "failedTurns").TryGetInt32(out int ft) || ft == 0)));
         if (hasCompleted && existingSnap is { } doneData)
         {
             RenderResults(body, doneData, (fl, cb, tn) => { close(); jumpToTurn(fl, cb, tn); }, isRunning: false);
