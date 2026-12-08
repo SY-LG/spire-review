@@ -396,6 +396,23 @@ internal static class ReviewTheme
         return rowCard;
     }
 
+    internal static void FitButtonText(Button btn, int baseFontSize = 14, int minFontSize = 10, int reservePx = 0)
+    {
+        if (!GodotObject.IsInstanceValid(btn)) return;
+        float width = Math.Max(btn.Size.X, btn.CustomMinimumSize.X);
+        if (width <= 0) return;
+        int pad = reservePx > 0 ? reservePx : (btn is OptionButton ? 44 : 20);
+        float avail = width - pad;
+        if (avail <= 8) return;
+        var font = btn.GetThemeFont("font");
+        if (font == null) return;
+        string text = btn.Text ?? "";
+        int chosen = baseFontSize;
+        while (chosen > minFontSize && font.GetStringSize(text, HorizontalAlignment.Left, -1, chosen).X > avail)
+            chosen--;
+        btn.AddThemeFontSizeOverride("font_size", chosen);
+    }
+
     internal static Button MakeAccentButton(string text, Color accent)
     {
         var btn = new Button { Text = text, FocusMode = Control.FocusModeEnum.None };

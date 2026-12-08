@@ -489,23 +489,23 @@ internal sealed class HistoryReader(Node screen, NButton button, string journal,
         nav.AddThemeConstantOverride("separation", 6);
         navCard.AddChild(nav);
 
-        var floors = new OptionButton { CustomMinimumSize = new Vector2(96, 0), ClipText = true };
-        var phase = new OptionButton { CustomMinimumSize = new Vector2(138, 0), ClipText = true };
+        var floors = new OptionButton { CustomMinimumSize = new Vector2(112, 0), ClipText = true };
+        var phase = new OptionButton { CustomMinimumSize = new Vector2(150, 0), ClipText = true };
         var pickerSlot = new HBoxContainer { SizeFlagsHorizontal = Control.SizeFlags.ExpandFill };
         var picker = new OptionButton { SizeFlagsHorizontal = Control.SizeFlags.ExpandFill, ClipText = true };
         pickerSlot.AddChild(picker);
-        var previous = new Button { Text = ReviewI18n.T("◀ 上步", "◀ Prev"), CustomMinimumSize = new Vector2(74, 0) };
-        var next = new Button { Text = ReviewI18n.T("下步 ▶", "Next ▶"), CustomMinimumSize = new Vector2(74, 0) };
-        var diffFilter = new OptionButton { CustomMinimumSize = new Vector2(132, 0), ClipText = true };
+        var previous = new Button { Text = ReviewI18n.T("◀ 上步", "◀ Prev"), CustomMinimumSize = new Vector2(76, 0) };
+        var next = new Button { Text = ReviewI18n.T("下步 ▶", "Next ▶"), CustomMinimumSize = new Vector2(76, 0) };
+        var diffFilter = new OptionButton { CustomMinimumSize = new Vector2(156, 0), ClipText = true };
         diffFilter.AddItem(ReviewI18n.T($"全部分歧 ({diffs})", $"All Diff ({diffs})"), 0);
         diffFilter.AddItem(ReviewI18n.T($"局内分歧 ({combatDiffs})", $"Combat ({combatDiffs})"), 1);
         diffFilter.AddItem(ReviewI18n.T($"局外分歧 ({macroDiffs})", $"Macro ({macroDiffs})"), 2);
         diffFilter.Select(Math.Clamp(diffScope, 0, 2));
         var prevDiff = ReviewTheme.MakeAccentButton(ReviewI18n.T("◀ 上分歧", "◀ Diff"), ReviewTheme.DisagreeRed);
-        prevDiff.CustomMinimumSize = new Vector2(88, 0);
+        prevDiff.CustomMinimumSize = new Vector2(92, 0);
         var nextDiff = ReviewTheme.MakeAccentButton(ReviewI18n.T("下分歧 ▶", "Diff ▶"), ReviewTheme.DisagreeRed);
-        nextDiff.CustomMinimumSize = new Vector2(88, 0);
-        var contextActionSlot = new HBoxContainer { CustomMinimumSize = new Vector2(124, 0) };
+        nextDiff.CustomMinimumSize = new Vector2(92, 0);
+        var contextActionSlot = new HBoxContainer { CustomMinimumSize = new Vector2(132, 0) };
         var mapButton = ReviewTheme.MakeAccentButton(ReviewI18n.T("查看当时地图", "View Map"), ReviewTheme.Gold);
         mapButton.SizeFlagsHorizontal = Control.SizeFlags.ExpandFill;
         var shopButton = ReviewTheme.MakeAccentButton(ReviewI18n.T("商店复盘", "Shop Review"), ReviewTheme.Aqua);
@@ -600,6 +600,11 @@ internal sealed class HistoryReader(Node screen, NButton button, string journal,
             var pool = CurrentDiffIndexes();
             prevDiff.Disabled = current < 0 || !pool.Any(d => d < current);
             nextDiff.Disabled = current < 0 || !pool.Any(d => d > current);
+            ReviewTheme.FitButtonText(floors);
+            ReviewTheme.FitButtonText(phase);
+            ReviewTheme.FitButtonText(diffFilter);
+            ReviewTheme.FitButtonText(replayButton);
+            ReviewTheme.FitButtonText(mapButton);
         }
 
         void RefreshTurnDiffBadgeAndFilter()
