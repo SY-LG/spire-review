@@ -239,7 +239,7 @@ class WorkerSlot:
             creationflags=_NO_WINDOW, startupinfo=_hidden_startupinfo(),
         )
         conn, _ = self.listen_sock.accept()
-        conn.settimeout(90.0)
+        conn.settimeout(180.0)
         self.sock = conn
         self.rfile = conn.makefile("r", encoding="utf-8")
         self.wfile = conn.makefile("w", encoding="utf-8")
@@ -630,11 +630,31 @@ class BatchTurnJob:
                                 self.last_floor, self.last_turn, self.stage = fl, tn, "turn"
                                 self._write_snapshot("running")
                         else:
-                            try:
-                                res = self.daemon.execute_in_pool(
-                                    {"type": "run", "mcr": mcr.resolve().as_posix(), "fromTurn": tn, "maxTurns": 1},
-                                    engine, reset_flags, high_priority=False, time_scale=self.time_scale,
-                                )
+                            last_exc = None
+                            res = None
+                            for _attempt in range(2):
+                                try:
+                                    res = self.daemon.execute_in_pool(
+                                        {"type": "run", "mcr": mcr.resolve().as_posix(), "fromTurn": tn, "maxTurns": 1},
+                                        engine, reset_flags, high_priority=False, time_scale=self.time_scale,
+                                    )
+                                    last_exc = None
+                                    break
+                                except Exception as exc:
+                                    last_exc = exc
+                            if last_exc is not None or res is None:
+                                with self.cv:
+                                    self.turn_results[(fl, cb, tn)] = {
+                                        "floor": fl, "combat": cb, "turn": tn,
+                                        "status": "error", "isDiff": False,
+                                        "reasons": [f"error:{type(last_exc).__name__}" if last_exc else "error:Unknown"],
+                                        "playerHpAfter": None, "modelHpAfter": None, "modelActions": [],
+                                    }
+                                    self.done_tasks += 1
+                                    self._record_completion(self._turn_weight(tn))
+                                    self.last_floor, self.last_turn, self.stage = fl, tn, "turn"
+                                    self._write_snapshot("running")
+                            else:
                                 base_map = self.baselines.get((fl, cb)) or {}
                                 p_snap = base_map.get(str(tn))
                                 m_snap = res.get("postTurnState")
@@ -660,18 +680,6 @@ class BatchTurnJob:
                                 }
                                 with self.cv:
                                     self.turn_results[(fl, cb, tn)] = rec
-                                    self.done_tasks += 1
-                                    self._record_completion(self._turn_weight(tn))
-                                    self.last_floor, self.last_turn, self.stage = fl, tn, "turn"
-                                    self._write_snapshot("running")
-                            except Exception as exc:
-                                with self.cv:
-                                    self.turn_results[(fl, cb, tn)] = {
-                                        "floor": fl, "combat": cb, "turn": tn,
-                                        "status": "error", "isDiff": False,
-                                        "reasons": [f"error:{type(exc).__name__}"],
-                                        "playerHpAfter": None, "modelHpAfter": None, "modelActions": [],
-                                    }
                                     self.done_tasks += 1
                                     self._record_completion(self._turn_weight(tn))
                                     self.last_floor, self.last_turn, self.stage = fl, tn, "turn"

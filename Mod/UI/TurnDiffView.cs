@@ -221,12 +221,30 @@ internal static class TurnDiffView
             layerOrder: 106);
 
         var existingSnap = TryReadSnapshot(journalPath, runId, character);
-        bool hasCompleted = existingSnap is { } es &&
-            (Get(es, "status").ToString() == "completed" ||
-             (Get(es, "status").ToString() == "partial" &&
-              (!Get(es, "failedTurns").TryGetInt32(out int ft) || ft == 0)));
-        if (hasCompleted && existingSnap is { } doneData)
+        bool isActivelyRunning = jobs.TryGetValue(cachePath, out var activeJob) && !activeJob.Done;
+        bool hasFinishedSnap = existingSnap is { } es &&
+            Get(es, "status").ToString() is "completed" or "partial" && !isActivelyRunning;
+        if (hasFinishedSnap && existingSnap is { } doneData)
         {
+            int failedCnt = Get(doneData, "failedTurns").TryGetInt32(out int ft) ? ft : 0;
+            if (failedCnt > 0)
+            {
+                var retryRow = new HBoxContainer();
+                retryRow.AddThemeConstantOverride("separation", 10);
+                retryRow.AddChild(ReviewTheme.MakeLabel(
+                    T($"有 {failedCnt} 个回合上次分析失败（可点右侧重试，其余已完成结果如下）：",
+                      $"{failedCnt} turn(s) failed previously (retry on the right; completed results below):"),
+                    13, ReviewTheme.EnergyOrange));
+                var retryFailedBtn = ReviewTheme.MakeAccentButton(T($"重试 {failedCnt} 个失败回合", $"Retry {failedCnt} Failed"), ReviewTheme.ModelPurple);
+                retryFailedBtn.Pressed += () =>
+                {
+                    StartBackground(journalPath, reportPath, runId, character, onStateChanged);
+                    close();
+                    Open(host, theme, journalPath, reportPath, runId, character, jumpToTurn, onStateChanged);
+                };
+                retryRow.AddChild(retryFailedBtn);
+                body.AddChild(retryRow);
+            }
             RenderResults(body, doneData, (fl, cb, tn) => { close(); jumpToTurn(fl, cb, tn); }, isRunning: false);
             return;
         }
@@ -420,6 +438,7 @@ internal static class TurnDiffView
         if (r.StartsWith("maxHp(", StringComparison.Ordinal)) return T("血上限 ", "MaxHP ") + r[6..^1];
         if (r.StartsWith("gold(", StringComparison.Ordinal)) return T("金币 ", "Gold ") + r[5..^1];
         if (r.StartsWith("block(", StringComparison.Ordinal)) return T("格挡 ", "Block ") + r[6..^1];
+        if (r.StartsWith("energy(", StringComparison.Ordinal)) return T("能量 ", "Energy ") + r[7..^1];
         return r switch
         {
             "combat_ended_diff" => T("是否本回合斩杀不同", "Kill Timing Diff"),

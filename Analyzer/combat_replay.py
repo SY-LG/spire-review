@@ -13,7 +13,7 @@ sys.path.insert(0, str(HERE))
 from replay_daemon import daemon_info_path, find_dotnet, pid_alive  # noqa: E402
 
 
-def _send_request(port: int, payload: dict, token: str = "", timeout: float = 150.0) -> dict:
+def _send_request(port: int, payload: dict, token: str = "", timeout: float = 300.0) -> dict:
     body = dict(payload)
     if token:
         body["token"] = token

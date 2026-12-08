@@ -416,12 +416,14 @@ internal sealed class HistoryReader(Node screen, NButton button, string journal,
                     if (!GodotObject.IsInstanceValid(turnDiffBtn)) return;
                     var summary = TurnDiffView.TryReadSummary(journal, id, character);
                     var live = TurnDiffView.GetLiveState(journal, id);
-                    if (summary is { Completed: true } ts)
+                    if (live.Running)
+                        turnDiffBtn.Text = ReviewI18n.T($"深度分析中 {live.Percent:F0}%", $"Analyzing {live.Percent:F0}%");
+                    else if (summary is { Completed: true } ts)
                         turnDiffBtn.Text = ReviewI18n.T($"★ 回合分歧 {ts.Diffs}/{ts.Total}", $"★ Turn Diff {ts.Diffs}/{ts.Total}");
                     else if (summary is { FinishedWithGaps: true } tg)
                         turnDiffBtn.Text = ReviewI18n.T($"★ 回合分歧 {tg.Diffs}/{tg.Total}（缺录像）", $"★ Turn Diff {tg.Diffs}/{tg.Total} (Partial)");
-                    else if (live.Running)
-                        turnDiffBtn.Text = ReviewI18n.T($"深度分析中 {live.Percent:F0}%", $"Analyzing {live.Percent:F0}%");
+                    else if (summary is { FailedTurns: > 0 } tf)
+                        turnDiffBtn.Text = ReviewI18n.T($"★ 回合分歧 {tf.Diffs}/{tf.Total}（{tf.FailedTurns} 失败）", $"★ Turn Diff {tf.Diffs}/{tf.Total} ({tf.FailedTurns} err)");
                     else if (live.Error != null)
                         turnDiffBtn.Text = ReviewI18n.T("深度分析失败（重试）", "Analysis Failed");
                     else if (summary is { } partial)
@@ -439,7 +441,7 @@ internal sealed class HistoryReader(Node screen, NButton button, string journal,
                 {
                     var summary = TurnDiffView.TryReadSummary(journal, id, character);
                     var live = TurnDiffView.GetLiveState(journal, id);
-                    bool readyToView = summary is { Completed: true } or { FinishedWithGaps: true };
+                    bool readyToView = summary != null;
                     if (!readyToView && !live.Running && live.Error == null)
                     {
                         TurnDiffView.StartBackground(journal, cachedReportPath!, id, character, RefreshTurnDiffBtn);
