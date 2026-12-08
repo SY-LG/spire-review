@@ -38,6 +38,8 @@ internal static class RitsuSettings
             ModSettingsBindings.Global<ReviewPreferences, int>(ModId, Key, p => p.DeepReplayWorkers, (p, v) => p.DeepReplayWorkers = v), () => 2);
         var timeScaleBinding = ModSettingsBindings.WithDefault(
             ModSettingsBindings.Global<ReviewPreferences, int>(ModId, Key, p => p.WorkerTimeScale, (p, v) => p.WorkerTimeScale = v), () => 24);
+        var maxSecBinding = ModSettingsBindings.WithDefault(
+            ModSettingsBindings.Global<ReviewPreferences, int>(ModId, Key, p => p.CombatReplayMaxSeconds, (p, v) => p.CombatReplayMaxSeconds = v), () => 180);
 
         var preferAdvisor = ModSettingsBindings.WithDefault(
             ModSettingsBindings.Global<ReviewPreferences, bool>(ModId, Key, p => p.PreferSpireAdvisor, (p, v) => p.PreferSpireAdvisor = v), () => true);
@@ -69,6 +71,13 @@ internal static class RitsuSettings
             new ModSettingsChoiceOption<int>(24, Txt("24x（默认推荐）", "24x (Recommended)")),
             new ModSettingsChoiceOption<int>(32, Txt("32x（极速）", "32x (Fastest)")),
         };
+        var maxSecChoices = new[]
+        {
+            new ModSettingsChoiceOption<int>(90, Txt("90 秒（1.5 分钟）", "90s (1.5 min)")),
+            new ModSettingsChoiceOption<int>(180, Txt("180 秒（默认 3 分钟）", "180s (Default 3 min)")),
+            new ModSettingsChoiceOption<int>(300, Txt("300 秒（5 分钟）", "300s (5 min)")),
+            new ModSettingsChoiceOption<int>(600, Txt("600 秒（10 分钟）", "600s (10 min)")),
+        };
 
         RitsuLibFramework.RegisterModSettings(ModId, page => page
             .WithModDisplayName(Txt("SpireReview 赛后复盘", "SpireReview"))
@@ -96,7 +105,9 @@ internal static class RitsuSettings
                 .AddChoice("deep_workers", Txt("后台最大并发 Worker 数", "Max Background Workers"), workersBinding, workerCountChoices,
                     Txt("统一 Worker 池上限：平时预热仅常驻 1 个引擎，进行深度回合分析时按需扩容至该上限并共享同一份模型权重，结束后自动缩容回 1 个；单场接管与商店推演始终最高优先级抢占。", "Unified worker pool cap: keeps 1 warm worker at idle, scales up during deep turn analysis (sharing 1 loaded model), and shrinks back to 1 when done. Interactive replays always preempt batch jobs."))
                 .AddChoice("worker_time_scale", Txt("后台引擎加速倍率 (time_scale)", "Worker Time Scale"), timeScaleBinding, timeScaleChoices,
-                    Txt("控制无头引擎播放动画与结算的倍速。倍率越高重打越快（24x 约比 8x 快 1.8 倍）。", "Speed multiplier for headless engine replay (24x is ~1.8x faster than 8x).")))
+                    Txt("控制无头引擎播放动画与结算的倍速。倍率越高重打越快（24x 约比 8x 快 1.8 倍）。", "Speed multiplier for headless engine replay (24x is ~1.8x faster than 8x)."))
+                .AddChoice("combat_max_seconds", Txt("单场重打总时长上限", "Single Combat Replay Time Limit"), maxSecBinding, maxSecChoices,
+                    Txt("防止极长战斗或意外循环无限占住引擎。若长 Boss 战超时，可调大此上限后重新推演。", "Safety cap for a single full-combat replay. Increase if a long boss fight hits the limit.")))
             .AddSection("environment", section => section
                 .WithTitle(Txt("推理环境与自动探测", "Inference Environment"))
                 .AddInfoCard("env_status", Txt("当前检测状态", "Detected Environment"),

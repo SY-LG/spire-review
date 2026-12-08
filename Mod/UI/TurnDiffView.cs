@@ -34,6 +34,7 @@ internal static class TurnDiffView
             using var doc = JsonDocument.Parse(File.ReadAllBytes(path));
             var r = doc.RootElement;
             if (!CombatReplayView.MatchesCurrentModel(r, character)) return null;
+            if (!Get(r, "compareVersion").TryGetInt32(out int cv) || cv < 3) return null;
             string st = Get(r, "status").ToString();
             if (st is not ("completed" or "running" or "partial")) return null;
             int diffs = Get(r, "turnDiffCount").ValueKind == JsonValueKind.Number ? Get(r, "turnDiffCount").GetInt32() : 0;
@@ -57,6 +58,7 @@ internal static class TurnDiffView
         {
             using var doc = JsonDocument.Parse(File.ReadAllBytes(path));
             if (!CombatReplayView.MatchesCurrentModel(doc.RootElement, character)) return null;
+            if (!Get(doc.RootElement, "compareVersion").TryGetInt32(out int cv) || cv < 3) return null;
             return doc.RootElement.Clone();
         }
         catch

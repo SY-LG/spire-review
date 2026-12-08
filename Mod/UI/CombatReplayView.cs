@@ -217,7 +217,8 @@ internal static class CombatReplayView
             statusCard.AddChild(statusLbl);
             contentHost.AddChild(statusCard);
 
-            RunAsync(contentHost, statusLbl, mcrPath, character, cachePath, playerCombatSteps, focusTurn, fromTurn, () => loadToken == myToken);
+            RunAsync(contentHost, statusCard, statusLbl, mcrPath, character, cachePath, playerCombatSteps, focusTurn, fromTurn,
+                () => loadToken == myToken, () => LoadMode(fromTurn));
         }
 
         if (fullBtn != null) fullBtn.Pressed += () => LoadMode(1);
@@ -226,8 +227,8 @@ internal static class CombatReplayView
         LoadMode(initialFromTurn > 1 && initialFromTurn == focusTurn ? focusTurn : 1);
     }
 
-    private static async void RunAsync(VBoxContainer body, Label statusLbl, string mcrPath, string character,
-        string cachePath, JsonElement[] playerCombatSteps, int focusTurn, int fromTurn, Func<bool> isCurrent)
+    private static async void RunAsync(VBoxContainer body, PanelContainer statusCard, Label statusLbl, string mcrPath, string character,
+        string cachePath, JsonElement[] playerCombatSteps, int focusTurn, int fromTurn, Func<bool> isCurrent, Action onRetry)
     {
         if (!activeRuns.TryGetValue(cachePath, out var job))
             activeRuns[cachePath] = job = Task.Run(() => ExecuteReplay(mcrPath, character, cachePath, fromTurn));
@@ -247,8 +248,28 @@ internal static class CombatReplayView
         {
             if (GodotObject.IsInstanceValid(statusLbl) && isCurrent())
             {
-                statusLbl.Text = T("模型重打失败 · ", "Model takeover failed · ") + ex.Message;
+                int idx = ex.Message.IndexOf("COMBAT_TIMEOUT_LIMIT:", StringComparison.Ordinal);
+                if (idx >= 0)
+                {
+                    string tail = ex.Message[(idx + "COMBAT_TIMEOUT_LIMIT:".Length)..].Trim();
+                    string sec = new string(tail.TakeWhile(char.IsDigit).ToArray());
+                    if (string.IsNullOrEmpty(sec)) sec = Math.Clamp(ReviewConfig.Current.CombatReplayMaxSeconds, 30, 1800).ToString();
+                    statusLbl.Text = T(
+                        $"模型重打耗时超过当前整场总时长上限（{sec} 秒）。\n本场战斗回合或操作较多，可在 Mod 设置 →「单场重打总时长上限」中调大后点击下方重试。",
+                        $"Combat replay exceeded the configured time limit ({sec}s).\nFor long fights, increase 'Single Combat Replay Time Limit' in Mod Settings and retry.");
+                }
+                else
+                {
+                    statusLbl.Text = T("模型重打失败 · ", "Model takeover failed · ") + ex.Message;
+                }
                 statusLbl.AddThemeColorOverride("font_color", ReviewTheme.DisagreeRed);
+
+                if (GodotObject.IsInstanceValid(body))
+                {
+                    var retryBtn = ReviewTheme.MakeAccentButton(T("重新推演本场战斗", "Retry Combat Replay"), ReviewTheme.ModelPurple);
+                    retryBtn.Pressed += onRetry;
+                    body.AddChild(retryBtn);
+                }
             }
         }
         finally
@@ -291,6 +312,8 @@ internal static class CombatReplayView
             info.ArgumentList.Add("--from-turn");
             info.ArgumentList.Add(fromTurn.ToString());
         }
+        info.ArgumentList.Add("--max-seconds");
+        info.ArgumentList.Add(Math.Clamp(ReviewConfig.Current.CombatReplayMaxSeconds, 30, 1800).ToString());
         info.ArgumentList.Add("--parent-pid");
         info.ArgumentList.Add(System.Environment.ProcessId.ToString());
         info.ArgumentList.Add("--idle-timeout");

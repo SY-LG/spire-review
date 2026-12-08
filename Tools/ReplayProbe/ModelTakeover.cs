@@ -52,6 +52,7 @@ internal static class ModelTakeover
     private static int activeResetFlags = 134216475;
     private static int activeFromTurn = 1;
     private static int activeMaxTurns = 0;
+    private static int activeMaxSeconds = 180;
     private static FrameSource? cachedSource;
     private static int cachedResetFlags = -1;
 
@@ -335,6 +336,8 @@ internal static class ModelTakeover
                     ? Math.Max(0, ft.GetInt32()) : 1;
                 activeMaxTurns = root.TryGetProperty("maxTurns", out var mt) && mt.ValueKind == JsonValueKind.Number
                     ? Math.Max(0, mt.GetInt32()) : 0;
+                activeMaxSeconds = root.TryGetProperty("maxSeconds", out var ms) && ms.ValueKind == JsonValueKind.Number
+                    ? Math.Clamp(ms.GetInt32(), 30, 1800) : 180;
 
                 currentRunDone = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
                 try
@@ -634,7 +637,9 @@ internal static class ModelTakeover
         int safetyMaxSteps = 250;
         int turnsCompleted = 0;
         bool stoppedByTurnLimit = false;
-        ulong lastProgressMs = Time.GetTicksMsec();
+        ulong overallStart = Time.GetTicksMsec();
+        ulong overallLimitMs = (ulong)Math.Clamp(activeMaxSeconds, 30, 1800) * 1000UL;
+        ulong lastProgressMs = overallStart;
         int consecutiveIdleFrames = 0;
 
         async Task<bool> TryHandlePendingChoice()
@@ -717,7 +722,10 @@ internal static class ModelTakeover
         while (!combatEnded && CombatManager.Instance.IsInProgress && step < safetyMaxSteps)
         {
             MaybeHeartbeat("combat", player.PlayerCombatState?.TurnNumber ?? 1);
-            if (Time.GetTicksMsec() - lastProgressMs > 45000)
+            ulong nowMs = Time.GetTicksMsec();
+            if (nowMs - overallStart > overallLimitMs)
+                throw new TimeoutException($"COMBAT_TIMEOUT_LIMIT:{activeMaxSeconds}");
+            if (nowMs - lastProgressMs > 45000)
                 throw new TimeoutException("Model takeover stalled with no progress for 45s");
 
             if (await TryHandlePendingChoice())

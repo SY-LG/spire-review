@@ -16,6 +16,7 @@ public sealed class ReviewPreferences
     public int WorkerIdleMinutes { get; set; } = 10;
     public int DeepReplayWorkers { get; set; } = 2;
     public int WorkerTimeScale { get; set; } = 24;
+    public int CombatReplayMaxSeconds { get; set; } = 180;
     public bool PreferSpireAdvisor { get; set; } = true;
     public string CustomPythonPath { get; set; } = "";
     public string CustomModelsDir { get; set; } = "";

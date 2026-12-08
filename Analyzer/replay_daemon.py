@@ -910,10 +910,11 @@ class WarmReplayDaemon:
 
     def run_job(self, mcr_path: Path, model_path: Path, output_path: Path | None = None,
                 from_turn: int = 1, max_turns: int = 0, time_scale: float | None = None,
-                on_queue_tick=None, on_heartbeat=None):
+                max_seconds: int = 180, on_queue_tick=None, on_heartbeat=None):
         res = self._run_interactive_job(
             {"type": "run", "mcr": mcr_path.resolve().as_posix(),
-             "fromTurn": max(0, int(from_turn)), "maxTurns": max(0, int(max_turns))},
+             "fromTurn": max(0, int(from_turn)), "maxTurns": max(0, int(max_turns)),
+             "maxSeconds": max(30, min(1800, int(max_seconds)))},
             model_path, output_path, time_scale=time_scale,
             on_queue_tick=on_queue_tick, on_heartbeat=on_heartbeat,
         )
@@ -1050,6 +1051,7 @@ def serve(args):
                         from_turn=int(req.get("fromTurn", 1)),
                         max_turns=int(req.get("maxTurns", 0)),
                         time_scale=ts,
+                        max_seconds=int(req.get("maxSeconds", 180)),
                         on_queue_tick=lambda: _emit_run({"event": "queued"}),
                         on_heartbeat=lambda m: _emit_run({"event": "running", "stage": m.get("stage", ""), "turn": m.get("turn", 0)}),
                     )
