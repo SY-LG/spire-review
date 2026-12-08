@@ -319,16 +319,7 @@ internal sealed class HistoryReader(Node screen, NButton button, string journal,
         if (body == null) return;
         ClearChildren(body);
         var rawSteps = report.GetProperty("steps").EnumerateArray()
-            .Where(s =>
-            {
-                string actStatus = Get(s, "actual", "status").ToString();
-                if (actStatus == "room_declined") return false;
-                if (Get(s, "kind").ToString() == "CardSelect" && actStatus == "confirmed_selection" &&
-                    Items(Get(s, "actual", "rows")).Length == 0 &&
-                    Get(s, "minSelect").ValueKind == JsonValueKind.Number && Get(s, "minSelect").GetInt32() >= 1)
-                    return false;
-                return true;
-            })
+            .Where(s => Get(s, "actual", "status").ToString() != "room_declined")
             .ToArray();
         if (rawSteps.Length == 0)
         {
