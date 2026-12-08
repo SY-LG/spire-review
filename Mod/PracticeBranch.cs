@@ -2,14 +2,24 @@ using System.Text.Json;
 using Godot;
 using HarmonyLib;
 using MegaCrit.Sts2.Core.Combat;
+using MegaCrit.Sts2.Core.Commands;
+using MegaCrit.Sts2.Core.Entities.Cards;
+using MegaCrit.Sts2.Core.Entities.Gold;
+using MegaCrit.Sts2.Core.Entities.Merchant;
 using MegaCrit.Sts2.Core.Entities.Multiplayer;
 using MegaCrit.Sts2.Core.GameActions;
 using MegaCrit.Sts2.Core.GameActions.Multiplayer;
+using MegaCrit.Sts2.Core.Hooks;
 using MegaCrit.Sts2.Core.Logging;
+using MegaCrit.Sts2.Core.Models;
 using MegaCrit.Sts2.Core.Multiplayer.Game;
 using MegaCrit.Sts2.Core.Multiplayer.Replay;
 using MegaCrit.Sts2.Core.Multiplayer.Serialization;
 using MegaCrit.Sts2.Core.Nodes;
+using MegaCrit.Sts2.Core.Nodes.Screens;
+using MegaCrit.Sts2.Core.Nodes.Screens.CardSelection;
+using MegaCrit.Sts2.Core.Nodes.Screens.Overlays;
+using MegaCrit.Sts2.Core.Rewards;
 using MegaCrit.Sts2.Core.Rooms;
 using MegaCrit.Sts2.Core.Runs;
 using MegaCrit.Sts2.Core.Saves;
@@ -32,7 +42,15 @@ internal static class PracticeBranch
     private static bool savedBusMuted;
     private static bool audioMutedByUs;
 
-    internal static async void StartFromFloorSave(string savePath, int floor, string label, Action? closeReviewOverlay = null)
+    internal sealed record RoomPrefixStep(
+        string Kind, // "DiscardPotion", "ShopBuy", "ShopRemoval", "EventChoose", "RewardClaim", "OpenCardReward"
+        string Label = "",
+        int Index = -1,
+        string SubLabel = "",
+        int SubUpgrade = 0);
+
+    internal static async void StartFromFloorSave(string savePath, int floor, string label, Action? closeReviewOverlay = null,
+        IReadOnlyList<RoomPrefixStep>? prefixSteps = null, bool openShopInventory = false)
     {
         if (IsFastForwarding || !File.Exists(savePath)) return;
         try
@@ -40,12 +58,169 @@ internal static class PracticeBranch
             var save = JsonSerializer.Deserialize(File.ReadAllBytes(savePath), JsonSerializationUtility.GetTypeInfo<SerializableRun>())
                 ?? throw new InvalidDataException("Invalid SerializableRun snapshot");
             closeReviewOverlay?.Invoke();
+            bool hasPrefix = prefixSteps != null && prefixSteps.Count > 0;
+            if (hasPrefix)
+                BeginFastForwardUi(ReviewI18n.T(
+                    $"正在复现第 {floor} 层前序 {prefixSteps!.Count} 步操作...",
+                    $"Replaying {prefixSteps!.Count} prior step(s) on Floor {floor}..."));
+
             await LaunchSandboxRun(save, floor, label);
+
+            if (hasPrefix)
+                await FastForwardRoomPrefix(prefixSteps!);
+            if (openShopInventory && IsActive && NRun.Instance?.MerchantRoom is { } mr && GodotObject.IsInstanceValid(mr))
+                mr.OpenInventory();
         }
         catch (Exception ex)
         {
             Log.Error("SpireReview PracticeBranch floor launch failed: " + ex);
+            EndFastForwardUi();
             Exit();
+        }
+        finally
+        {
+            EndFastForwardUi();
+        }
+    }
+
+    private static async Task FastForwardRoomPrefix(IReadOnlyList<RoomPrefixStep> steps)
+    {
+        var game = NGame.Instance;
+        if (game == null) return;
+        var tree = game.GetTree();
+        var run = RunManager.Instance;
+        var state = run.DebugOnlyGetState();
+        if (state == null || state.Players.Count == 0) return;
+        var player = state.Players[0];
+
+        // Let room UI settle for a few frames after LoadRun
+        for (int f = 0; f < 6; f++)
+            await tree.ToSignal(tree, SceneTree.SignalName.ProcessFrame);
+
+        foreach (var step in steps)
+        {
+            if (!IsActive) return;
+            switch (step.Kind)
+            {
+                case "DiscardPotion":
+                    if (step.Index >= 0 && step.Index < player.PotionSlots.Count &&
+                        player.GetPotionAtSlotIndex(step.Index) is { } pot)
+                    {
+                        await PotionCmd.Discard(pot);
+                    }
+                    break;
+
+                case "ShopRemoval":
+                    if (state.CurrentRoom is MerchantRoom)
+                    {
+                        var inv = run.MerchantSynchronizer.GetLocalInventory();
+                        var remEntry = inv?.AllEntries.OfType<MerchantCardRemovalEntry>().FirstOrDefault(e => e.IsStocked);
+                        var deck = PileType.Deck.GetPile(player).Cards;
+                        var card = deck.FirstOrDefault(c => c.IsRemovable && c.Id.Entry == step.SubLabel && c.CurrentUpgradeLevel == step.SubUpgrade)
+                            ?? deck.FirstOrDefault(c => c.IsRemovable && c.Id.Entry == step.SubLabel);
+                        if (remEntry != null && card != null)
+                        {
+                            int price = remEntry.Cost;
+                            await CardPileCmd.RemoveFromDeck(card, showPreview: false);
+                            player.ExtraFields.CardShopRemovalsUsed++;
+                            await PlayerCmd.LoseGold(price, player, GoldLossType.Spent);
+                            remEntry.SetUsed();
+                            await Hook.AfterItemPurchased(state, player, remEntry, price);
+                        }
+                    }
+                    break;
+
+                case "ShopBuy":
+                    if (state.CurrentRoom is MerchantRoom)
+                    {
+                        var inv = run.MerchantSynchronizer.GetLocalInventory();
+                        var entry = inv?.AllEntries.FirstOrDefault(e => e.IsStocked && e switch
+                        {
+                            MerchantCardEntry ce => ce.CreationResult?.Card?.Id.Entry == step.Label,
+                            MerchantRelicEntry re => re.Model?.Id.Entry == step.Label,
+                            MerchantPotionEntry pe => pe.Model?.Id.Entry == step.Label,
+                            _ => false
+                        });
+                        if (entry != null)
+                            await entry.OnTryPurchaseUnsynchronized(inv!);
+                    }
+                    break;
+
+                case "EventChoose":
+                    {
+                        ulong waitEv = Time.GetTicksMsec();
+                        while (IsActive && (state.CurrentRoom is not EventRoom er || er.LocalMutableEvent?.CurrentOptions is not { Count: > 0 }) &&
+                               Time.GetTicksMsec() - waitEv < 8000)
+                            await tree.ToSignal(tree, SceneTree.SignalName.ProcessFrame);
+
+                        if (state.CurrentRoom is EventRoom evRoom && evRoom.LocalMutableEvent is { CurrentOptions: { Count: > 0 } opts })
+                        {
+                            int idx = -1;
+                            for (int i = 0; i < opts.Count; i++)
+                                if (opts[i].TextKey == step.Label) { idx = i; break; }
+                            if (idx < 0 && step.Index >= 0 && step.Index < opts.Count)
+                                idx = step.Index;
+                            if (idx >= 0)
+                            {
+                                var prevFirstKey = opts[0].TextKey;
+                                run.EventSynchronizer.ChooseLocalOption(idx);
+                                ulong waitNext = Time.GetTicksMsec();
+                                while (IsActive && state.CurrentRoom is EventRoom er2 &&
+                                       er2.LocalMutableEvent?.CurrentOptions is { Count: > 0 } o2 &&
+                                       o2[0].TextKey == prevFirstKey &&
+                                       Time.GetTicksMsec() - waitNext < 3000)
+                                    await tree.ToSignal(tree, SceneTree.SignalName.ProcessFrame);
+                            }
+                        }
+                    }
+                    break;
+
+                case "RewardClaim":
+                case "OpenCardReward":
+                    {
+                        ulong waitRw = Time.GetTicksMsec();
+                        while (IsActive && NOverlayStack.Instance?.Peek() is not NRewardsScreen &&
+                               Time.GetTicksMsec() - waitRw < 8000)
+                            await tree.ToSignal(tree, SceneTree.SignalName.ProcessFrame);
+
+                        if (NOverlayStack.Instance?.Peek() is NRewardsScreen rw && rw._rewardsSet is { } rSet)
+                        {
+                            Reward? target = rSet.Rewards.FirstOrDefault(r => !r.SuccessfullySelected && step.Label switch
+                            {
+                                "GoldReward" => r is GoldReward,
+                                "PotionReward" => r is PotionReward,
+                                "RelicReward" => r is RelicReward,
+                                "CardReward" or "SpecialCardReward" => r is CardReward,
+                                _ => r.GetType().Name == step.Label
+                            });
+                            if (target != null)
+                            {
+                                if (step.Kind == "OpenCardReward")
+                                {
+                                    _ = run.RewardsSetSynchronizer.SelectLocalReward(target);
+                                    for (int f = 0; f < 4; f++)
+                                        await tree.ToSignal(tree, SceneTree.SignalName.ProcessFrame);
+                                }
+                                else if (target is CardReward cr && !string.IsNullOrEmpty(step.SubLabel))
+                                {
+                                    var pickCard = cr.Cards.FirstOrDefault(c => c.Id.Entry == step.SubLabel);
+                                    if (pickCard != null)
+                                    {
+                                        await CardPileCmd.Add(pickCard, PileType.Deck);
+                                        rSet.Rewards.Remove(cr);
+                                    }
+                                }
+                                else if (target is not CardReward)
+                                {
+                                    await run.RewardsSetSynchronizer.SelectLocalReward(target);
+                                }
+                            }
+                        }
+                    }
+                    break;
+            }
+            for (int f = 0; f < 3; f++)
+                await tree.ToSignal(tree, SceneTree.SignalName.ProcessFrame);
         }
     }
 

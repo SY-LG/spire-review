@@ -628,7 +628,9 @@ internal sealed class HistoryReader(Node screen, NButton button, string journal,
                 bool hasSave = Recorder.FindArchivedFloorSave(journal, id, fl, postRoom: wantPost) != null;
                 practiceBtn.Disabled = !hasSave;
                 practiceBtn.Text = hasSave
-                    ? ReviewI18n.T("▶ 从本层重玩", "▶ Play Floor")
+                    ? (shopOverviewMode || kindStr == "Map"
+                        ? ReviewI18n.T("▶ 从本层重玩", "▶ Play Floor")
+                        : ReviewI18n.T("▶ 从此步重玩", "▶ Play Step"))
                     : ReviewI18n.T("无本层快照", "No Floor Save");
             }
             ReviewTheme.FitButtonText(practiceBtn, 13, 10, 20);
@@ -688,7 +690,91 @@ internal sealed class HistoryReader(Node screen, NButton button, string journal,
                     bool wantPost = kindStr is "Reward" or "CardReward" or "Map";
                     string? savePath = Recorder.FindArchivedFloorSave(journal, id, fl, postRoom: wantPost);
                     if (savePath == null) return;
-                    PracticeBranch.StartFromFloorSave(savePath, fl, phases[current], closeReview);
+
+                    var prefixSteps = new List<PracticeBranch.RoomPrefixStep>();
+                    bool openShopInv = false;
+                    int curRawIdx = rawIdxOf[current];
+                    string seg = Get(cur, "segment").ToString();
+
+                    if (!shopOverviewMode && kindStr != "Map")
+                    {
+                        for (int k = 0; k < curRawIdx; k++)
+                        {
+                            var rk = rawSteps[k];
+                            if (Get(rk, "segment").ToString() != seg || Get(rk, "floor").ToString() != fl.ToString())
+                                continue;
+                            string rkKind = Get(rk, "kind").ToString();
+                            var actObj = Get(rk, "actual");
+                            string actSt = Get(actObj, "status").ToString();
+                            var actRows = Items(Get(actObj, "rows"));
+                            if (actSt != "confirmed" || actRows.Length != 1 || !actRows[0].TryGetInt32(out int rowIdx))
+                                continue;
+                            var rows = Items(Get(rk, "rows"));
+                            if ((uint)rowIdx >= rows.Length) continue;
+                            var chosenRow = rows[rowIdx];
+                            string verb = Get(chosenRow, "verb").ToString();
+                            string label = Get(chosenRow, "label").ToString();
+                            int srcIdx = Get(chosenRow, "source").ValueKind == JsonValueKind.Number && Get(chosenRow, "source").TryGetInt32(out int si) ? si : -1;
+
+                            if (phases[current] == shopPhaseLabel && rkKind == "Shop")
+                            {
+                                openShopInv = true;
+                                if (verb == "5")
+                                    prefixSteps.Add(new PracticeBranch.RoomPrefixStep("DiscardPotion", label, srcIdx));
+                                else if (label == "MerchantCardRemovalEntry")
+                                {
+                                    string remCard = "";
+                                    int remUpg = 0;
+                                    if (k + 1 < curRawIdx && Get(rawSteps[k + 1], "kind").ToString() == "CardSelect")
+                                    {
+                                        var csStep = rawSteps[k + 1];
+                                        var csRows = Items(Get(csStep, "actual", "rows"));
+                                        if (csRows.Length == 1 && csRows[0].TryGetInt32(out int csRowIdx))
+                                        {
+                                            var cand = Items(Get(csStep, "candidates")).FirstOrDefault(c => Get(c, "row").TryGetInt32(out int cr) && cr == csRowIdx);
+                                            if (cand.ValueKind == JsonValueKind.Object)
+                                            {
+                                                remCard = Get(cand, "card").ToString();
+                                                remUpg = Get(cand, "level").ValueKind == JsonValueKind.Number && Get(cand, "level").TryGetInt32(out int lv) ? lv : 0;
+                                            }
+                                        }
+                                    }
+                                    prefixSteps.Add(new PracticeBranch.RoomPrefixStep("ShopRemoval", label, srcIdx, remCard, remUpg));
+                                }
+                                else if (verb is "11" or "12")
+                                    prefixSteps.Add(new PracticeBranch.RoomPrefixStep("ShopBuy", label, srcIdx));
+                            }
+                            else if (kindStr == "Event" && rkKind == "Event" && verb is "11" or "12")
+                            {
+                                prefixSteps.Add(new PracticeBranch.RoomPrefixStep("EventChoose", label, rowIdx));
+                            }
+                            else if (kindStr is "Reward" or "CardReward" && rkKind == "Reward")
+                            {
+                                if (verb == "5")
+                                    prefixSteps.Add(new PracticeBranch.RoomPrefixStep("DiscardPotion", label, srcIdx));
+                                else if (verb is "11" or "12")
+                                {
+                                    string pickedCard = "";
+                                    if (label is "CardReward" or "SpecialCardReward" && k + 1 < curRawIdx && Get(rawSteps[k + 1], "kind").ToString() == "CardReward")
+                                    {
+                                        var crAct = Get(rawSteps[k + 1], "actual");
+                                        string crLbl = Get(crAct, "label").ToString();
+                                        if (crLbl != "Skip" && crLbl != "SKIP") pickedCard = crLbl;
+                                    }
+                                    prefixSteps.Add(new PracticeBranch.RoomPrefixStep("RewardClaim", label, srcIdx, pickedCard));
+                                }
+                            }
+                        }
+                        if (kindStr == "CardReward")
+                            prefixSteps.Add(new PracticeBranch.RoomPrefixStep("OpenCardReward", "CardReward"));
+                        if (phases[current] == shopPhaseLabel && !shopOverviewMode)
+                            openShopInv = true;
+                    }
+
+                    string lbl = prefixSteps.Count > 0
+                        ? $"{phases[current]} · 第 {prefixSteps.Count + 1} 步"
+                        : phases[current];
+                    PracticeBranch.StartFromFloorSave(savePath, fl, lbl, closeReview, prefixSteps, openShopInv);
                 }
             };
         }
