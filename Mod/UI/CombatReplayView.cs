@@ -253,7 +253,7 @@ internal static class CombatReplayView
                 {
                     string tail = ex.Message[(idx + "COMBAT_TIMEOUT_LIMIT:".Length)..].Trim();
                     string sec = new string(tail.TakeWhile(char.IsDigit).ToArray());
-                    if (string.IsNullOrEmpty(sec)) sec = Math.Clamp(ReviewConfig.Current.CombatReplayMaxSeconds, 30, 1800).ToString();
+                    if (string.IsNullOrEmpty(sec)) sec = ReviewConfig.Current.EffectiveCombatReplayMaxSeconds.ToString();
                     statusLbl.Text = T(
                         $"模型重打耗时超过当前整场总时长上限（{sec} 秒）。\n本场战斗回合或操作较多，可在 Mod 设置 →「单场重打总时长上限」中调大后点击下方重试。",
                         $"Combat replay exceeded the configured time limit ({sec}s).\nFor long fights, increase 'Single Combat Replay Time Limit' in Mod Settings and retry.");
@@ -313,7 +313,7 @@ internal static class CombatReplayView
             info.ArgumentList.Add(fromTurn.ToString());
         }
         info.ArgumentList.Add("--max-seconds");
-        info.ArgumentList.Add(Math.Clamp(ReviewConfig.Current.CombatReplayMaxSeconds, 30, 1800).ToString());
+        info.ArgumentList.Add(ReviewConfig.Current.EffectiveCombatReplayMaxSeconds.ToString());
         info.ArgumentList.Add("--parent-pid");
         info.ArgumentList.Add(System.Environment.ProcessId.ToString());
         info.ArgumentList.Add("--idle-timeout");

@@ -130,7 +130,7 @@ public static partial class Recorder
                 schema = 2, runId, historyStartTime = ____startTime, profile,
                 mode = __result.GameMode.ToString(), ascension = __result.AscensionLevel,
                 custom = __result.IsCustomGame, modifiers = __result.Modifiers.Select(m => m.Id.Entry).ToArray(),
-                character, recorder = "0.12.0", game = typeof(GameAction).Module.ModuleVersionId, modelComparable = false
+                character, recorder = ReviewConfig.ModVersion, game = typeof(GameAction).Module.ModuleVersionId, modelComparable = false
             };
             string? diagnostic = null;
             if (File.Exists(System.IO.Path.Combine(directory, "diagnostics.enabled")))

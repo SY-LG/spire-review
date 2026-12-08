@@ -6,7 +6,8 @@ import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "Analyzer"))
 from batch_turn_replay import diff_post_turn_states  # noqa: E402
-from replay_daemon import BatchTurnJob, COMPARE_VERSION, WarmReplayDaemon  # noqa: E402
+from replay_daemon import BatchTurnJob, WarmReplayDaemon  # noqa: E402
+from version_compat import MOD_VERSION  # noqa: E402
 
 
 def _make_snap(**overrides):
@@ -127,7 +128,7 @@ class BatchTurnDiffTest(unittest.TestCase):
             out_path.write_text(json.dumps({
                 "runId": "RUN1",
                 "status": "completed",
-                "compareVersion": COMPARE_VERSION,
+                "modVersion": MOD_VERSION,
                 "model": {"file": "old.pt", "sha256": "OLD_SHA"},
                 "turns": [{"floor": 1, "combat": 1, "turn": 1, "status": "ok", "isDiff": False, "reasons": []}],
             }), encoding="utf-8")

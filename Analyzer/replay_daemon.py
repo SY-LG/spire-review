@@ -23,10 +23,10 @@ WORKSPACE = REPO.parent
 VENDOR = REPO / "vendor" / "spire-advisor"
 PROBE_DIR = REPO / "Tools" / "ReplayProbe"
 PROBE_NAME = "SpireReviewReplayProbe"
-COMPARE_VERSION = 3
 
 sys.path.insert(0, str(VENDOR / "server"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from version_compat import MIN_TURN_DIFF_VERSION, MOD_VERSION, version_gte  # noqa: E402
 
 WORKER_SCRIPT = """extends SceneTree
 func _initialize():
@@ -469,9 +469,9 @@ class BatchTurnJob:
         failed_cnt = sum(1 for r in ordered if r.get("status") in ("error", "aborted", "baseline_failed"))
         missing_cnt = sum(1 for r in ordered if r.get("status") == "missing_replay")
         payload = {
+            "modVersion": MOD_VERSION,
             "runId": self.run_id,
             "status": final_status,
-            "compareVersion": COMPARE_VERSION,
             "workers": self.max_workers,
             "timeScale": self.time_scale,
             "elapsedSeconds": round(time.monotonic() - self.t_start, 2),
@@ -554,7 +554,7 @@ class BatchTurnJob:
                     prev_sha = (prev_doc.get("model") or {}).get("sha256")
                     if (prev_doc.get("runId") == self.run_id
                             and prev_sha == self.model_sha
-                            and int(prev_doc.get("compareVersion") or 0) == COMPARE_VERSION):
+                            and version_gte(prev_doc.get("modVersion"), MIN_TURN_DIFF_VERSION)):
                         for item in prev_doc.get("turns") or []:
                             if item.get("status", "ok") == "ok" and "missing_baseline" not in (item.get("reasons") or []):
                                 self.turn_results[(int(item["floor"]), int(item["combat"]), int(item["turn"]))] = item
@@ -901,6 +901,7 @@ class WarmReplayDaemon:
             job_payload, engine, reset_flags, high_priority=True, time_scale=time_scale,
             on_queue_tick=on_queue_tick, on_heartbeat=on_heartbeat,
         )
+        result["modVersion"] = MOD_VERSION
         result["model"] = {"file": model_path.name, "sha256": model_sha, "resetFlags": reset_flags}
         result["elapsedSeconds"] = round(time.monotonic() - t0, 2)
         if output_path:

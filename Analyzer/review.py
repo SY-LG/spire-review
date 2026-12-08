@@ -18,7 +18,9 @@ sys.path.insert(0, str(VENDOR / "server"))
 BASELINE = "7dbeca68faed29c100c9895422b6f6b3d2c0b118"
 # Both pinned revisions use the same observation schema and layout.
 SUPPORTED_ENCODERS = {BASELINE, "7987115759ca4101ef9a0427f32696be8fe89615"}
-VERSION = "0.8.0"
+from version_compat import MOD_VERSION
+
+VERSION = MOD_VERSION
 SUPPORTED_CHARACTERS = {"IRONCLAD", "SILENT", "DEFECT", "REGENT", "NECROBINDER", "FOOL"}
 ROOM_VERBS = {"DiscardPotion": 5, "Travel": 6, "ChooseOption": 11, "PickOfferCard": 12, "Proceed": 13, "OpenChest": 14, "Skip": 10}
 ENDINGS = {"combat_ended", "combat_won", "combat_victory_saved", "run_ended"}
@@ -734,7 +736,7 @@ def analyze(events, engine=None, *, shop_branches=False):
             group = None
     annotate_combat_equivalence(steps)
     outcome = next(((e.get("data") or {}).get("isVictory") for e in reversed(events) if e["kind"] == "run_ended"), None)
-    return {"reportSchema": 4, "outcome": outcome, "modeName": header.get("mode"), "ascension": header.get("ascension"), "analyzer": VERSION, "encoderBaseline": BASELINE, "runId": header.get("runId"), "character": header.get("character"),
+    return {"modVersion": MOD_VERSION, "outcome": outcome, "modeName": header.get("mode"), "ascension": header.get("ascension"), "analyzer": VERSION, "encoderBaseline": BASELINE, "runId": header.get("runId"), "character": header.get("character"),
             "scope": "recorded_decisions", "decisionCount": sum(s.get("step") is not None for s in steps),
             "steps": steps}
 

@@ -1253,7 +1253,6 @@ internal static class ModelTakeover
         {
             status,
             source = "native_worker",
-            shelfSchema = 3,
             reason = stopReason,
             finalGold = player.Gold,
             finalState,

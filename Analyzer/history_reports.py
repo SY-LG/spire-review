@@ -9,6 +9,9 @@ import subprocess
 import sys
 import tempfile
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from version_compat import MIN_REPORT_VERSION, version_gte  # noqa: E402
+
 
 def association(journal, run_id, model_hash):
     if not re.fullmatch(r"[0-9A-F]{64}", run_id) or not re.fullmatch(r"[0-9a-f]{64}", model_hash):
@@ -60,7 +63,7 @@ def resolve_report(journal, models):
     def matches(path):
         try:
             report = json.loads(path.read_bytes())
-            return (report.get("reportSchema") == 4
+            return (version_gte(report.get("modVersion"), MIN_REPORT_VERSION)
                     and report.get("runId") == run_id and report.get("character") == character
                     and report.get("mode") == "inference" and (report.get("model") or {}).get("sha256") == key
                     and isinstance(report.get("steps"), list))

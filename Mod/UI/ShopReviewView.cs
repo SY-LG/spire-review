@@ -18,7 +18,7 @@ internal static class ShopReviewView
         try
         {
             using var doc = JsonDocument.Parse(File.ReadAllBytes(cachePath));
-            if (Get(doc.RootElement, "shelfSchema").TryGetInt32(out int ver) && ver >= 3 &&
+            if (ReviewConfig.IsVersionCompatible(Get(doc.RootElement, "modVersion").ToString(), ReviewConfig.MinShopCacheVersion) &&
                 CombatReplayView.MatchesCurrentModel(doc.RootElement, character))
             {
                 cached = doc.RootElement.Clone();

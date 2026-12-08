@@ -2,7 +2,7 @@
   "id": "SpireReview",
   "name": "Spire Review",
   "author": "SYLG",
-  "version": "0.20.0",
+  "version": "0.21.0",
   "description": "Single-player post-game review recorder and in-game analysis UI for v0.114.0.",
   "has_dll": true,
   "has_pck": false,
