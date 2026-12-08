@@ -633,6 +633,12 @@ def analyze(events, engine=None, *, shop_branches=False):
                     if dest is not None:
                         pending_map = step, act, dest, row
             step.update(actual=player, rows=d["rows"])
+            if (d["kind"] == "CardSelect" and player.get("status") == "confirmed_selection"
+                    and len(player.get("rows") or ()) == 0 and (d.get("minSelect") or 0) >= 1):
+                # Player opened a cancelable deck selection (e.g. Campfire Smith / Shop Removal) and cancelled out.
+                steps.pop()
+                last_step = d["step"]
+                continue
             if (d["kind"] == "Reward" and player.get("status") == "unmatched_input"
                     and any(e["kind"] == "room_declined" for _, e in actions.get((segment, event.get("action")), []))):
                 # Clicking a blocked reward (e.g., PotionReward when belt is full) is rejected by the game as a no-op.
