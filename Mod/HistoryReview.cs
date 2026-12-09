@@ -389,11 +389,11 @@ internal sealed class HistoryReader(Node screen, NButton button, string journal,
             summaryRow.AddChild(ReviewTheme.MakePill(ReviewI18n.T($"总一致 {(double)agrees / compared:P1}", $"Total {(double)agrees / compared:P1}"), ReviewTheme.AgreeGreen, 12));
         if (combatCompared > 0)
             summaryRow.AddChild(ReviewTheme.MakePill(
-                ReviewI18n.T($"局内分歧 {combatDiffs}（{(double)combatAgrees / combatCompared:P0}）", $"Combat Diff {combatDiffs} ({(double)combatAgrees / combatCompared:P0})"),
+                ReviewI18n.T($"局内分歧 {combatDiffs}/{combatCompared}（一致 {(double)combatAgrees / combatCompared:P0}）", $"Combat Diff {combatDiffs}/{combatCompared} ({(double)combatAgrees / combatCompared:P0} Agree)"),
                 combatDiffs > 0 ? ReviewTheme.DisagreeRed : ReviewTheme.PlayerBlue, 12));
         if (macroCompared > 0)
             summaryRow.AddChild(ReviewTheme.MakePill(
-                ReviewI18n.T($"局外分歧 {macroDiffs}（{(double)macroAgrees / macroCompared:P0}）", $"Macro Diff {macroDiffs} ({(double)macroAgrees / macroCompared:P0})"),
+                ReviewI18n.T($"局外分歧 {macroDiffs}/{macroCompared}（一致 {(double)macroAgrees / macroCompared:P0}）", $"Macro Diff {macroDiffs}/{macroCompared} ({(double)macroAgrees / macroCompared:P0} Agree)"),
                 macroDiffs > 0 ? ReviewTheme.EnergyOrange : ReviewTheme.Gold, 12));
         var turnDiffBadgeHost = new HBoxContainer();
         turnDiffBadgeHost.AddThemeConstantOverride("separation", 6);
@@ -807,8 +807,14 @@ internal sealed class HistoryReader(Node screen, NButton button, string journal,
                 RefreshDiffButtons();
                 return;
             }
+            int validTurns = Math.Max(0, s.Total - s.FailedTurns - s.MissingReplays);
+            string turnPillText = validTurns > 0
+                ? ReviewI18n.T(
+                    $"回合分歧 {s.Diffs}/{validTurns}（一致 {(double)Math.Max(0, validTurns - s.Diffs) / validTurns:P0}）",
+                    $"Turn Diff {s.Diffs}/{validTurns} ({(double)Math.Max(0, validTurns - s.Diffs) / validTurns:P0} Agree)")
+                : ReviewI18n.T($"回合分歧 {s.Diffs}/{s.Total}", $"Turn Diff {s.Diffs}/{s.Total}");
             turnDiffBadgeHost.AddChild(ReviewTheme.MakePill(
-                ReviewI18n.T($"回合分歧 {s.Diffs}/{s.Total}", $"Turn Diff {s.Diffs}/{s.Total}"),
+                turnPillText,
                 s.Diffs > 0 ? ReviewTheme.ModelPurple : ReviewTheme.AgreeGreen, 12));
 
             var tMap = TurnDiffView.ReadTurnMap(journal, id, character);
