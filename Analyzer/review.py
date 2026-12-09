@@ -792,8 +792,11 @@ def analyze(events, engine=None, *, shop_branches=False):
             group = None
     annotate_combat_equivalence(steps)
     outcome = next(((e.get("data") or {}).get("isVictory") for e in reversed(events) if e["kind"] == "run_ended"), None)
+    reloads = max(0, len({e.get("segment") for e in events if e.get("segment")}) - 1)
+    gaps = sum(1 for s in steps if s.get("kind") in ("gap", "decision_gap", "observation_unavailable"))
     return {"modVersion": MOD_VERSION, "outcome": outcome, "modeName": header.get("mode"), "ascension": header.get("ascension"), "analyzer": VERSION, "encoderBaseline": BASELINE, "runId": header.get("runId"), "character": header.get("character"),
             "scope": "recorded_decisions", "decisionCount": sum(s.get("step") is not None for s in steps),
+            "reloads": reloads, "gaps": gaps,
             "steps": steps}
 
 

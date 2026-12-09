@@ -37,6 +37,8 @@ internal static class PracticeBranch
     internal static bool IsActive { get; private set; }
     internal static bool IsFastForwarding { get; private set; }
 
+    private const string PracticeSaveFileName = "spire_review_practice.save";
+    private static bool exitingToMenu;
     private static CanvasLayer? hudBanner;
     private static CanvasLayer? ffOverlay;
     private static bool savedBusMuted;
@@ -266,12 +268,15 @@ internal static class PracticeBranch
         if (run.DebugOnlyGetState() != null)
             run.CleanUp(graceful: false);
 
+        exitingToMenu = false;
         IsActive = true;
         var runState = RunState.FromSerializable(save);
         await run.SetUpSavedSingleplayer(runState, save);
-        run.ShouldSave = false;
+        run.ShouldSave = true; // Saves go strictly to spire_review_practice.save via GetRunSavePath redirect
+        run.CombatReplayWriter.IsEnabled = false; // Prevent external combat-rewind mods from creating/replaying practice .mcr
         var game = NGame.Instance ?? throw new InvalidOperationException("NGame.Instance is null");
         await game.LoadRun(runState, save.PreFinishedRoom);
+        try { await SaveManager.Instance.SaveRun(null); } catch { }
         ShowHudBanner(floor, label);
     }
 
@@ -420,8 +425,8 @@ internal static class PracticeBranch
         margin.AddChild(center);
 
         string text = ReviewI18n.T(
-            $"练习分支 · 第 {floor} 层（{label}）· 不存档 / 不支持 SL（退出或 SL 将返回主菜单）",
-            $"Practice Branch · Floor {floor} ({label}) · No Save / No SL (Exit returns to Menu)");
+            $"练习分支 · 第 {floor} 层（{label}）· 独立练习存档（不影响正式存档与战绩）",
+            $"Practice Branch · Floor {floor} ({label}) · Isolated Practice Save (Safe from Main Saves)");
         var pill = ReviewTheme.MakePill(text, ReviewTheme.Gold, 13, new Color(0.06f, 0.10f, 0.14f, 0.88f));
         pill.MouseFilter = Control.MouseFilterEnum.Ignore;
         center.AddChild(pill);
@@ -431,6 +436,7 @@ internal static class PracticeBranch
     internal static void Exit(bool showNotice = false)
     {
         bool wasActive = IsActive;
+        exitingToMenu = false;
         EndFastForwardUi();
         RemoveLayer(ref hudBanner);
         IsActive = false;
@@ -451,13 +457,13 @@ internal static class PracticeBranch
         var center = new CenterContainer { MouseFilter = Control.MouseFilterEnum.Ignore };
         margin.AddChild(center);
         var pill = ReviewTheme.MakePill(
-            ReviewI18n.T("练习分支不支持 SL，已安全退出（未影响正式存档与战绩）",
-                         "Practice branch does not support SL; exited safely without affecting saves."),
-            ReviewTheme.EnergyOrange, 14, new Color(0.06f, 0.10f, 0.14f, 0.94f));
+            ReviewI18n.T("已退出练习分支，正式存档与历史战绩未受影响",
+                         "Exited practice branch safely; main saves and run history untouched."),
+            ReviewTheme.AgreeGreen, 14, new Color(0.06f, 0.10f, 0.14f, 0.94f));
         center.AddChild(pill);
         try
         {
-            await Task.Delay(3200);
+            await Task.Delay(2800);
         }
         catch { }
         Callable.From(() =>
@@ -475,32 +481,16 @@ internal static class PracticeBranch
 
     // ---- Sandbox isolation Harmony patches ----
 
-    [HarmonyPatch(typeof(SaveManager), nameof(SaveManager.SaveRun))]
-    private static class BlockSaveRun
+    // Redirect all singleplayer run save I/O (SaveRun, LoadRunSave, DeleteCurrentRun, IncrementNumReloads)
+    // to an isolated practice save file so none of the 3 real save slots can ever be touched.
+    [HarmonyPatch(typeof(RunSaveManager), nameof(RunSaveManager.GetRunSavePath))]
+    private static class RedirectPracticeSavePath
     {
-        static bool Prefix(ref Task __result)
+        static void Prefix(ref string fileName)
         {
-            if (!IsActive) return true;
-            __result = Task.CompletedTask;
-            return false;
+            if (IsActive && fileName == RunSaveManager.runSaveFileName)
+                fileName = PracticeSaveFileName;
         }
-    }
-
-    [HarmonyPatch(typeof(SaveManager), nameof(SaveManager.IncrementNumReloads))]
-    private static class BlockIncrementReloads
-    {
-        static bool Prefix(ref Task __result)
-        {
-            if (!IsActive) return true;
-            __result = Task.CompletedTask;
-            return false;
-        }
-    }
-
-    [HarmonyPatch(typeof(SaveManager), nameof(SaveManager.DeleteCurrentRun))]
-    private static class BlockDeleteCurrentRun
-    {
-        static bool Prefix() => !IsActive;
     }
 
     [HarmonyPatch(typeof(SaveManager), nameof(SaveManager.SaveRunHistory))]
@@ -515,12 +505,33 @@ internal static class PracticeBranch
         static bool Prefix() => !IsActive;
     }
 
+    // Keep CombatReplayWriter disabled even if QuickSL reloads spire_review_practice.save inside practice mode.
+    [HarmonyPatch(typeof(RunManager), nameof(RunManager.Launch))]
+    private static class KeepPracticeWriterDisabled
+    {
+        static void Postfix(RunManager __instance)
+        {
+            if (IsActive)
+                __instance.CombatReplayWriter.IsEnabled = false;
+        }
+    }
+
+    // Only release PracticeBranch isolation when actually returning to the Main Menu (not on mid-practice QuickSL CleanUp).
+    [HarmonyPatch(typeof(NGame), nameof(NGame.ReturnToMainMenu))]
+    private static class MarkExitToMainMenu
+    {
+        static void Prefix()
+        {
+            if (IsActive) exitingToMenu = true;
+        }
+    }
+
     [HarmonyPatch(typeof(RunManager), nameof(RunManager.CleanUp))]
     private static class ExitOnCleanUp
     {
         static void Postfix()
         {
-            if (IsActive) Exit(showNotice: true);
+            if (IsActive && exitingToMenu) Exit(showNotice: true);
         }
     }
 }

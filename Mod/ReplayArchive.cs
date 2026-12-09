@@ -15,22 +15,41 @@ public static partial class Recorder
     [HarmonyPatch(typeof(CombatReplayWriter), nameof(CombatReplayWriter.WriteReplay))]
     private static class ArchiveCombatReplay
     {
-        static void Postfix(string filePath, bool stopRecording)
+        private sealed record PreWriteState(bool Enabled, string SourcePath, bool Existed, long LastWriteTicks, long Length);
+
+        static void Prefix(CombatReplayWriter __instance, string filePath, out PreWriteState? __state)
         {
-            if (!ReviewConfig.Current.ArchiveCombatReplays || writer == null || string.IsNullOrEmpty(currentRunId) || string.IsNullOrEmpty(currentReviewDir))
+            __state = null;
+            if (!ReviewConfig.Current.ArchiveCombatReplays || PracticeBranch.IsActive ||
+                writer == null || string.IsNullOrEmpty(currentRunId) || string.IsNullOrEmpty(currentReviewDir))
                 return;
-            if (RunManager.Instance.NetService.Type != NetGameType.Singleplayer)
+            if (!__instance.IsEnabled || RunManager.Instance.NetService.Type != NetGameType.Singleplayer)
                 return;
             try
             {
                 string source = ProjectSettings.GlobalizePath(filePath);
-                if (!File.Exists(source)) return;
+                var fi = new FileInfo(source);
+                __state = new PreWriteState(true, source, fi.Exists, fi.Exists ? fi.LastWriteTimeUtc.Ticks : 0, fi.Exists ? fi.Length : 0);
+            }
+            catch { }
+        }
+
+        static void Postfix(PreWriteState? __state)
+        {
+            if (__state is not { Enabled: true }) return;
+            try
+            {
+                var fi = new FileInfo(__state.SourcePath);
+                if (!fi.Exists) return;
+                // Only archive if WriteReplay actually wrote/updated the file in this call
+                if (__state.Existed && fi.LastWriteTimeUtc.Ticks == __state.LastWriteTicks && fi.Length == __state.Length)
+                    return;
                 int floor = RunManager.Instance.DebugOnlyGetState()?.TotalFloor ?? 0;
                 if (floor <= 0) return;
                 string destDir = Path.Combine(currentReviewDir, "replays", currentRunId);
                 Directory.CreateDirectory(destDir);
                 string dest = Path.Combine(destDir, $"floor{floor}-combat{combat}.mcr");
-                File.Copy(source, dest, overwrite: true);
+                File.Copy(__state.SourcePath, dest, overwrite: true);
             }
             catch (Exception ex)
             {
@@ -71,16 +90,9 @@ public static partial class Recorder
     internal static string? FindArchivedReplay(string journalPath, string runId, int floor, int combatIndex)
     {
         string? reviewDir = Path.GetDirectoryName(journalPath);
-        if (string.IsNullOrEmpty(reviewDir)) return null;
+        if (string.IsNullOrEmpty(reviewDir) || floor <= 0 || combatIndex <= 0) return null;
         string exact = Path.Combine(reviewDir, "replays", runId, $"floor{floor}-combat{combatIndex}.mcr");
-        if (File.Exists(exact)) return exact;
-        string dir = Path.Combine(reviewDir, "replays", runId);
-        if (Directory.Exists(dir))
-        {
-            var match = Directory.EnumerateFiles(dir, $"floor{floor}-*.mcr").FirstOrDefault();
-            if (match != null) return match;
-        }
-        return null;
+        return File.Exists(exact) ? exact : null;
     }
 
     internal static void ArchiveFloorSave(SerializableRun save)

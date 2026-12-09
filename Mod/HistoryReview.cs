@@ -399,6 +399,18 @@ internal sealed class HistoryReader(Node screen, NButton button, string journal,
         turnDiffBadgeHost.AddThemeConstantOverride("separation", 6);
         summaryRow.AddChild(turnDiffBadgeHost);
 
+        int reloadsCount = Get(report, "reloads").ValueKind == JsonValueKind.Number && Get(report, "reloads").TryGetInt32(out int rc) ? rc : 0;
+        int gapsCount = Get(report, "gaps").ValueKind == JsonValueKind.Number && Get(report, "gaps").TryGetInt32(out int gc) ? gc : 0;
+        if (reloadsCount > 0 || gapsCount > 0)
+        {
+            string warnText = reloadsCount > 0 && gapsCount > 0
+                ? ReviewI18n.T($"含 SL/重载 {reloadsCount} 次 · 缺口 {gapsCount}", $"Reloads {reloadsCount} · Gaps {gapsCount}")
+                : gapsCount > 0
+                    ? ReviewI18n.T($"含记录缺口/倒带（{gapsCount} 处）", $"Gaps/Rewind ({gapsCount})")
+                    : ReviewI18n.T($"含 SL/重载（{reloadsCount} 次）", $"Reloads/SL ({reloadsCount})");
+            summaryRow.AddChild(ReviewTheme.MakePill(warnText, ReviewTheme.EnergyOrange, 12));
+        }
+
         if (hiddenTrivial > 0 || showTrivialSteps)
         {
             var trivialBtn = new Button
