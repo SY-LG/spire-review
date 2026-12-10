@@ -8,6 +8,7 @@ using MegaCrit.Sts2.Core.Modding;
 using MegaCrit.Sts2.Core.Multiplayer.Replay;
 using MegaCrit.Sts2.Core.Nodes.Debug.Multiplayer;
 using MegaCrit.Sts2.Core.Runs;
+using MegaCrit.Sts2.Core.Saves;
 
 namespace SpireReviewReplayProbe;
 
@@ -32,6 +33,8 @@ public static class ReplayDriver
         };
         var harmony = new Harmony("sylg.spirereview.replayprobe");
         harmony.CreateClassProcessor(typeof(ReplayDriver)).Patch();
+        harmony.CreateClassProcessor(typeof(SuppressFtueSeenPatch)).Patch();
+        harmony.CreateClassProcessor(typeof(SuppressPopupSeenPatch)).Patch();
         if (ModelTakeover.IsActive)
             ModelTakeover.Install(harmony);
         else
@@ -97,5 +100,25 @@ public static class ReplayDriver
             }
         }
         Log.Info("ReplayProbe submitted the final event");
+    }
+}
+
+[HarmonyPatch(typeof(SaveManager), nameof(SaveManager.SeenFtue))]
+internal static class SuppressFtueSeenPatch
+{
+    static bool Prefix(ref bool __result)
+    {
+        __result = true;
+        return false;
+    }
+}
+
+[HarmonyPatch(typeof(SaveManager), nameof(SaveManager.SeenPopup))]
+internal static class SuppressPopupSeenPatch
+{
+    static bool Prefix(ref bool __result)
+    {
+        __result = true;
+        return false;
     }
 }

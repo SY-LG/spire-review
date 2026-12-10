@@ -141,7 +141,8 @@ internal static class CombatReplayView
     }
 
     internal static void Open(Node host, Theme theme, string journalPath, string runId, string character,
-        int floor, int combatIndex, string mcrPath, JsonElement[] playerCombatSteps, int focusTurn = 1, int initialFromTurn = 1)
+        int floor, int combatIndex, string mcrPath, JsonElement[] playerCombatSteps, int focusTurn = 1, int initialFromTurn = 1,
+        (string[] Added, string[] Removed)? playerDeckDiff = null, int? playerPostCombatHp = null)
     {
         var (_, body, _) = ReviewTheme.CreateOverlay(
             host,
@@ -202,7 +203,7 @@ internal static class CombatReplayView
                     if (MatchesCurrentModel(doc.RootElement, character) &&
                         Get(doc.RootElement, "status").ToString() == "completed")
                     {
-                        RenderComparison(contentHost, playerCombatSteps, doc.RootElement.Clone(), focusTurn, fromTurn, () => LoadMode(fromTurn));
+                        RenderComparison(contentHost, playerCombatSteps, doc.RootElement.Clone(), focusTurn, fromTurn, () => LoadMode(fromTurn), playerDeckDiff, playerPostCombatHp);
                         return;
                     }
                 }
@@ -221,7 +222,7 @@ internal static class CombatReplayView
             contentHost.AddChild(statusCard);
 
             RunAsync(contentHost, statusCard, statusLbl, mcrPath, character, cachePath, playerCombatSteps, focusTurn, fromTurn,
-                () => loadToken == myToken, () => LoadMode(fromTurn));
+                () => loadToken == myToken, () => LoadMode(fromTurn), playerDeckDiff, playerPostCombatHp);
         }
 
         if (fullBtn != null) fullBtn.Pressed += () => LoadMode(1);
@@ -231,7 +232,8 @@ internal static class CombatReplayView
     }
 
     private static async void RunAsync(VBoxContainer body, PanelContainer statusCard, Label statusLbl, string mcrPath, string character,
-        string cachePath, JsonElement[] playerCombatSteps, int focusTurn, int fromTurn, Func<bool> isCurrent, Action onRetry)
+        string cachePath, JsonElement[] playerCombatSteps, int focusTurn, int fromTurn, Func<bool> isCurrent, Action onRetry,
+        (string[] Added, string[] Removed)? playerDeckDiff, int? playerPostCombatHp)
     {
         if (!activeRuns.TryGetValue(cachePath, out var job))
             activeRuns[cachePath] = job = Task.Run(() => ExecuteReplay(mcrPath, character, cachePath, fromTurn));
@@ -245,7 +247,7 @@ internal static class CombatReplayView
                 body.RemoveChild(child);
                 child.QueueFree();
             }
-            RenderComparison(body, playerCombatSteps, modelData, focusTurn, fromTurn, onRetry);
+            RenderComparison(body, playerCombatSteps, modelData, focusTurn, fromTurn, onRetry, playerDeckDiff, playerPostCombatHp);
         }
         catch (Exception ex)
         {
@@ -334,7 +336,8 @@ internal static class CombatReplayView
         return doc.RootElement.Clone();
     }
 
-    private static void RenderComparison(VBoxContainer body, JsonElement[] playerSteps, JsonElement modelData, int focusTurn, int fromTurn, Action? onRetry = null)
+    private static void RenderComparison(VBoxContainer body, JsonElement[] playerSteps, JsonElement modelData, int focusTurn, int fromTurn,
+        Action? onRetry = null, (string[] Added, string[] Removed)? playerDeckDiff = null, int? playerPostCombatHp = null)
     {
         // Aggregate player turns from recorded steps
         var playerTurns = new SortedDictionary<int, List<JsonElement>>();
@@ -360,8 +363,9 @@ internal static class CombatReplayView
 
         int pStartHp = playerSteps.Select(s => Get(s, "publicView", "hp"))
             .FirstOrDefault(v => v.ValueKind == JsonValueKind.Number) is { ValueKind: JsonValueKind.Number } ps ? ps.GetInt32() : mStartHp;
-        int pEndHp = playerSteps.Reverse().Select(s => Get(s, "publicView", "hp"))
+        int pLastRecordedHp = playerSteps.Reverse().Select(s => Get(s, "publicView", "hp"))
             .FirstOrDefault(v => v.ValueKind == JsonValueKind.Number) is { ValueKind: JsonValueKind.Number } pe ? pe.GetInt32() : pStartHp;
+        int pEndHp = playerPostCombatHp ?? pLastRecordedHp;
         int pLost = pStartHp - pEndHp;
         var pPotions = playerSteps
             .Where(s => Get(s, "actual", "potion").ValueKind == JsonValueKind.String)
@@ -385,6 +389,8 @@ internal static class CombatReplayView
         pFlow.AddChild(ReviewTheme.MakePill(T($"回合 {playerTurns.Count}", $"{playerTurns.Count} Turns"), ReviewTheme.Cream, 12, ReviewTheme.PanelBg));
         pFlow.AddChild(ReviewTheme.MakePill(T($"血量 {pStartHp} → {pEndHp}（净变化 {pEndHp - pStartHp:+#;-#;0}）", $"HP {pStartHp} → {pEndHp} ({pEndHp - pStartHp:+#;-#;0})"), ReviewTheme.HpRed, 12));
         pFlow.AddChild(ReviewTheme.MakePill(T($"用药：{(pPotions.Length > 0 ? string.Join("、", pPotions) : "无")}", $"Potions: {(pPotions.Length > 0 ? string.Join(", ", pPotions) : "None")}"), ReviewTheme.Aqua, 12));
+        if (playerDeckDiff is { } pdd && (pdd.Added.Length > 0 || pdd.Removed.Length > 0))
+            pFlow.AddChild(ReviewTheme.MakePill(FormatDeckDiffText(pdd.Added, pdd.Removed), ReviewTheme.EnergyOrange, 12));
         pBox.AddChild(pFlow);
         banner.AddChild(pCard);
 
@@ -433,6 +439,10 @@ internal static class CombatReplayView
             : T($"血量 {mStartHp} → {mFinalHp}（净变化 {mFinalHp - mStartHp:+#;-#;0}）", $"HP {mStartHp} → {mFinalHp} ({mFinalHp - mStartHp:+#;-#;0})");
         mFlow.AddChild(ReviewTheme.MakePill(hpSummary, hpColor, 12));
         mFlow.AddChild(ReviewTheme.MakePill(T($"用药：{(mPotions.Length > 0 ? string.Join("、", mPotions) : "无")}", $"Potions: {(mPotions.Length > 0 ? string.Join(", ", mPotions) : "None")}"), ReviewTheme.Aqua, 12));
+        var mDeckAdded = Items(Get(modelData, "deckAdded")).Select(Card).ToArray();
+        var mDeckRemoved = Items(Get(modelData, "deckRemoved")).Select(Card).ToArray();
+        if (mDeckAdded.Length > 0 || mDeckRemoved.Length > 0)
+            mFlow.AddChild(ReviewTheme.MakePill(FormatDeckDiffText(mDeckAdded, mDeckRemoved), ReviewTheme.EnergyOrange, 12));
         mBox.AddChild(mFlow);
         banner.AddChild(mCard);
 
@@ -444,7 +454,9 @@ internal static class CombatReplayView
         scroll.AddChild(turnsList);
 
         var modelTurns = Items(Get(modelData, "turns")).ToDictionary(t => Get(t, "turn").GetInt32());
-        int maxTurn = Math.Max(playerTurns.Keys.DefaultIfEmpty(0).Max(), modelTurns.Keys.DefaultIfEmpty(0).Max());
+        int playerLastTurn = playerTurns.Keys.DefaultIfEmpty(0).Max();
+        int modelLastTurn = modelTurns.Keys.DefaultIfEmpty(0).Max();
+        int maxTurn = Math.Max(playerLastTurn, modelLastTurn);
         Control? focusCard = null;
 
         for (int t = 1; t <= maxTurn; t++)
@@ -505,10 +517,20 @@ internal static class CombatReplayView
                 pCol.AddChild(pChips);
                 var lastView = Get(pSteps[^1], "publicView");
                 if (Get(lastView, "hp").ValueKind == JsonValueKind.Number)
+                {
+                    string peText = FormatEnemyStatus(Get(lastView, "enemies"));
                     pCol.AddChild(ReviewTheme.MakeLabel(
-                        T($"回合末：生命 {Get(lastView, "hp")} · 格挡 {Get(lastView, "block")}",
-                          $"End: HP {Get(lastView, "hp")} · Block {Get(lastView, "block")}"),
-                        12, ReviewTheme.Subtle));
+                        T($"回合末：生命 {Get(lastView, "hp")} · 格挡 {Get(lastView, "block")}{peText}",
+                          $"End: HP {Get(lastView, "hp")} · Block {Get(lastView, "block")}{peText}"),
+                        12, ReviewTheme.Subtle, wrap: true));
+                    if (t == playerLastTurn && playerPostCombatHp.HasValue && playerPostCombatHp.Value != Get(lastView, "hp").GetInt32())
+                    {
+                        pCol.AddChild(ReviewTheme.MakeLabel(
+                            T($"敌方回合结算后：生命 {playerPostCombatHp.Value}",
+                              $"After enemy turn: HP {playerPostCombatHp.Value}"),
+                            12, ReviewTheme.AgreeGreen, wrap: true));
+                    }
+                }
             }
             else
             {
@@ -537,15 +559,23 @@ internal static class CombatReplayView
                 var endState = Get(mTurn, "endState");
                 if (endState.ValueKind == JsonValueKind.Object)
                 {
-                    var aliveEnemies = Items(Get(endState, "enemies"))
-                        .Where(e => Get(e, "alive").ValueKind != JsonValueKind.False && Get(e, "hp").GetInt32() > 0)
-                        .Select(e => $"{MonsterName(Get(e, "model").ToString())} {Get(e, "hp")}HP")
-                        .ToArray();
-                    string eText = aliveEnemies.Length > 0 ? " · " + string.Join(", ", aliveEnemies) : "";
+                    string eText = FormatEnemyStatus(Get(endState, "enemies"));
                     mCol.AddChild(ReviewTheme.MakeLabel(
                         T($"回合末：生命 {Get(endState, "hp")} · 格挡 {Get(endState, "block")}{eText}",
                           $"End: HP {Get(endState, "hp")} · Block {Get(endState, "block")}{eText}"),
                         12, ReviewTheme.Subtle, wrap: true));
+                    if (t == modelLastTurn && !isAborted)
+                    {
+                        int endHpVal = Get(endState, "hp").ValueKind == JsonValueKind.Number ? Get(endState, "hp").GetInt32() : mFinalHp;
+                        bool anyAlive = Items(Get(endState, "enemies")).Any(e => Get(e, "alive").ValueKind != JsonValueKind.False && Get(e, "hp").ValueKind == JsonValueKind.Number && Get(e, "hp").GetInt32() > 0);
+                        if (endHpVal != mFinalHp || (mVictory && anyAlive) || (!mVictory && endHpVal > 0))
+                        {
+                            string outcomeTxt = mVictory
+                                ? T($"敌方回合结算后：胜利 · 生命 {mFinalHp}", $"After enemy turn: Victory · HP {mFinalHp}")
+                                : T($"敌方回合结算后：战败 · 生命 {mFinalHp}", $"After enemy turn: Defeat · HP {mFinalHp}");
+                            mCol.AddChild(ReviewTheme.MakeLabel(outcomeTxt, 12, mVictory ? ReviewTheme.AgreeGreen : ReviewTheme.DisagreeRed, wrap: true));
+                        }
+                    }
                 }
             }
             else
@@ -558,6 +588,40 @@ internal static class CombatReplayView
 
         if (focusCard != null && focusTurn > 1)
             scroll.CallDeferred("ensure_control_visible", focusCard);
+    }
+
+    private static string FormatEnemyStatus(JsonElement enemiesArray)
+    {
+        var alive = new List<string>();
+        foreach (var e in Items(enemiesArray))
+        {
+            if (Get(e, "alive").ValueKind == JsonValueKind.False) continue;
+            if (Get(e, "hp").ValueKind != JsonValueKind.Number || Get(e, "hp").GetInt32() <= 0) continue;
+            string name = MonsterName(Get(e, "model").ToString());
+            int hp = Get(e, "hp").GetInt32();
+            var tags = new List<string>();
+            foreach (var p in Items(Get(e, "powers")))
+            {
+                string pid = Get(p, "id").ToString();
+                int amt = Get(p, "amount").ValueKind == JsonValueKind.Number ? Get(p, "amount").GetInt32() : 0;
+                if (amt <= 0) continue;
+                if (pid == "DOOM_POWER") tags.Add(T($"灾厄 {amt}", $"Doom {amt}"));
+                else if (pid == "POISON_POWER") tags.Add(T($"中毒 {amt}", $"Poison {amt}"));
+            }
+            string tagStr = tags.Count > 0 ? T($"（{string.Join("、", tags)}）", $" ({string.Join(", ", tags)})") : "";
+            alive.Add($"{name} {hp}HP{tagStr}");
+        }
+        return alive.Count > 0 ? " · " + string.Join(", ", alive) : "";
+    }
+
+    private static string FormatDeckDiffText(string[] added, string[] removed)
+    {
+        var parts = new List<string>();
+        foreach (var g in removed.GroupBy(x => x))
+            parts.Add(g.Count() > 1 ? $"-{g.Key}×{g.Count()}" : $"-{g.Key}");
+        foreach (var g in added.GroupBy(x => x))
+            parts.Add(g.Count() > 1 ? $"+{g.Key}×{g.Count()}" : $"+{g.Key}");
+        return T("牌组变动：", "Deck: ") + string.Join("、", parts);
     }
 
     private static string FormatModelAction(JsonElement act)

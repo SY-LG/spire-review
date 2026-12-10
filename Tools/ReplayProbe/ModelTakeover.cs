@@ -193,6 +193,38 @@ internal static class ModelTakeover
         amount = p.Amount
     };
 
+    private static Dictionary<(string Card, int Level), int> CountDeckCards(IEnumerable<CardModel> cards)
+    {
+        var counts = new Dictionary<(string Card, int Level), int>();
+        foreach (var c in cards)
+        {
+            var key = (c.Id.Entry, c.CurrentUpgradeLevel);
+            counts[key] = counts.TryGetValue(key, out int n) ? n + 1 : 1;
+        }
+        return counts;
+    }
+
+    private static (object[] Added, object[] Removed) DiffDeckCards(
+        Dictionary<(string Card, int Level), int> before,
+        Dictionary<(string Card, int Level), int> after)
+    {
+        var added = new List<object>();
+        var removed = new List<object>();
+        foreach (var kv in after)
+        {
+            int prev = before.TryGetValue(kv.Key, out int n) ? n : 0;
+            for (int i = 0; i < kv.Value - prev; i++)
+                added.Add(new { card = kv.Key.Card, level = kv.Key.Level });
+        }
+        foreach (var kv in before)
+        {
+            int next = after.TryGetValue(kv.Key, out int n) ? n : 0;
+            for (int i = 0; i < kv.Value - next; i++)
+                removed.Add(new { card = kv.Key.Card, level = kv.Key.Level });
+        }
+        return (added.ToArray(), removed.ToArray());
+    }
+
     private static object SnapshotState(Player player, CombatState? state)
     {
         var pcs = player.PlayerCombatState;
@@ -481,6 +513,7 @@ internal static class ModelTakeover
         int startHp = player.Creature.CurrentHp;
         int maxHp = player.Creature.MaxHp;
         var startPotions = player.PotionSlots.Where(p => p != null).Select(p => p!.Id.Entry).ToList();
+        var startDeckCounts = CountDeckCards(PileType.Deck.GetPile(player).Cards);
 
         // Pure player baseline recording mode (fromTurn == 0): replay full .mcr and snapshot post-turn state at each turn boundary
         if (baselineOnly)
@@ -961,6 +994,8 @@ internal static class ModelTakeover
             lastTurn.EndState ??= SnapshotState(player, finalState);
         }
 
+        var (deckAdded, deckRemoved) = DiffDeckCards(startDeckCounts, CountDeckCards(PileType.Deck.GetPile(player).Cards));
+
         var result = new
         {
             status = combatEnded ? "completed" : stoppedByTurnLimit ? "turn_completed" : "aborted",
@@ -977,6 +1012,8 @@ internal static class ModelTakeover
             stepsCount = step,
             startPotions,
             potionsUsed,
+            deckAdded,
+            deckRemoved,
             postTurnState = new
             {
                 combatEnded = combatEnded,

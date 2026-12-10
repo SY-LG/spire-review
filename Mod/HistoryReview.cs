@@ -400,7 +400,7 @@ internal sealed class HistoryReader(Node screen, NButton button, string journal,
         summaryRow.AddChild(turnDiffBadgeHost);
 
         int reloadsCount = Get(report, "reloads").ValueKind == JsonValueKind.Number && Get(report, "reloads").TryGetInt32(out int rc) ? rc : 0;
-        int gapsCount = Get(report, "gaps").ValueKind == JsonValueKind.Number && Get(report, "gaps").TryGetInt32(out int gc) ? gc : 0;
+        int gapsCount = steps.Count(s => Get(s, "kind").ToString() == "gap");
         if (reloadsCount > 0 || gapsCount > 0)
         {
             string warnText = reloadsCount > 0 && gapsCount > 0
@@ -1226,12 +1226,86 @@ internal sealed class HistoryReader(Node screen, NButton button, string journal,
                 : (Get(cur, "turn").ValueKind == JsonValueKind.Number ? Get(cur, "turn").GetInt32() : 1);
             string? mcr = Recorder.FindArchivedReplay(journal, id, fl, cb);
             if (mcr == null) return;
-            var combatSteps = rawSteps.Where(st =>
-                Get(st, "segment").ToString() == Get(cur, "segment").ToString() &&
-                Get(st, "floor").ToString() == Get(cur, "floor").ToString() &&
-                Get(st, "combat").ToString() == Get(cur, "combat").ToString() &&
-                Get(st, "kind").ToString() is "Combat" or "CardSelect").ToArray();
-            CombatReplayView.Open(screen, theme!, journal, id, character, fl, cb, mcr, combatSteps, focusTurn, initialFromTurn: focusTurn);
+            string segStr = Get(cur, "segment").ToString();
+            string flStr = Get(cur, "floor").ToString();
+            string cbStr = Get(cur, "combat").ToString();
+            int firstCombatIdx = -1, lastCombatIdx = -1;
+            var combatStepList = new List<JsonElement>();
+            for (int ri = 0; ri < rawSteps.Length; ri++)
+            {
+                var st = rawSteps[ri];
+                if (Get(st, "segment").ToString() == segStr &&
+                    Get(st, "floor").ToString() == flStr &&
+                    Get(st, "combat").ToString() == cbStr &&
+                    Get(st, "kind").ToString() is "Combat" or "CardSelect")
+                {
+                    if (firstCombatIdx < 0) firstCombatIdx = ri;
+                    lastCombatIdx = ri;
+                    combatStepList.Add(st);
+                }
+            }
+            var combatSteps = combatStepList.ToArray();
+            (string[] Added, string[] Removed)? playerDeckDiff = null;
+            int? playerPostCombatHp = null;
+            if (firstCombatIdx >= 0 && lastCombatIdx >= 0)
+            {
+                JsonElement? preDeckStep = null;
+                for (int ri = firstCombatIdx - 1; ri >= 0; ri--)
+                {
+                    if (Get(rawSteps[ri], "segment").ToString() != segStr) break;
+                    if (Items(Get(rawSteps[ri], "publicView", "deck")).Length > 0) { preDeckStep = rawSteps[ri]; break; }
+                }
+                JsonElement? postDeckStep = null;
+                for (int ri = lastCombatIdx + 1; ri < rawSteps.Length; ri++)
+                {
+                    if (Get(rawSteps[ri], "segment").ToString() != segStr) break;
+                    int rFl = Get(rawSteps[ri], "floor").ValueKind == JsonValueKind.Number ? Get(rawSteps[ri], "floor").GetInt32() : -1;
+                    if (rFl != fl) break;
+                    if (Items(Get(rawSteps[ri], "publicView", "deck")).Length > 0) { postDeckStep = rawSteps[ri]; break; }
+                }
+                if (postDeckStep is { } postSt && Get(postSt, "publicView", "hp") is { ValueKind: JsonValueKind.Number } php && php.TryGetInt32(out int phpVal))
+                    playerPostCombatHp = phpVal;
+                if (preDeckStep is { } preSt && postDeckStep is { } pst)
+                {
+                    static Dictionary<(string Card, int Level), int> CountViewDeck(JsonElement deckEl)
+                    {
+                        var map = new Dictionary<(string Card, int Level), int>();
+                        foreach (var item in Items(deckEl))
+                        {
+                            string cid = Get(item, "card").ToString();
+                            int lvl = Get(item, "level").ValueKind == JsonValueKind.Number ? Get(item, "level").GetInt32() : 0;
+                            int cnt = Get(item, "count").ValueKind == JsonValueKind.Number ? Get(item, "count").GetInt32() : 1;
+                            if (string.IsNullOrEmpty(cid) || cnt <= 0) continue;
+                            var k = (cid, lvl);
+                            map[k] = map.TryGetValue(k, out int curCnt) ? curCnt + cnt : cnt;
+                        }
+                        return map;
+                    }
+                    static string FormatDeckName(string cid, int lvl)
+                    {
+                        string title = Loc("cards", cid + ".title", cid);
+                        return lvl > 0 ? $"{title}+{lvl}" : title;
+                    }
+                    var beforeMap = CountViewDeck(Get(preSt, "publicView", "deck"));
+                    var afterMap = CountViewDeck(Get(pst, "publicView", "deck"));
+                    var added = new List<string>();
+                    var removed = new List<string>();
+                    foreach (var kv in afterMap)
+                    {
+                        int prev = beforeMap.TryGetValue(kv.Key, out int n) ? n : 0;
+                        for (int i = 0; i < kv.Value - prev; i++) added.Add(FormatDeckName(kv.Key.Card, kv.Key.Level));
+                    }
+                    foreach (var kv in beforeMap)
+                    {
+                        int next = afterMap.TryGetValue(kv.Key, out int n) ? n : 0;
+                        for (int i = 0; i < kv.Value - next; i++) removed.Add(FormatDeckName(kv.Key.Card, kv.Key.Level));
+                    }
+                    if (added.Count > 0 || removed.Count > 0)
+                        playerDeckDiff = (added.ToArray(), removed.ToArray());
+                }
+            }
+            CombatReplayView.Open(screen, theme!, journal, id, character, fl, cb, mcr, combatSteps, focusTurn, initialFromTurn: focusTurn,
+                playerDeckDiff: playerDeckDiff, playerPostCombatHp: playerPostCombatHp);
         };
 
         mapButton.Pressed += () =>
