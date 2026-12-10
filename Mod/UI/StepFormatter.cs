@@ -281,7 +281,7 @@ internal static class StepFormatter
         int slot = Array.FindIndex(hand, c => Get(row, "instance").ValueKind == JsonValueKind.Number &&
             Get(row, "instance").ToString() == Get(c, "instance").ToString());
         if (slot >= 0)
-            name = Card(hand[slot]) + T($"（手牌 {slot + 1}）", $" (Hand {slot + 1})");
+            name = Card(hand[slot]);
         else
         {
             if (name.Length == 0)
@@ -357,29 +357,8 @@ internal static class StepFormatter
         };
     }
 
-    internal static bool IsIdenticalCardChoice(JsonElement s)
-    {
-        if (Get(s, "equivalentChoice").ToString() == "identical_card") return true;
-        if (Get(s, "kind").ToString() != "Combat" || Get(s, "status").ToString() != "analyzed" ||
-            Get(s, "agreesWithFirst").ValueKind != JsonValueKind.False)
-            return false;
-        var actual = Get(s, "actual");
-        var actualRows = Items(Get(actual, "rows"));
-        if (Get(actual, "status").ToString() != "confirmed" || actualRows.Length != 1) return false;
-        var rows = Items(Get(s, "rows"));
-        if (!actualRows[0].TryGetInt32(out int aIdx) || !Get(s, "recommendedRow").TryGetInt32(out int rIdx)) return false;
-        if ((uint)aIdx >= rows.Length || (uint)rIdx >= rows.Length) return false;
-        var aRow = rows[aIdx];
-        var rRow = rows[rIdx];
-        if (Get(aRow, "verb").ToString() != "3" || Get(rRow, "verb").ToString() != "3") return false;
-        if (Get(aRow, "targetId").ToString() != Get(rRow, "targetId").ToString()) return false;
-        var hand = Items(Get(s, "publicView", "hand"));
-        var aCard = hand.FirstOrDefault(c => Get(c, "instance").ToString() == Get(aRow, "instance").ToString());
-        var rCard = hand.FirstOrDefault(c => Get(c, "instance").ToString() == Get(rRow, "instance").ToString());
-        return aCard.ValueKind == JsonValueKind.Object && rCard.ValueKind == JsonValueKind.Object &&
-            Get(aCard, "card").ToString() == Get(rCard, "card").ToString() &&
-            Get(aCard, "level").ToString() == Get(rCard, "level").ToString();
-    }
+    internal static bool IsIdenticalCardChoice(JsonElement s) =>
+        Get(s, "equivalentChoice").ToString() == "identical_card";
 
     internal static int FindPlayedLaterInTurn(JsonElement[] steps, int index)
     {

@@ -204,6 +204,42 @@ class BatchTurnDiffTest(unittest.TestCase):
         annotate_combat_equivalence([step])
         self.assertNotIn("equivalentChoice", step)
 
+    def test_identical_card_uses_full_card_sig(self):
+        from review import annotate_combat_equivalence
+        diff_var_step = {
+            "kind": "Combat", "status": "analyzed", "agreesWithFirst": False,
+            "segment": 0, "combat": 1, "turn": 1, "recommendedRow": 1,
+            "actual": {"status": "confirmed", "rows": [0]},
+            "rows": [
+                {"verb": 3, "instance": 10, "targetId": 1},
+                {"verb": 3, "instance": 20, "targetId": 1},
+            ],
+            "publicView": {
+                "hand": [
+                    {"instance": 10, "card": "RAMPAGE", "level": 0, "cost": 1, "cardSig": [5, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, [[0, 1, 8, 8, 0, 0]]]},
+                    {"instance": 20, "card": "RAMPAGE", "level": 0, "cost": 1, "cardSig": [5, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, [[0, 1, 13, 13, 0, 0]]]},
+                ],
+            },
+        }
+        same_sig_step = {
+            "kind": "Combat", "status": "analyzed", "agreesWithFirst": False,
+            "segment": 0, "combat": 1, "turn": 1, "recommendedRow": 1,
+            "actual": {"status": "confirmed", "rows": [0]},
+            "rows": [
+                {"verb": 3, "instance": 10, "targetId": 1},
+                {"verb": 3, "instance": 20, "targetId": 1},
+            ],
+            "publicView": {
+                "hand": [
+                    {"instance": 10, "card": "STRIKE", "level": 0, "cost": 1, "cardSig": [1, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, [[0, 1, 6, 6, 0, 0]]]},
+                    {"instance": 20, "card": "STRIKE", "level": 0, "cost": 1, "cardSig": [1, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, [[0, 1, 6, 6, 0, 0]]]},
+                ],
+            },
+        }
+        annotate_combat_equivalence([diff_var_step, same_sig_step])
+        self.assertNotIn("equivalentChoice", diff_var_step)
+        self.assertEqual(same_sig_step.get("equivalentChoice"), "identical_card")
+
     def test_batch_job_includes_combat_card_select_and_ignores_out_of_combat(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

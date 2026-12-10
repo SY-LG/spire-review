@@ -1720,7 +1720,7 @@ internal sealed class HistoryReader(Node screen, NButton button, string journal,
                     : isRec ? ReviewTheme.ModelPurple
                     : ReviewTheme.Cream;
                 Color? bg = isMine || isRec ? null : ReviewTheme.CardInnerBg;
-                handFlow.AddChild(ReviewTheme.MakePill($"{idx + 1}. {HandCardLabel(hand[idx])}", accent, 13, bg));
+                handFlow.AddChild(ReviewTheme.MakePill(HandCardLabel(hand[idx]), accent, 13, bg));
             }
         }
 

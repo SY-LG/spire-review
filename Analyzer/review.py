@@ -375,7 +375,7 @@ def frame_context(raw):
 def combat_view(raw, view):
     from spire.proto import parse_frame
     from spire.schema import (CardCol as CC, CostFlag, CreatureCol as C, CreatureKind,
-                              IntentCol as I, OrbCol as O, PowerCol as PW, SeatCol as S, Table, Zone)
+                              IntentCol as I, OrbCol as O, PowerCol as PW, SeatCol as S, Table, VarCol as VC, Zone)
     frame = parse_frame(raw)
     vocab = display_vocab()
     enemies = [dict(enemy) for enemy in view.get("enemies") or []]
@@ -439,8 +439,9 @@ def combat_view(raw, view):
         if ep:
             enemy["powers"] = ep
 
-    # Enrich hand cards with live energy cost, cost flags, and enchantment
+    # Enrich hand cards with live energy cost, cost flags, enchantment, and full mechanical signature
     if hand:
+        vars_table = frame.tables[Table.VARS]
         for c in frame.tables[Table.CARDS]:
             if int(c[CC.SEAT]) != 0 or c[CC.ZONE] != Zone.HAND:
                 continue
@@ -458,6 +459,24 @@ def combat_view(raw, view):
             eid = int(c[CC.ENCHANT_ID])
             if eid > 1:
                 hand[pos]["enchant"] = vocab.name("enchantment", eid)
+                hand[pos]["enchantAmount"] = int(c[CC.ENCHANT_AMOUNT])
+            var_off, var_cnt = int(c[CC.VAR_OFF]), int(c[CC.VAR_CNT])
+            card_vars = [
+                [int(v[VC.TARGET_ROW]), int(v[VC.VAR_ID]), int(v[VC.SHOWN]),
+                 int(v[VC.BASE]), int(v[VC.ENCHANTED]), int(v[VC.FLAGS])]
+                for v in vars_table[var_off:var_off + var_cnt]
+            ] if var_cnt > 0 else []
+            hand[pos]["cardSig"] = [
+                int(c[CC.CARD_ID]), int(c[CC.UPGRADE_LEVEL]),
+                int(c[CC.ENERGY_COST]), int(c[CC.COST_FLAGS]), int(c[CC.ENERGY_COST_COLOR]),
+                int(c[CC.STAR_COST]), int(c[CC.STAR_COST_COLOR]),
+                int(c[CC.KEYWORD_BITS]),
+                int(c[CC.ENCHANT_ID]), int(c[CC.ENCHANT_AMOUNT]), int(c[CC.ENCHANT_STATUS]),
+                int(c[CC.AFFLICTION_ID]), int(c[CC.AFFLICTION_AMOUNT]),
+                int(c[CC.REPLAY_COUNT]), int(c[CC.HAND_FLAGS]), int(c[CC.UNPLAYABLE_REASON]),
+                int(c[CC.AUX]),
+                card_vars,
+            ]
 
     extra = {}
     if len(frame.tables[Table.SEATS]) > 0:
@@ -801,7 +820,13 @@ def analyze(events, engine=None, *, shop_branches=False):
             "steps": steps}
 
 
+def _freeze_sig(val):
+    return tuple(_freeze_sig(x) for x in val) if isinstance(val, list) else val
+
+
 def _hand_card_signature(c):
+    if c.get("cardSig") is not None:
+        return _freeze_sig(c["cardSig"])
     return (
         c.get("card"),
         c.get("level", 0),
