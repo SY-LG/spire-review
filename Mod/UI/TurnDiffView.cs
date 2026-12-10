@@ -497,14 +497,32 @@ internal static class TurnDiffView
         };
     }
 
-    internal static string FormatModelActionShort(JsonElement a)
+    internal static string FormatModelActionShort(JsonElement a, HashSet<string>? duplicateModels = null)
     {
         int verb = Get(a, "verb").ValueKind == JsonValueKind.Number ? Get(a, "verb").GetInt32() : 0;
-        return verb == 1 ? T("结束回合", "End Turn")
-            : verb == 3 ? Loc("cards", Get(a, "card") + ".title", Get(a, "card").ToString())
-            : verb == 4 ? T("用药 ", "Potion ") + Loc("potions", Get(a, "potion") + ".title", Get(a, "potion").ToString())
-            : verb == 7 ? T("选牌", "Select")
-            : T("操作", "Action");
+        if (verb == 1) return T("结束回合", "End Turn");
+        string tm = Get(a, "targetModel").ToString();
+        string tid = Get(a, "target").ValueKind == JsonValueKind.Number ? Get(a, "target").ToString() : "";
+        string targetSuffix = tm.Length > 0
+            ? " → " + FormatMonsterWithOptionalNum(tm, tid, duplicateModels)
+            : "";
+        if (verb == 3)
+        {
+            string card = Loc("cards", Get(a, "card") + ".title", Get(a, "card").ToString());
+            string lvl = Get(a, "level").ToString();
+            if (lvl.Length > 0 && lvl != "0") card += "+" + lvl;
+            return card + targetSuffix;
+        }
+        if (verb == 4)
+            return T("用药 ", "Potion ") + Loc("potions", Get(a, "potion") + ".title", Get(a, "potion").ToString()) + targetSuffix;
+        if (verb == 5)
+            return T("丢药 ", "Discard ") + Loc("potions", Get(a, "potion") + ".title", Get(a, "potion").ToString());
+        if (verb == 7)
+        {
+            var cards = Items(Get(a, "cards")).Select(Card).ToArray();
+            return T("选牌 ", "Select ") + (cards.Length > 0 ? string.Join("、", cards) : T("空", "None"));
+        }
+        return T("操作", "Action");
     }
 
     private static void RenderResults(VBoxContainer body, JsonElement data, Dictionary<(int Floor, int Combat), string> enemyTitles,

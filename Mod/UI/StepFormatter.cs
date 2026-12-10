@@ -245,7 +245,34 @@ internal static class StepFormatter
         return id;
     }
 
-    internal static string ActionText(JsonElement s, JsonElement index)
+    internal static HashSet<string> DuplicateEnemyModelsFromSteps(IEnumerable<JsonElement> combatSteps)
+    {
+        var idsByModel = new Dictionary<string, HashSet<string>>(StringComparer.Ordinal);
+        foreach (var st in combatSteps)
+        {
+            foreach (var e in Items(Get(st, "publicView", "enemies")))
+            {
+                string model = Get(e, "model").ToString();
+                string tid = Get(e, "target").ToString();
+                if (string.IsNullOrEmpty(model) || string.IsNullOrEmpty(tid)) continue;
+                if (!idsByModel.TryGetValue(model, out var set)) idsByModel[model] = set = new(StringComparer.Ordinal);
+                set.Add(tid);
+            }
+        }
+        return idsByModel.Where(kv => kv.Value.Count > 1).Select(kv => kv.Key).ToHashSet(StringComparer.Ordinal);
+    }
+
+    internal static string FormatMonsterWithOptionalNum(string model, string targetId, HashSet<string>? duplicateModels = null, JsonElement[]? currentEnemies = null)
+    {
+        string name = MonsterName(model);
+        if (string.IsNullOrEmpty(targetId)) return name;
+        bool needNum = duplicateModels != null
+            ? duplicateModels.Contains(model)
+            : (currentEnemies != null && currentEnemies.Count(e => Get(e, "model").ToString() == model) > 1);
+        return needNum ? $"{name} #{targetId}" : name;
+    }
+
+    internal static string ActionText(JsonElement s, JsonElement index, HashSet<string>? duplicateModels = null)
     {
         var rows = Items(Get(s, "rows"));
         if (index.ValueKind != JsonValueKind.Number || !index.TryGetInt32(out var n) || (uint)n >= rows.Length)
@@ -320,9 +347,10 @@ internal static class StepFormatter
         string target = Get(row, "targetId").ToString();
         if (target.Length > 0)
         {
-            var enemy = Items(Get(s, "publicView", "enemies")).FirstOrDefault(e => Get(e, "target").ToString() == target);
+            var enemies = Items(Get(s, "publicView", "enemies"));
+            var enemy = enemies.FirstOrDefault(e => Get(e, "target").ToString() == target);
             var model = Get(enemy, "model").ToString();
-            target = " → " + MonsterName(model) + " #" + target;
+            target = " → " + FormatMonsterWithOptionalNum(model, target, duplicateModels, enemies);
         }
         return (verb + " " + name).TrimEnd() + target;
     }
@@ -522,8 +550,12 @@ internal static class StepFormatter
         if (!actualRows[0].TryGetInt32(out int aIdx) || (uint)aIdx >= rows.Length) return false;
         if (!Get(s, "recommendedRow").TryGetInt32(out int rIdx) || (uint)rIdx >= rows.Length) return false;
 
-        // Player chose Proceed while model wants to re-open a CardReward that was already opened and skipped earlier on this floor.
-        if (Get(rows[aIdx], "verb").ToString() != "13") return false;
+        // Model wants to re-open a CardReward that was already opened and skipped earlier on this floor
+        // (whether player now claims another reward like Potion/Gold/Relic or clicks Proceed).
+        string aVerb = Get(rows[aIdx], "verb").ToString();
+        string aLabel = Get(rows[aIdx], "label").ToString();
+        if (aVerb is not ("11" or "12" or "13")) return false;
+        if (aLabel is "CardReward" or "SpecialCardReward") return false;
         if (Get(rows[rIdx], "label").ToString() is not ("CardReward" or "SpecialCardReward")) return false;
 
         string seg = Get(s, "segment").ToString();
@@ -533,6 +565,7 @@ internal static class StepFormatter
             var prev = steps[i];
             if (Get(prev, "segment").ToString() != seg || Get(prev, "floor").ToString() != fl) break;
             string pk = Get(prev, "kind").ToString();
+            if (pk == "decision_gap") continue;
             if (pk is not ("Reward" or "CardReward")) break;
             if (pk != "CardReward") continue;
             var pRows = Items(Get(prev, "rows"));

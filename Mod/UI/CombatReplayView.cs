@@ -457,6 +457,30 @@ internal static class CombatReplayView
         int playerLastTurn = playerTurns.Keys.DefaultIfEmpty(0).Max();
         int modelLastTurn = modelTurns.Keys.DefaultIfEmpty(0).Max();
         int maxTurn = Math.Max(playerLastTurn, modelLastTurn);
+
+        // Build combat-wide enemy roster (targetId -> model & first seen turn) and duplicate-model set
+        var enemyRoster = new SortedDictionary<int, (string Model, int FirstTurn)>();
+        void CollectRoster(JsonElement enemiesArr, int turnNum)
+        {
+            foreach (var e in Items(enemiesArr))
+            {
+                if (Get(e, "target").ValueKind != JsonValueKind.Number || !Get(e, "target").TryGetInt32(out int tid)) continue;
+                string mdl = Get(e, "model").ToString();
+                if (string.IsNullOrEmpty(mdl)) continue;
+                if (!enemyRoster.TryGetValue(tid, out var cur) || turnNum < cur.FirstTurn)
+                    enemyRoster[tid] = (mdl, turnNum);
+            }
+        }
+        foreach (var kv in playerTurns)
+            foreach (var st in kv.Value)
+                CollectRoster(Get(st, "publicView", "enemies"), kv.Key);
+        foreach (var kv in modelTurns)
+            CollectRoster(Get(kv.Value, "endState", "enemies"), kv.Key);
+        var duplicateModels = enemyRoster.Values
+            .GroupBy(x => x.Model, StringComparer.Ordinal)
+            .Where(g => g.Count() > 1)
+            .Select(g => g.Key)
+            .ToHashSet(StringComparer.Ordinal);
         Control? focusCard = null;
 
         for (int t = 1; t <= maxTurn; t++)
@@ -511,14 +535,14 @@ internal static class CombatReplayView
                 {
                     var aRows = Items(Get(st, "actual", "rows"));
                     if (aRows.Length == 0) continue;
-                    string txt = string.Join("、", aRows.Select(r => ActionText(st, r)));
+                    string txt = string.Join("、", aRows.Select(r => ActionText(st, r, duplicateModels)));
                     pChips.AddChild(ReviewTheme.MakePill(txt, ReviewTheme.Cream, 12, ReviewTheme.CardInnerBg));
                 }
                 pCol.AddChild(pChips);
                 var lastView = Get(pSteps[^1], "publicView");
                 if (Get(lastView, "hp").ValueKind == JsonValueKind.Number)
                 {
-                    string peText = FormatEnemyStatus(Get(lastView, "enemies"));
+                    string peText = FormatEnemyStatus(Get(lastView, "enemies"), enemyRoster, duplicateModels, t);
                     pCol.AddChild(ReviewTheme.MakeLabel(
                         T($"回合末：生命 {Get(lastView, "hp")} · 格挡 {Get(lastView, "block")}{peText}",
                           $"End: HP {Get(lastView, "hp")} · Block {Get(lastView, "block")}{peText}"),
@@ -552,14 +576,14 @@ internal static class CombatReplayView
                 mChips.AddThemeConstantOverride("v_separation", 4);
                 foreach (var act in Items(Get(mTurn, "actions")))
                 {
-                    string desc = FormatModelAction(act);
+                    string desc = FormatModelAction(act, duplicateModels);
                     mChips.AddChild(ReviewTheme.MakePill(desc, ReviewTheme.Cream, 12, ReviewTheme.CardInnerBg));
                 }
                 mCol.AddChild(mChips);
                 var endState = Get(mTurn, "endState");
                 if (endState.ValueKind == JsonValueKind.Object)
                 {
-                    string eText = FormatEnemyStatus(Get(endState, "enemies"));
+                    string eText = FormatEnemyStatus(Get(endState, "enemies"), enemyRoster, duplicateModels, t);
                     mCol.AddChild(ReviewTheme.MakeLabel(
                         T($"回合末：生命 {Get(endState, "hp")} · 格挡 {Get(endState, "block")}{eText}",
                           $"End: HP {Get(endState, "hp")} · Block {Get(endState, "block")}{eText}"),
@@ -590,28 +614,49 @@ internal static class CombatReplayView
             scroll.CallDeferred("ensure_control_visible", focusCard);
     }
 
-    private static string FormatEnemyStatus(JsonElement enemiesArray)
+    private static string FormatEnemyStatus(
+        JsonElement enemiesArray,
+        SortedDictionary<int, (string Model, int FirstTurn)> enemyRoster,
+        HashSet<string> duplicateModels,
+        int turn)
     {
-        var alive = new List<string>();
+        var liveById = new Dictionary<int, JsonElement>();
         foreach (var e in Items(enemiesArray))
         {
-            if (Get(e, "alive").ValueKind == JsonValueKind.False) continue;
-            if (Get(e, "hp").ValueKind != JsonValueKind.Number || Get(e, "hp").GetInt32() <= 0) continue;
-            string name = MonsterName(Get(e, "model").ToString());
-            int hp = Get(e, "hp").GetInt32();
-            var tags = new List<string>();
-            foreach (var p in Items(Get(e, "powers")))
-            {
-                string pid = Get(p, "id").ToString();
-                int amt = Get(p, "amount").ValueKind == JsonValueKind.Number ? Get(p, "amount").GetInt32() : 0;
-                if (amt <= 0) continue;
-                if (pid == "DOOM_POWER") tags.Add(T($"灾厄 {amt}", $"Doom {amt}"));
-                else if (pid == "POISON_POWER") tags.Add(T($"中毒 {amt}", $"Poison {amt}"));
-            }
-            string tagStr = tags.Count > 0 ? T($"（{string.Join("、", tags)}）", $" ({string.Join(", ", tags)})") : "";
-            alive.Add($"{name} {hp}HP{tagStr}");
+            if (Get(e, "target").ValueKind == JsonValueKind.Number && Get(e, "target").TryGetInt32(out int tid))
+                liveById[tid] = e;
         }
-        return alive.Count > 0 ? " · " + string.Join(", ", alive) : "";
+        var parts = new List<string>();
+        foreach (var kv in enemyRoster)
+        {
+            int tid = kv.Key;
+            var (model, firstTurn) = kv.Value;
+            if (firstTurn > turn) continue;
+            string label = FormatMonsterWithOptionalNum(model, tid.ToString(), duplicateModels);
+            if (liveById.TryGetValue(tid, out var e) &&
+                Get(e, "alive").ValueKind != JsonValueKind.False &&
+                Get(e, "hp").ValueKind == JsonValueKind.Number &&
+                Get(e, "hp").GetInt32() > 0)
+            {
+                int hp = Get(e, "hp").GetInt32();
+                var tags = new List<string>();
+                foreach (var p in Items(Get(e, "powers")))
+                {
+                    string pid = Get(p, "id").ToString();
+                    int amt = Get(p, "amount").ValueKind == JsonValueKind.Number ? Get(p, "amount").GetInt32() : 0;
+                    if (amt <= 0) continue;
+                    if (pid == "DOOM_POWER") tags.Add(T($"灾厄 {amt}", $"Doom {amt}"));
+                    else if (pid == "POISON_POWER") tags.Add(T($"中毒 {amt}", $"Poison {amt}"));
+                }
+                string tagStr = tags.Count > 0 ? T($"（{string.Join("、", tags)}）", $" ({string.Join(", ", tags)})") : "";
+                parts.Add($"{label} {hp}HP{tagStr}");
+            }
+            else
+            {
+                parts.Add(T($"{label} 已死亡", $"{label} Dead"));
+            }
+        }
+        return parts.Count > 0 ? " · " + string.Join(", ", parts) : "";
     }
 
     private static string FormatDeckDiffText(string[] added, string[] removed)
@@ -624,24 +669,23 @@ internal static class CombatReplayView
         return T("牌组变动：", "Deck: ") + string.Join("、", parts);
     }
 
-    private static string FormatModelAction(JsonElement act)
+    private static string FormatModelAction(JsonElement act, HashSet<string>? duplicateModels = null)
     {
         int verb = Get(act, "verb").ValueKind == JsonValueKind.Number ? Get(act, "verb").GetInt32() : 0;
         if (verb == 1) return T("结束回合", "End Turn");
+        string tm = Get(act, "targetModel").ToString();
+        string tid = Get(act, "target").ValueKind == JsonValueKind.Number ? Get(act, "target").ToString() : "";
+        string target = tm.Length > 0 ? " → " + FormatMonsterWithOptionalNum(tm, tid, duplicateModels) : "";
         if (verb == 3)
         {
             string card = Loc("cards", Get(act, "card") + ".title", Get(act, "card").ToString());
             string lvl = Get(act, "level").ToString();
             if (lvl.Length > 0 && lvl != "0") card += "+" + lvl;
-            string tm = Get(act, "targetModel").ToString();
-            string target = tm.Length > 0 ? " → " + MonsterName(tm) : "";
             return card + target;
         }
         if (verb == 4)
         {
             string pot = Loc("potions", Get(act, "potion") + ".title", Get(act, "potion").ToString());
-            string tm = Get(act, "targetModel").ToString();
-            string target = tm.Length > 0 ? " → " + MonsterName(tm) : "";
             return T("用药 ", "Use ") + pot + target;
         }
         if (verb == 5)

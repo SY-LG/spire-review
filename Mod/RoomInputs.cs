@@ -267,37 +267,40 @@ public static partial class Recorder
         });
     }
 
+    private sealed record DiscardAttempt(Ticket Ticket, PotionModel Potion, MegaCrit.Sts2.Core.Entities.Players.Player Player, int Slot);
+    private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<MegaCrit.Sts2.Core.GameActions.DiscardPotionGameAction, DiscardAttempt> pendingDiscards = new();
+
+    private static void RecordRoomDiscardPotion(MegaCrit.Sts2.Core.GameActions.DiscardPotionGameAction action)
+    {
+        if (writer == null || action.WasEnqueuedInCombat || MegaCrit.Sts2.Core.Combat.CombatManager.Instance.IsInProgress) return;
+        var player = action._player;
+        uint slotIdx = action._potionSlotIndex;
+        if (player == null || slotIdx >= player.PotionSlots.Count) return;
+        DecisionKind? kind = player.RunState.CurrentRoom is MegaCrit.Sts2.Core.Rooms.MerchantRoom
+            ? DecisionKind.Shop
+            : MegaCrit.Sts2.Core.Nodes.Screens.Overlays.NOverlayStack.Instance?.Peek() is MegaCrit.Sts2.Core.Nodes.Screens.NRewardsScreen
+                ? DecisionKind.Reward
+                : null;
+        if (kind == null) return;
+        int slot = (int)slotIdx;
+        if (player.PotionSlots[slot] is { } potion &&
+            StartRoom(kind.Value, Verb.DiscardPotion, ordinal: slot) is { } ticket)
+            pendingDiscards.AddOrUpdate(action, new DiscardAttempt(ticket, potion, player, slot));
+    }
+
     [HarmonyPatch(typeof(MegaCrit.Sts2.Core.GameActions.DiscardPotionGameAction), "ExecuteAction")]
     private static class DiscardInShop
     {
-        private sealed record Attempt(Ticket Ticket, PotionModel Potion, MegaCrit.Sts2.Core.Entities.Players.Player Player, int Slot);
-
-        static void Prefix(MegaCrit.Sts2.Core.Entities.Players.Player ____player, uint ____potionSlotIndex, out Attempt? __state)
+        static void Postfix(MegaCrit.Sts2.Core.GameActions.DiscardPotionGameAction __instance, Task __result)
         {
-            Attempt? attempt = null;
-            Safe(() => {
-                if (writer == null || ____potionSlotIndex >= ____player.PotionSlots.Count) return;
-                if (MegaCrit.Sts2.Core.Combat.CombatManager.Instance.IsInProgress) return;
-                DecisionKind? kind = ____player.RunState.CurrentRoom is MegaCrit.Sts2.Core.Rooms.MerchantRoom
-                    ? DecisionKind.Shop
-                    : MegaCrit.Sts2.Core.Nodes.Screens.Overlays.NOverlayStack.Instance?.Peek() is MegaCrit.Sts2.Core.Nodes.Screens.NRewardsScreen
-                        ? DecisionKind.Reward
-                        : null;
-                if (kind == null) return;
-                int slot = (int)____potionSlotIndex;
-                if (____player.PotionSlots[slot] is { } potion &&
-                    StartRoom(kind.Value, Verb.DiscardPotion, ordinal: slot) is { } ticket)
-                    attempt = new(ticket, potion, ____player, slot);
-            });
-            __state = attempt;
+            if (pendingDiscards.TryGetValue(__instance, out var attempt))
+            {
+                pendingDiscards.Remove(__instance);
+                _ = Observe(__result, attempt);
+            }
         }
 
-        static void Postfix(Task __result, Attempt? __state)
-        {
-            if (__state != null) _ = Observe(__result, __state);
-        }
-
-        private static async Task Observe(Task result, Attempt attempt)
+        private static async Task Observe(Task result, DiscardAttempt attempt)
         {
             try {
                 await result;

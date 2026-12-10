@@ -384,6 +384,7 @@ class BatchTurnJob:
         self.mcr_sha_by_combat: dict[tuple[int, int], str] = {}
         self.total_combat_turns = 0
         self.run_id = ""
+        self.character = ""
         self.model_sha = ""
         self.active_subworkers = 0
 
@@ -543,11 +544,60 @@ class BatchTurnJob:
                 return None
             self.cv.wait(timeout=1.0)
 
+    def _append_timing_archive(self, final_status: str):
+        """Append per-run timing stats to timing-history.jsonl outside reports/ so cache clears preserve it."""
+        try:
+            archive_path = self.output_path.parent.parent / "timing-history.jsonl"
+            ordered = sorted(self.turn_results.values(), key=lambda r: (r["floor"], r["combat"], r["turn"]))
+            if not ordered:
+                return
+            per_act = {}
+            turn_rows = []
+            for r in ordered:
+                el = r.get("elapsedSeconds")
+                if not isinstance(el, (int, float)):
+                    continue
+                fl = int(r.get("floor", 0))
+                act = 1 if fl <= 17 else (2 if fl <= 34 else 3)
+                per_act.setdefault(str(act), []).append(float(el))
+                turn_rows.append({
+                    "floor": fl, "combat": int(r.get("combat", 0)), "turn": int(r.get("turn", 0)),
+                    "elapsed": round(float(el), 2), "status": r.get("status", "ok"),
+                })
+            act_summary = {}
+            for act_k, vals in sorted(per_act.items()):
+                sv = sorted(vals)
+                act_summary[act_k] = {
+                    "count": len(sv),
+                    "avg": round(sum(sv) / len(sv), 2),
+                    "p50": round(sv[len(sv) // 2], 2),
+                    "max": round(sv[-1], 2),
+                }
+            record = {
+                "ts": time.strftime("%Y-%m-%dT%H:%M:%S"),
+                "runId": self.run_id,
+                "character": self.character,
+                "status": final_status,
+                "workers": self.max_workers,
+                "timeScale": self.time_scale,
+                "wallSeconds": round(time.monotonic() - self.t_start, 2),
+                "workerSumSeconds": round(sum(t["elapsed"] for t in turn_rows), 2),
+                "checkedTurns": sum(1 for r in ordered if r.get("status", "ok") == "ok"),
+                "failedTurns": sum(1 for r in ordered if r.get("status") in ("error", "aborted", "baseline_failed")),
+                "perAct": act_summary,
+                "turns": turn_rows,
+            }
+            with archive_path.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps(record, ensure_ascii=False) + "\n")
+        except Exception:
+            pass
+
     def run(self):
         from batch_turn_replay import diff_post_turn_states
         try:
             report = json.loads(self.report_path.read_text(encoding="utf-8-sig"))
             self.run_id = report["runId"]
+            self.character = report.get("character", "")
             replays_dir = self.report_path.parent.parent / "replays" / self.run_id
 
             combat_turns: dict[tuple[int, int], set[int]] = {}
@@ -716,9 +766,12 @@ class BatchTurnJob:
                                         engine, reset_flags, high_priority=False, time_scale=self.time_scale,
                                     )
                                     last_exc = None
-                                    break
+                                    if res.get("status") in ("completed", "turn_completed"):
+                                        break
                                 except Exception as exc:
                                     last_exc = exc
+                                if _attempt == 0:
+                                    time.sleep(0.5)
                             task_elapsed = round(time.monotonic() - t_task_start, 2)
                             if last_exc is not None or res is None:
                                 with self.cv:
@@ -780,6 +833,7 @@ class BatchTurnJob:
                 has_gaps = any(r.get("status") not in (None, "ok") for r in self.turn_results.values())
                 final_st = "partial" if has_gaps else "completed"
                 self._write_snapshot(final_st)
+                self._append_timing_archive(final_st)
                 self.running = False
                 self.stage = final_st
         except Exception as exc:

@@ -903,7 +903,7 @@ internal static class ModelTakeover
                 int phaseOneIdle = 0;
                 while (!combatEnded && CombatManager.Instance.IsInProgress &&
                        player.PlayerCombatState?.TurnNumber == currentTurn &&
-                       Time.GetTicksMsec() - turnWait < 30000)
+                       Time.GetTicksMsec() - turnWait < 45000)
                 {
                     MaybeHeartbeat("enemy_turn", currentTurn);
                     if (await TryHandlePendingChoice())
@@ -948,7 +948,7 @@ internal static class ModelTakeover
                            (run.ActionQueueSynchronizer.CombatState != ActionSynchronizerCombatState.PlayPhase ||
                             run.ActionExecutor.CurrentlyRunningAction != null ||
                             !run.ActionQueueSet.IsEmpty) &&
-                           Time.GetTicksMsec() - settleWait < 15000)
+                           Time.GetTicksMsec() - settleWait < 30000)
                     {
                         MaybeHeartbeat("settle", currentTurn);
                         if (await TryHandlePendingChoice())

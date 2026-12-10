@@ -918,6 +918,12 @@ internal sealed class HistoryReader(Node screen, NButton button, string journal,
                 Get(st, "turn").ToString() == info.Turn.ToString() &&
                 Get(st, "kind").ToString() is "Combat" or "CardSelect").ToArray();
 
+            var combatStepsForTurn = rawSteps.Where(st =>
+                Get(st, "segment").ToString() == Get(rawSteps[info.FirstRawIdx], "segment").ToString() &&
+                Get(st, "floor").ToString() == info.Floor.ToString() &&
+                Get(st, "combat").ToString() == info.Combat.ToString());
+            var turnDupModels = DuplicateEnemyModelsFromSteps(combatStepsForTurn);
+
             var pCard = ReviewTheme.MakeCard(ReviewTheme.CardInnerBg, new Color(ReviewTheme.PlayerBlue.R, ReviewTheme.PlayerBlue.G, ReviewTheme.PlayerBlue.B, 0.5f), 12, 10);
             var pBox = new VBoxContainer();
             pBox.AddThemeConstantOverride("separation", 6);
@@ -930,7 +936,7 @@ internal sealed class HistoryReader(Node screen, NButton button, string journal,
             {
                 var aRows = Items(Get(st, "actual", "rows"));
                 if (aRows.Length == 0) continue;
-                string txt = string.Join("、", aRows.Select(r => ActionText(st, r)));
+                string txt = string.Join("、", aRows.Select(r => ActionText(st, r, turnDupModels)));
                 pFlow.AddChild(ReviewTheme.MakePill(txt, ReviewTheme.Cream, 12, ReviewTheme.PanelBg));
             }
             pBox.AddChild(pFlow);
@@ -955,7 +961,7 @@ internal sealed class HistoryReader(Node screen, NButton button, string journal,
                 mFlow.AddThemeConstantOverride("h_separation", 6);
                 mFlow.AddThemeConstantOverride("v_separation", 4);
                 foreach (var a in Items(Get(turnRes, "modelActions")))
-                    mFlow.AddChild(ReviewTheme.MakePill(TurnDiffView.FormatModelActionShort(a), ReviewTheme.Cream, 12, ReviewTheme.PanelBg));
+                    mFlow.AddChild(ReviewTheme.MakePill(TurnDiffView.FormatModelActionShort(a, turnDupModels), ReviewTheme.Cream, 12, ReviewTheme.PanelBg));
                 mBox.AddChild(mFlow);
 
                 var pHp = Get(turnRes, "playerHpAfter");
@@ -1655,13 +1661,22 @@ internal sealed class HistoryReader(Node screen, NButton button, string journal,
 
         // Enemies
         var enemies = Items(Get(view, "enemies"));
+        HashSet<string>? stepDupModels = null;
         if (enemies.Length > 0)
         {
+            string sSeg = Get(s, "segment").ToString();
+            string sFl = Get(s, "floor").ToString();
+            string sCb = Get(s, "combat").ToString();
+            stepDupModels = DuplicateEnemyModelsFromSteps(allSteps.Where(st =>
+                Get(st, "segment").ToString() == sSeg &&
+                Get(st, "floor").ToString() == sFl &&
+                Get(st, "combat").ToString() == sCb));
+
             leftCol.AddChild(ReviewTheme.MakeLabel("场上敌人", 13, ReviewTheme.Muted));
             foreach (var enemy in enemies)
             {
                 string model = Get(enemy, "model").ToString();
-                string name = MonsterName(model);
+                string eLabel = FormatMonsterWithOptionalNum(model, Get(enemy, "target").ToString(), stepDupModels, enemies);
                 var eCard = ReviewTheme.MakeCard(ReviewTheme.CardInnerBg, ReviewTheme.CardBorder, padH: 10, padV: 6);
                 var eCol = new VBoxContainer();
                 eCol.AddThemeConstantOverride("separation", 4);
@@ -1670,7 +1685,7 @@ internal sealed class HistoryReader(Node screen, NButton button, string journal,
                 eRow.AddThemeConstantOverride("separation", 8);
                 eCol.AddChild(eRow);
 
-                var eName = ReviewTheme.MakeLabel($"{name} #{Get(enemy, "target")}", 14, ReviewTheme.Cream);
+                var eName = ReviewTheme.MakeLabel(eLabel, 14, ReviewTheme.Cream);
                 eName.SizeFlagsHorizontal = Control.SizeFlags.ExpandFill;
                 eRow.AddChild(eName);
 
@@ -1813,7 +1828,7 @@ internal sealed class HistoryReader(Node screen, NButton button, string journal,
         else if (Get(s, "status").ToString() == "unavailable")
             rightHead.AddChild(ReviewTheme.MakePill(ReviewI18n.T("分析不可用", "Unavailable"), ReviewTheme.EnergyOrange, 12));
 
-        var chosen = actualRows.Select(row => ActionText(s, row)).ToArray();
+        var chosen = actualRows.Select(row => ActionText(s, row, stepDupModels)).ToArray();
         string actualStatus = Get(actual, "status").ToString();
         string mineText = chosen.Length > 0
             ? string.Join("、", chosen)
@@ -1823,7 +1838,7 @@ internal sealed class HistoryReader(Node screen, NButton button, string journal,
                 "room_declined" or "rejected_cancelled_or_faulted" => ReviewI18n.T("已取消", "Canceled"),
                 _ => ReviewI18n.T("未确认", "Unconfirmed")
             };
-        string recText = ActionText(s, best);
+        string recText = ActionText(s, best, stepDupModels);
 
         var compareCard = ReviewTheme.MakeCard(ReviewTheme.CardInnerBg, ReviewTheme.CardBorder, padH: 12, padV: 10);
         var compareBox = new VBoxContainer();
@@ -1869,7 +1884,7 @@ internal sealed class HistoryReader(Node screen, NButton button, string journal,
                 double prob = Get(r, "probability").ValueKind == JsonValueKind.Number ? Get(r, "probability").GetDouble() : 0;
                 shownRows.Add(rowIdx);
                 rightCol.AddChild(ReviewTheme.MakeProbabilityRow(
-                    ActionText(s, rowEl), prob, playerRowSet.Contains(rowIdx), rowIdx == bestRow));
+                    ActionText(s, rowEl, stepDupModels), prob, playerRowSet.Contains(rowIdx), rowIdx == bestRow));
             }
 
             // If player's choice was outside Top-5, show it too so the gap is visible
@@ -1880,7 +1895,7 @@ internal sealed class HistoryReader(Node screen, NButton button, string journal,
                 {
                     double prob = Get(match, "probability").ValueKind == JsonValueKind.Number ? Get(match, "probability").GetDouble() : 0;
                     rightCol.AddChild(ReviewTheme.MakeProbabilityRow(
-                        ActionText(s, Get(match, "row")), prob, isPlayer: true, isRecommended: pr == bestRow));
+                        ActionText(s, Get(match, "row"), stepDupModels), prob, isPlayer: true, isRecommended: pr == bestRow));
                 }
             }
         }

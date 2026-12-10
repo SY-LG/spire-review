@@ -182,6 +182,7 @@ public static partial class Recorder
         {
             if (writer == null) return;
             if (action is PickRelicAction pick) { RecordTreasureVote(pick); return; }
+            if (action is DiscardPotionGameAction discard) { RecordRoomDiscardPotion(discard); return; }
             var potion = action as UsePotionAction;
             if (action is not (PlayCardAction or EndPlayerTurnAction) && potion?.WasEnqueuedInCombat != true) return;
             var existing = Find(action);
