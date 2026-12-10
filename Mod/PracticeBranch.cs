@@ -17,6 +17,7 @@ using MegaCrit.Sts2.Core.Multiplayer.Game;
 using MegaCrit.Sts2.Core.Multiplayer.Replay;
 using MegaCrit.Sts2.Core.Multiplayer.Serialization;
 using MegaCrit.Sts2.Core.Nodes;
+using MegaCrit.Sts2.Core.Nodes.Audio;
 using MegaCrit.Sts2.Core.Nodes.Screens;
 using MegaCrit.Sts2.Core.Nodes.Screens.CardSelection;
 using MegaCrit.Sts2.Core.Nodes.Screens.Overlays;
@@ -296,6 +297,7 @@ internal static class PracticeBranch
         run.ShouldSave = true; // Saves go strictly to spire_review_practice.save via GetRunSavePath redirect
         run.CombatReplayWriter.IsEnabled = false; // Prevent external combat-rewind mods from creating/replaying practice .mcr
         var game = NGame.Instance ?? throw new InvalidOperationException("NGame.Instance is null");
+        NAudioManager.Instance?.StopMusic();
         await game.LoadRun(runState, save.PreFinishedRoom);
         try { await SaveManager.Instance.SaveRun(null); } catch { }
         ShowHudBanner(floor, label);
