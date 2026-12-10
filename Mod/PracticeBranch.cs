@@ -12,6 +12,7 @@ using MegaCrit.Sts2.Core.GameActions.Multiplayer;
 using MegaCrit.Sts2.Core.Hooks;
 using MegaCrit.Sts2.Core.Logging;
 using MegaCrit.Sts2.Core.Models;
+using MegaCrit.Sts2.Core.Multiplayer;
 using MegaCrit.Sts2.Core.Multiplayer.Game;
 using MegaCrit.Sts2.Core.Multiplayer.Replay;
 using MegaCrit.Sts2.Core.Multiplayer.Serialization;
@@ -270,6 +271,26 @@ internal static class PracticeBranch
 
         exitingToMenu = false;
         IsActive = true;
+        // CombatReplay (.mcr) anonymizes Player.NetId to a random hash; restore singleplayer defaultNetId (1)
+        // so LocalContext.GetMe(State) matches NetSingleplayerGameService.NetId during RunManager.Launch.
+        if (save.Players.Count == 1 && save.Players[0].NetId != NetSingleplayerGameService.defaultNetId)
+        {
+            ulong oldNetId = save.Players[0].NetId;
+            ulong newNetId = NetSingleplayerGameService.defaultNetId;
+            save.Players[0].NetId = newNetId;
+            if (save.MapPointHistory != null)
+            {
+                foreach (var act in save.MapPointHistory)
+                {
+                    foreach (var entry in act)
+                    {
+                        if (entry.PlayerStats == null) continue;
+                        foreach (var ps in entry.PlayerStats)
+                            if (ps.PlayerId == oldNetId) ps.PlayerId = newNetId;
+                    }
+                }
+            }
+        }
         var runState = RunState.FromSerializable(save);
         await run.SetUpSavedSingleplayer(runState, save);
         run.ShouldSave = true; // Saves go strictly to spire_review_practice.save via GetRunSavePath redirect
