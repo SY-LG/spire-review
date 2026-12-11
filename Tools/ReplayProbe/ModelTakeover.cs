@@ -24,6 +24,7 @@ using MegaCrit.Sts2.Core.Nodes.Relics;
 using MegaCrit.Sts2.Core.Nodes.Screens;
 using MegaCrit.Sts2.Core.Nodes.Screens.CardSelection;
 using MegaCrit.Sts2.Core.Rewards;
+using MegaCrit.Sts2.Core.Rooms;
 using MegaCrit.Sts2.Core.Runs;
 using MegaCrit.Sts2.Core.Saves;
 using MegaCrit.Sts2.Core.TestSupport;
@@ -53,6 +54,7 @@ internal static class ModelTakeover
     private static int activeFromTurn = 1;
     private static int activeMaxTurns = 0;
     private static int activeMaxSeconds = 180;
+    private static string[] activeEventChoices = Array.Empty<string>();
     private static FrameSource? cachedSource;
     private static int cachedResetFlags = -1;
 
@@ -373,6 +375,37 @@ internal static class ModelTakeover
                     }
                     continue;
                 }
+                if (cmd == "run_rest")
+                {
+                    string savePath = root.GetProperty("save").GetString()!;
+                    string restOut = root.GetProperty("output").GetString()!;
+                    int restRf = root.TryGetProperty("resetFlags", out var rrf) && rrf.ValueKind == JsonValueKind.Number
+                        ? rrf.GetInt32() : 134216475;
+                    try
+                    {
+                        await RunRestCore(savePath, tree, workerWriter, workerReader, restOut, restRf);
+                        try { RunManager.Instance.CleanUp(graceful: false); } catch { }
+                        SelectionCapture.Clear();
+                        pendingChoices.Clear();
+                        await tree.ToSignal(tree, SceneTree.SignalName.ProcessFrame);
+                        workerWriter.WriteLine(JsonSerializer.Serialize(new { type = "done", ok = true }));
+                    }
+                    catch (Exception ex)
+                    {
+                        Log.Error("ModelTakeover rest job error: " + ex);
+                        try { RunManager.Instance.CleanUp(graceful: false); } catch { }
+                        SelectionCapture.Clear();
+                        pendingChoices.Clear();
+                        string errDetail = ex.Message;
+                        if (ex.StackTrace is { } st)
+                        {
+                            var topFrames = string.Join(" <- ", st.Split('\n', StringSplitOptions.RemoveEmptyEntries).Take(3).Select(s => s.Trim()));
+                            if (topFrames.Length > 0) errDetail += " | " + topFrames;
+                        }
+                        workerWriter.WriteLine(JsonSerializer.Serialize(new { type = "done", ok = false, error = errDetail }));
+                    }
+                    continue;
+                }
                 if (cmd != "run") continue;
 
                 string mcr = root.GetProperty("mcr").GetString()!;
@@ -385,6 +418,9 @@ internal static class ModelTakeover
                     ? Math.Max(0, mt.GetInt32()) : 0;
                 activeMaxSeconds = root.TryGetProperty("maxSeconds", out var ms) && ms.ValueKind == JsonValueKind.Number
                     ? Math.Clamp(ms.GetInt32(), 30, 1800) : 180;
+                activeEventChoices = root.TryGetProperty("eventChoices", out var evc) && evc.ValueKind == JsonValueKind.Array
+                    ? evc.EnumerateArray().Where(x => x.ValueKind == JsonValueKind.String).Select(x => x.GetString()!).ToArray()
+                    : Array.Empty<string>();
 
                 currentRunDone = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
                 try
@@ -404,7 +440,13 @@ internal static class ModelTakeover
                     try { RunManager.Instance.CleanUp(graceful: false); } catch { }
                     SelectionCapture.Clear();
                     pendingChoices.Clear();
-                    workerWriter.WriteLine(JsonSerializer.Serialize(new { type = "done", ok = false, error = ex.Message }));
+                    string errDetail = ex.Message;
+                    if (ex.StackTrace is { } st)
+                    {
+                        var topFrames = string.Join(" <- ", st.Split('\n', StringSplitOptions.RemoveEmptyEntries).Take(3).Select(s => s.Trim()));
+                        if (topFrames.Length > 0) errDetail += " | " + topFrames;
+                    }
+                    workerWriter.WriteLine(JsonSerializer.Serialize(new { type = "done", ok = false, error = errDetail }));
                 }
                 finally
                 {
@@ -498,6 +540,54 @@ internal static class ModelTakeover
             }
             catch { }
         }
+
+        // Event combats (.mcr) load into the EventRoom before the combat-triggering choice;
+        // replay the recorded event options so combat actually starts.
+        var curState = run.DebugOnlyGetState();
+        if (!CombatManager.Instance.IsInProgress && curState?.CurrentRoom is EventRoom && activeEventChoices.Length > 0)
+        {
+            foreach (var optKey in activeEventChoices)
+            {
+                if (CombatManager.Instance.IsInProgress) break;
+                ulong waitEv = Time.GetTicksMsec();
+                while (!CombatManager.Instance.IsInProgress &&
+                       (curState.CurrentRoom is not EventRoom erWait || erWait.LocalMutableEvent?.CurrentOptions is not { Count: > 0 }) &&
+                       Time.GetTicksMsec() - waitEv < 8000)
+                {
+                    MaybeHeartbeat("event_setup", 1);
+                    await tree.ToSignal(tree, SceneTree.SignalName.ProcessFrame);
+                }
+                if (CombatManager.Instance.IsInProgress) break;
+                if (curState.CurrentRoom is EventRoom evRoom && evRoom.LocalMutableEvent is { CurrentOptions: { Count: > 0 } opts })
+                {
+                    int idx = -1;
+                    for (int i = 0; i < opts.Count; i++)
+                        if (opts[i].TextKey == optKey) { idx = i; break; }
+                    if (idx < 0) break;
+                    string prevFirst = opts[0].TextKey;
+                    run.EventSynchronizer.ChooseLocalOption(idx);
+                    ulong waitNext = Time.GetTicksMsec();
+                    while (!CombatManager.Instance.IsInProgress &&
+                           curState.CurrentRoom is EventRoom er2 &&
+                           er2.LocalMutableEvent?.CurrentOptions is { Count: > 0 } nextOpts &&
+                           nextOpts[0].TextKey == prevFirst &&
+                           Time.GetTicksMsec() - waitNext < 8000)
+                    {
+                        MaybeHeartbeat("event_setup", 1);
+                        await tree.ToSignal(tree, SceneTree.SignalName.ProcessFrame);
+                    }
+                }
+            }
+            ulong waitCombat = Time.GetTicksMsec();
+            while (!combatEnded && !CombatManager.Instance.IsInProgress && Time.GetTicksMsec() - waitCombat < 15000)
+            {
+                MaybeHeartbeat("event_combat_wait", 1);
+                await tree.ToSignal(tree, SceneTree.SignalName.ProcessFrame);
+            }
+        }
+
+        if (!combatEnded && (!CombatManager.Instance.IsInProgress || player.PlayerCombatState == null))
+            throw new InvalidOperationException($"Combat did not start in room {curState?.CurrentRoom?.GetType().Name ?? "null"}");
 
         // Wait until first play phase starts so initial hand/hp are ready
         ulong waitStart = Time.GetTicksMsec();
@@ -1031,6 +1121,132 @@ internal static class ModelTakeover
         Directory.CreateDirectory(Path.GetDirectoryName(outputPath)!);
         File.WriteAllText(outputPath, JsonSerializer.Serialize(result, new JsonSerializerOptions { WriteIndented = true }), new UTF8Encoding(false));
         Log.Info($"ModelTakeover completed victory={result.victory} hp={finalHp} turns={result.turnsCount} steps={step}");
+    }
+
+    private static async Task RunRestCore(string savePath, SceneTree tree,
+        StreamWriter writer, StreamReader reader, string outputPath, int resetFlags)
+    {
+        var typeInfo = JsonSerializationUtility.GetTypeInfo<SerializableRun>();
+        var save = JsonSerializer.Deserialize(File.ReadAllBytes(savePath), typeInfo)
+            ?? throw new InvalidDataException("Invalid rest SerializableRun snapshot");
+        var run = RunManager.Instance;
+        var runState = RunState.FromSerializable(save);
+        await run.SetUpSavedSingleplayer(runState, save);
+        var player = runState.Players.Single();
+
+        var source = GetFrameSource(resetFlags);
+        var scanner = new Scanner(source);
+        SpireAdvisor.Entry.Loop = scanner;
+        scanner.EnsureRunContext();
+
+        int startHp = player.Creature.CurrentHp;
+        int maxHp = player.Creature.MaxHp;
+        var startDeckCounts = CountDeckCards(PileType.Deck.GetPile(player).Cards);
+        var steps = new List<object>();
+        var actions = new List<object>();
+        int step = 0;
+        int? prevAction = null;
+        string status = "completed";
+        string currentActionLabel = "";
+
+        var restSelector = new ShopModelCardSelector(
+            player,
+            scanner,
+            source,
+            writer,
+            reader,
+            steps,
+            () => currentActionLabel,
+            () => ++step,
+            () => prevAction,
+            v => prevAction = v);
+
+        ulong? savedLocalNetId = LocalContext.NetId;
+        LocalContext.NetId = player.NetId;
+        inShopTakeover = true;
+        activeShopRewardsStack.Clear();
+        activeShopCardReward = null;
+        using var selectorScope = run.CardSelectorStack.PushSelector(player, restSelector);
+        try
+        {
+            run.RestSiteSynchronizer.BeginRestSite();
+            for (int iter = 0; iter < 8; iter++)
+            {
+                var restCtx = new RestContext();
+                var decision = new Decision();
+                if (!RoomDecisions.Rest(runState, player, restCtx, decision))
+                    break;
+                decision.Episode = scanner.EnsureRunContext() ?? throw new InvalidDataException("missing_run_context");
+                decision.Seal(allowAbandon: false);
+                if (decision.Actions.Count == 0) break;
+
+                byte[] frame = source.Encode(decision, scanner.Episode, ++step, 0);
+                var (bestRow, _, _, _) = QueryModel(writer, reader, frame, prevAction, step);
+                prevAction = bestRow;
+
+                if ((uint)bestRow >= decision.Actions.Count)
+                    bestRow = decision.Actions.FindIndex(a => a.Verb == Verb.Proceed);
+                if (bestRow < 0) break;
+
+                var act = decision.Actions[bestRow];
+                if (act.Verb == Verb.Proceed)
+                {
+                    actions.Add(new { option = "PROCEED" });
+                    break;
+                }
+                if (act.Verb == Verb.ChooseOption && act.Source.RestOption is { } restOpt)
+                {
+                    var localOpts = run.RestSiteSynchronizer.GetLocalOptions();
+                    int optIdx = -1;
+                    for (int i = 0; i < localOpts.Count; i++)
+                        if (ReferenceEquals(localOpts[i], restOpt)) { optIdx = i; break; }
+                    if (optIdx < 0) break;
+
+                    currentActionLabel = restOpt.OptionId;
+                    int hpBefore = player.Creature.CurrentHp;
+                    var deckBeforeOpt = CountDeckCards(PileType.Deck.GetPile(player).Cards);
+                    bool ok = await run.RestSiteSynchronizer.ChooseLocalOption(optIdx);
+                    await tree.ToSignal(tree, SceneTree.SignalName.ProcessFrame);
+                    if (!ok) break;
+                    var (optAdded, optRemoved) = DiffDeckCards(deckBeforeOpt, CountDeckCards(PileType.Deck.GetPile(player).Cards));
+                    actions.Add(new
+                    {
+                        option = restOpt.OptionId,
+                        hpDelta = player.Creature.CurrentHp - hpBefore,
+                        deckAdded = optAdded,
+                        deckRemoved = optRemoved
+                    });
+                }
+                else
+                {
+                    break;
+                }
+            }
+        }
+        finally
+        {
+            inShopTakeover = false;
+            activeShopRewardsStack.Clear();
+            activeShopCardReward = null;
+            LocalContext.NetId = savedLocalNetId;
+        }
+
+        var (deckAdded, deckRemoved) = DiffDeckCards(startDeckCounts, CountDeckCards(PileType.Deck.GetPile(player).Cards));
+        var result = new
+        {
+            status,
+            floor = runState.TotalFloor,
+            startHp,
+            maxHp,
+            finalHp = player.Creature.CurrentHp,
+            actions,
+            steps,
+            deckAdded,
+            deckRemoved
+        };
+        Directory.CreateDirectory(Path.GetDirectoryName(outputPath)!);
+        File.WriteAllText(outputPath, JsonSerializer.Serialize(result, new JsonSerializerOptions { WriteIndented = true }), new UTF8Encoding(false));
+        Log.Info($"ModelTakeover rest completed floor={runState.TotalFloor} actions={actions.Count} hp={startHp}->{player.Creature.CurrentHp}");
     }
 
     private static async Task RunShopCore(string savePath, SceneTree tree,

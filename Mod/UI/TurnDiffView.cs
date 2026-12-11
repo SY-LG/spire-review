@@ -14,6 +14,7 @@ internal static class TurnDiffView
         public Task<JsonElement> Task { get; set; } = null!;
         public double Percent { get; set; }
         public string Message { get; set; } = "";
+        public string WorkersText { get; set; } = "";
         public string? Error { get; set; }
         public bool Done { get; set; }
         public JsonElement? Result { get; set; }
@@ -25,13 +26,21 @@ internal static class TurnDiffView
     internal static string CachePath(string journalPath, string runId) =>
         Path.Combine(Path.GetDirectoryName(journalPath)!, "reports", $"turns-{runId}.json");
 
+    private static byte[] ReadAllBytesShared(string path)
+    {
+        using var fs = new FileStream(path, FileMode.Open, System.IO.FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+        using var ms = new MemoryStream();
+        fs.CopyTo(ms);
+        return ms.ToArray();
+    }
+
     internal static (int Diffs, int Total, bool Completed, bool FinishedWithGaps, int MissingReplays, int FailedTurns)? TryReadSummary(string journalPath, string runId, string? character = null)
     {
         string path = CachePath(journalPath, runId);
         if (!File.Exists(path)) return null;
         try
         {
-            using var doc = JsonDocument.Parse(File.ReadAllBytes(path));
+            using var doc = JsonDocument.Parse(ReadAllBytesShared(path));
             var r = doc.RootElement;
             if (!CombatReplayView.MatchesCurrentModel(r, character)) return null;
             if (!ReviewConfig.IsVersionCompatible(Get(r, "modVersion").ToString(), ReviewConfig.MinTurnDiffVersion)) return null;
@@ -56,7 +65,7 @@ internal static class TurnDiffView
         if (!File.Exists(path)) return null;
         try
         {
-            using var doc = JsonDocument.Parse(File.ReadAllBytes(path));
+            using var doc = JsonDocument.Parse(ReadAllBytesShared(path));
             if (!CombatReplayView.MatchesCurrentModel(doc.RootElement, character)) return null;
             if (!ReviewConfig.IsVersionCompatible(Get(doc.RootElement, "modVersion").ToString(), ReviewConfig.MinTurnDiffVersion)) return null;
             return doc.RootElement.Clone();
@@ -190,12 +199,18 @@ internal static class TurnDiffView
         {
             try
             {
-                var res = ExecuteBatch(reportPath, character, cachePath, workers, timeScale, (pct, msg) =>
-                {
-                    state.Percent = pct;
-                    state.Message = msg;
-                    NotifyAll();
-                });
+                var res = ExecuteBatch(reportPath, character, cachePath, workers, timeScale,
+                    (pct, msg) =>
+                    {
+                        state.Percent = pct;
+                        state.Message = msg;
+                        NotifyAll();
+                    },
+                    wText =>
+                    {
+                        state.WorkersText = wText;
+                        NotifyAll();
+                    });
                 state.Percent = 100;
                 state.Result = res;
                 state.Done = true;
@@ -304,6 +319,25 @@ internal static class TurnDiffView
         hideBtn.Pressed += close;
         actionsRow.AddChild(hideBtn);
 
+        bool workersExpanded = false;
+        var workersPanel = ReviewTheme.MakeCard(ReviewTheme.CardInnerBg, ReviewTheme.CardBorder, padH: 12, padV: 8);
+        workersPanel.Visible = false;
+        var workersLbl = ReviewTheme.MakeLabel(
+            string.IsNullOrEmpty(st.WorkersText) ? T("正在等待 Worker 启动...", "Waiting for workers...") : st.WorkersText,
+            12, ReviewTheme.Muted, wrap: true);
+        workersPanel.AddChild(workersLbl);
+
+        var toggleWorkersBtn = ReviewTheme.MakeAccentButton(T("展开 Worker 状态 ▼", "Show Workers ▼"), ReviewTheme.Subtle);
+        toggleWorkersBtn.Pressed += () =>
+        {
+            workersExpanded = !workersExpanded;
+            workersPanel.Visible = workersExpanded;
+            toggleWorkersBtn.Text = workersExpanded
+                ? T("收起 Worker 状态 ▲", "Hide Workers ▲")
+                : T("展开 Worker 状态 ▼", "Show Workers ▼");
+        };
+        actionsRow.AddChild(toggleWorkersBtn);
+
         var retryBtn = ReviewTheme.MakeAccentButton(T("重新尝试", "Retry"), ReviewTheme.Gold);
         retryBtn.Visible = false;
         retryBtn.Pressed += () =>
@@ -317,6 +351,7 @@ internal static class TurnDiffView
         box.AddChild(statusLbl);
         box.AddChild(bar);
         box.AddChild(actionsRow);
+        box.AddChild(workersPanel);
         body.AddChild(statusCard);
 
         var liveResultsHost = new VBoxContainer { SizeFlagsVertical = Control.SizeFlags.ExpandFill, SizeFlagsHorizontal = Control.SizeFlags.ExpandFill };
@@ -350,6 +385,8 @@ internal static class TurnDiffView
             }
             if (GodotObject.IsInstanceValid(statusLbl)) statusLbl.Text = st.Message;
             if (GodotObject.IsInstanceValid(bar)) bar.Value = Math.Clamp(st.Percent, 0, 100);
+            if (GodotObject.IsInstanceValid(workersLbl) && !string.IsNullOrEmpty(st.WorkersText))
+                workersLbl.Text = st.WorkersText;
 
             // Stream already-analyzed turns live without waiting for 100% completion
             if (TryReadSnapshot(journalPath, runId) is { } partial)
@@ -373,7 +410,7 @@ internal static class TurnDiffView
     }
 
     private static JsonElement ExecuteBatch(string reportPath, string character, string cachePath,
-        int workers, int timeScale, Action<double, string> onProgress)
+        int workers, int timeScale, Action<double, string> onProgress, Action<string>? onWorkers = null)
     {
         var env = EnvironmentResolver.Resolve();
         if (string.IsNullOrEmpty(env.PythonPath) || string.IsNullOrEmpty(env.ModelsDir) || string.IsNullOrEmpty(env.CombatReplayScript))
@@ -449,6 +486,53 @@ internal static class TurnDiffView
                     onProgress(pct, msg);
                 }
             }
+            else if (line.StartsWith("WORKERS ", StringComparison.Ordinal))
+            {
+                if (onWorkers != null)
+                {
+                    try
+                    {
+                        using var wdoc = JsonDocument.Parse(line["WORKERS ".Length..]);
+                        var sb = new StringBuilder();
+                        foreach (var w in wdoc.RootElement.EnumerateArray())
+                        {
+                            int wid = Get(w, "worker").ValueKind == JsonValueKind.Number ? Get(w, "worker").GetInt32() : 0;
+                            string stg = Get(w, "stage").ToString();
+                            if (sb.Length > 0) sb.Append('\n');
+                            if (stg == "idle")
+                            {
+                                sb.Append(T($"Worker #{wid} · 空闲", $"Worker #{wid} · Idle"));
+                            }
+                            else
+                            {
+                                int wfl = Get(w, "floor").ValueKind == JsonValueKind.Number ? Get(w, "floor").GetInt32() : 0;
+                                int wtn = Get(w, "turn").ValueKind == JsonValueKind.Number ? Get(w, "turn").GetInt32() : 0;
+                                string wkind = Get(w, "kind").ToString();
+                                double wel = Get(w, "elapsed").ValueKind == JsonValueKind.Number ? Get(w, "elapsed").GetDouble() : 0;
+                                string stageLabel = stg switch
+                                {
+                                    "starting" => T("启动中", "Starting"),
+                                    "init" => T("初始化", "Init"),
+                                    "event_setup" or "event_combat_wait" => T("事件进战", "Event Setup"),
+                                    "baseline" or "baseline_end" => T("基线回放", "Baseline"),
+                                    "prefix" or "prefix_handoff" => T("前缀复现", "Prefix"),
+                                    "model" => T("模型出牌", "Model"),
+                                    "enemy_turn" => T("敌方回合", "Enemy Turn"),
+                                    "settle" => T("回合结算", "Settling"),
+                                    _ => stg
+                                };
+                                string taskDesc = wkind == "baseline"
+                                    ? T($"第 {wfl} 层 基线", $"Floor {wfl} Baseline")
+                                    : T($"第 {wfl} 层 第 {wtn} 回合", $"Floor {wfl} Turn {wtn}");
+                                sb.Append(T($"Worker #{wid} · {taskDesc}（{stageLabel}）· 已运行 {wel:F0}s",
+                                            $"Worker #{wid} · {taskDesc} ({stageLabel}) · {wel:F0}s"));
+                            }
+                        }
+                        onWorkers(sb.ToString());
+                    }
+                    catch { }
+                }
+            }
             else if (!string.IsNullOrWhiteSpace(line) && !line.StartsWith("WARN ", StringComparison.Ordinal))
             {
                 errLines.Add(line);
@@ -459,7 +543,7 @@ internal static class TurnDiffView
         if (proc.ExitCode != 0 || !File.Exists(cachePath))
             throw new InvalidOperationException(errLines.TakeLast(4).Aggregate("", (s, l) => s + l + " "));
 
-        using var doc = JsonDocument.Parse(File.ReadAllBytes(cachePath));
+        using var doc = JsonDocument.Parse(ReadAllBytesShared(cachePath));
         return doc.RootElement.Clone();
     }
 

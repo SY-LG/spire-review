@@ -97,6 +97,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("mcr", nargs="?", type=Path, help="Path to native combat .mcr file")
     parser.add_argument("--shop-save", type=Path, help="Path to archived shop SerializableRun .run.json")
+    parser.add_argument("--rest-save", type=Path, help="Path to archived campfire SerializableRun .run.json")
     parser.add_argument("--batch-report", type=Path, help="Start/watch unified-pool batch turn analysis for a report JSON")
     parser.add_argument("--batch-prioritize", type=str, help="Prioritize floor:combat[:turn] in active batch job")
     parser.add_argument("--workers", type=int, default=2, help="Max parallel workers for batch turn analysis (1-6)")
@@ -109,6 +110,7 @@ def main():
     parser.add_argument("--from-turn", type=int, default=1, help="Turn number from which the model takes over (default 1)")
     parser.add_argument("--max-turns", type=int, default=0, help="Stop after N model-controlled turns (0 = full combat)")
     parser.add_argument("--max-seconds", type=int, default=180, help="Safety time limit for a single combat replay in seconds")
+    parser.add_argument("--event-choices", type=str, default="", help="Optional JSON array of event option TextKeys before an event combat")
     parser.add_argument("--parent-pid", type=int, default=0, help="Auto-shutdown daemon when this PID exits")
     parser.add_argument("--idle-timeout", type=float, default=600.0)
     args = parser.parse_args()
@@ -160,6 +162,8 @@ def main():
             if line != last_line:
                 print(line, file=sys.stderr, flush=True)
                 last_line = line
+            if st.get("workers"):
+                print("WORKERS " + json.dumps(st["workers"], ensure_ascii=False), file=sys.stderr, flush=True)
             if not st.get("running"):
                 if st.get("error"):
                     sys.exit(st["error"])
@@ -206,10 +210,33 @@ def main():
             print(json.dumps(res, ensure_ascii=False))
         return
 
+    if args.rest_save:
+        resp = _send_request(port, {
+            "cmd": "run_rest",
+            "save": str(args.rest_save.resolve()),
+            "model": str(args.model.resolve()),
+            "output": str(args.output.resolve()) if args.output else None,
+            "timeScale": ts,
+        }, token=token)
+        if not resp.get("ok"):
+            sys.exit(resp.get("error", "Warm rest replay failed"))
+        res = resp["result"]
+        if args.output:
+            print(json.dumps({
+                "status": res.get("status"),
+                "floor": res.get("floor"),
+                "startHp": res.get("startHp"),
+                "finalHp": res.get("finalHp"),
+                "actionsCount": len(res.get("actions") or []),
+            }, ensure_ascii=False))
+        else:
+            print(json.dumps(res, ensure_ascii=False))
+        return
+
     if not args.mcr:
         parser.error("mcr path is required unless --warmup or --shop-save is set")
 
-    resp = _send_request(port, {
+    req_run = {
         "cmd": "run",
         "mcr": str(args.mcr.resolve()),
         "model": str(args.model.resolve()),
@@ -218,7 +245,15 @@ def main():
         "maxTurns": max(0, int(args.max_turns)),
         "maxSeconds": max(30, min(1800, int(args.max_seconds))),
         "timeScale": ts,
-    }, token=token)
+    }
+    if args.event_choices:
+        try:
+            evc = json.loads(args.event_choices)
+            if isinstance(evc, list) and evc:
+                req_run["eventChoices"] = evc
+        except Exception:
+            pass
+    resp = _send_request(port, req_run, token=token)
     if not resp.get("ok"):
         sys.exit(resp.get("error", "Warm combat replay failed"))
 

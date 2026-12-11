@@ -53,7 +53,7 @@ class _FakeDaemon:
     def shrink_pool_to(self, n):
         pass
 
-    def execute_in_pool(self, payload, engine, reset_flags, high_priority=False, time_scale=24.0):
+    def execute_in_pool(self, payload, engine, reset_flags, high_priority=False, time_scale=24.0, on_heartbeat=None):
         self.exec_calls += 1
         key = (Path(payload["mcr"]).name, payload.get("fromTurn"), payload.get("maxTurns"))
         val = self.responses[key]

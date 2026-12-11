@@ -386,6 +386,7 @@ class BatchTurnJob:
         self.run_id = ""
         self.character = ""
         self.model_sha = ""
+        self.worker_states: dict[int, dict] = {}
         self.active_subworkers = 0
 
     def _turn_weight(self, fl: int, cb: int, turn_num: int) -> float:
@@ -449,6 +450,21 @@ class BatchTurnJob:
                 pct = 8.0
             else:
                 pct = 8.0 + 92.0 * self.done_tasks / max(1, self.total_tasks)
+            workers_snapshot = []
+            for wid in range(self.max_workers):
+                ws = self.worker_states.get(wid)
+                if not ws or ws.get("stage") == "idle":
+                    workers_snapshot.append({"worker": wid + 1, "stage": "idle"})
+                else:
+                    workers_snapshot.append({
+                        "worker": wid + 1,
+                        "kind": ws.get("kind", "turn"),
+                        "floor": ws.get("floor", 0),
+                        "combat": ws.get("combat", 0),
+                        "turn": ws.get("turn", 0),
+                        "stage": ws.get("stage", "running"),
+                        "elapsed": round(max(0.0, now - ws.get("startedAt", now)), 1),
+                    })
             return {
                 "running": self.running,
                 "done": self.done_tasks,
@@ -460,6 +476,7 @@ class BatchTurnJob:
                 "eta": eta,
                 "stage": self.stage,
                 "error": self.error,
+                "workers": workers_snapshot,
             }
 
     def _apply_prioritize_locked(self, floor: int, combat: int, turn: int = 0) -> bool:
@@ -519,7 +536,14 @@ class BatchTurnJob:
         self.output_path.parent.mkdir(parents=True, exist_ok=True)
         tmp_out = self.output_path.with_suffix(".json.tmp")
         tmp_out.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
-        os.replace(tmp_out, self.output_path)
+        for _retry in range(20):
+            try:
+                os.replace(tmp_out, self.output_path)
+                break
+            except PermissionError:
+                if _retry == 19:
+                    raise
+                time.sleep(0.05)
         return payload
 
     def _next_task(self):
@@ -603,14 +627,27 @@ class BatchTurnJob:
             combat_turns: dict[tuple[int, int], set[int]] = {}
             diff_turns_by_combat: dict[tuple[int, int], set[int]] = {}
             steps_per_turn: dict[tuple[int, int, int], int] = {}
+            event_choices_by_floor: dict[int, list[str]] = {}
+            combat_seen_on_floor: set[int] = set()
             for s in report.get("steps") or []:
                 kind = s.get("kind")
+                fl_raw = int(s.get("floor") or 0)
+                if kind == "Event" and fl_raw > 0 and fl_raw not in combat_seen_on_floor:
+                    act = s.get("actual") or {}
+                    a_rows = act.get("rows") or []
+                    rows = s.get("rows") or []
+                    if act.get("status") == "confirmed" and len(a_rows) == 1 and isinstance(a_rows[0], int) and 0 <= a_rows[0] < len(rows):
+                        lbl = rows[a_rows[0]].get("label")
+                        if isinstance(lbl, str) and lbl:
+                            event_choices_by_floor.setdefault(fl_raw, []).append(lbl)
+                    continue
                 if not s.get("turn"):
                     continue
                 if kind == "Combat":
-                    fl, cb, tn = int(s.get("floor") or 0), int(s.get("combat") or 0), int(s["turn"])
+                    fl, cb, tn = fl_raw, int(s.get("combat") or 0), int(s["turn"])
+                    combat_seen_on_floor.add(fl)
                 elif kind == "CardSelect" and s.get("combat"):
-                    fl, cb, tn = int(s.get("floor") or 0), int(s.get("combat") or 0), int(s["turn"])
+                    fl, cb, tn = fl_raw, int(s.get("combat") or 0), int(s["turn"])
                 else:
                     continue
                 combat_turns.setdefault((fl, cb), set()).add(tn)
@@ -703,11 +740,12 @@ class BatchTurnJob:
                 self.combat_turn_counts = {k: max(v) for k, v in combat_turns.items() if v}
                 self.t_work_start = time.monotonic()
 
-            def subworker():
+            def subworker(wid: int):
                 while True:
                     with self.cv:
                         task = self._next_task()
                         if task is None:
+                            self.worker_states[wid] = {"worker": wid + 1, "stage": "idle"}
                             return
                         kind, fl, cb, tn = task
                         task_w = (
@@ -716,16 +754,33 @@ class BatchTurnJob:
                         )
                         self.active_subworkers += 1
                         self.active_work_units += task_w
+                        self.worker_states[wid] = {
+                            "worker": wid + 1, "kind": kind, "floor": fl, "combat": cb, "turn": tn,
+                            "stage": "starting", "startedAt": time.monotonic(),
+                        }
                     mcr = self.mcr_by_combat[(fl, cb)]
+                    ev_choices = event_choices_by_floor.get(fl) or []
                     t_task_start = time.monotonic()
+
+                    def _on_hb(msg: dict, _wid: int = wid):
+                        st_name = msg.get("stage")
+                        if st_name:
+                            with self.lock:
+                                if _wid in self.worker_states:
+                                    self.worker_states[_wid]["stage"] = st_name
+
                     try:
                         if kind == "baseline":
                             ok = False
                             for _ in range(2):
                                 try:
+                                    req_payload = {"type": "run", "mcr": mcr.resolve().as_posix(), "fromTurn": 0, "maxTurns": 0}
+                                    if ev_choices:
+                                        req_payload["eventChoices"] = ev_choices
                                     res = self.daemon.execute_in_pool(
-                                        {"type": "run", "mcr": mcr.resolve().as_posix(), "fromTurn": 0, "maxTurns": 0},
+                                        req_payload,
                                         engine, reset_flags, high_priority=False, time_scale=self.time_scale,
+                                        on_heartbeat=_on_hb,
                                     )
                                     bmap = res.get("baselinePostTurns") or {}
                                     if bmap:
@@ -761,9 +816,13 @@ class BatchTurnJob:
                             res = None
                             for _attempt in range(2):
                                 try:
+                                    req_payload = {"type": "run", "mcr": mcr.resolve().as_posix(), "fromTurn": tn, "maxTurns": 1}
+                                    if ev_choices:
+                                        req_payload["eventChoices"] = ev_choices
                                     res = self.daemon.execute_in_pool(
-                                        {"type": "run", "mcr": mcr.resolve().as_posix(), "fromTurn": tn, "maxTurns": 1},
+                                        req_payload,
                                         engine, reset_flags, high_priority=False, time_scale=self.time_scale,
+                                        on_heartbeat=_on_hb,
                                     )
                                     last_exc = None
                                     if res.get("status") in ("completed", "turn_completed"):
@@ -822,10 +881,11 @@ class BatchTurnJob:
                         with self.cv:
                             self.active_subworkers -= 1
                             self.active_work_units = max(0.0, self.active_work_units - task_w)
+                            self.worker_states[wid] = {"worker": wid + 1, "stage": "idle"}
                             self.cv.notify_all()
 
             with ThreadPoolExecutor(max_workers=self.max_workers) as pool:
-                futs = [pool.submit(subworker) for _ in range(self.max_workers)]
+                futs = [pool.submit(subworker, wid) for wid in range(self.max_workers)]
                 for f in futs:
                     f.result()
 
@@ -1043,11 +1103,14 @@ class WarmReplayDaemon:
 
     def run_job(self, mcr_path: Path, model_path: Path, output_path: Path | None = None,
                 from_turn: int = 1, max_turns: int = 0, time_scale: float | None = None,
-                max_seconds: int = 180, on_queue_tick=None, on_heartbeat=None):
+                max_seconds: int = 180, event_choices: list[str] | None = None, on_queue_tick=None, on_heartbeat=None):
+        payload = {"type": "run", "mcr": mcr_path.resolve().as_posix(),
+                   "fromTurn": max(0, int(from_turn)), "maxTurns": max(0, int(max_turns)),
+                   "maxSeconds": max(30, min(1800, int(max_seconds)))}
+        if event_choices:
+            payload["eventChoices"] = list(event_choices)
         res = self._run_interactive_job(
-            {"type": "run", "mcr": mcr_path.resolve().as_posix(),
-             "fromTurn": max(0, int(from_turn)), "maxTurns": max(0, int(max_turns)),
-             "maxSeconds": max(30, min(1800, int(max_seconds)))},
+            payload,
             model_path, output_path, time_scale=time_scale,
             on_queue_tick=on_queue_tick, on_heartbeat=on_heartbeat,
         )
@@ -1059,6 +1122,15 @@ class WarmReplayDaemon:
                      on_queue_tick=None, on_heartbeat=None):
         return self._run_interactive_job(
             {"type": "run_shop", "save": str(save_path.resolve())},
+            model_path, output_path, time_scale=time_scale,
+            on_queue_tick=on_queue_tick, on_heartbeat=on_heartbeat,
+        )
+
+    def run_rest_job(self, save_path: Path, model_path: Path,
+                     output_path: Path | None = None, time_scale: float | None = None,
+                     on_queue_tick=None, on_heartbeat=None):
+        return self._run_interactive_job(
+            {"type": "run_rest", "save": str(save_path.resolve())},
             model_path, output_path, time_scale=time_scale,
             on_queue_tick=on_queue_tick, on_heartbeat=on_heartbeat,
         )
@@ -1144,6 +1216,14 @@ def serve(args):
                         on_heartbeat=lambda m: _emit_shop({"event": "running", "stage": m.get("stage", "")}),
                     )
                     resp = {"ok": True, "result": res}
+                elif cmd == "run_rest":
+                    res = daemon.run_rest_job(
+                        Path(req["save"]),
+                        Path(req["model"]),
+                        Path(req["output"]) if req.get("output") else None,
+                        time_scale=ts,
+                    )
+                    resp = {"ok": True, "result": res}
                 elif cmd == "batch_start":
                     st = daemon.start_batch(
                         Path(req["report"]),
@@ -1184,6 +1264,7 @@ def serve(args):
                         max_turns=int(req.get("maxTurns", 0)),
                         time_scale=ts,
                         max_seconds=int(req.get("maxSeconds", 180)),
+                        event_choices=req.get("eventChoices") or None,
                         on_queue_tick=lambda: _emit_run({"event": "queued"}),
                         on_heartbeat=lambda m: _emit_run({"event": "running", "stage": m.get("stage", ""), "turn": m.get("turn", 0)}),
                     )

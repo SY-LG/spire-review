@@ -380,6 +380,7 @@ internal sealed class HistoryReader(Node screen, NButton button, string journal,
         int macroCompared = macroAgrees + macroDiffs;
         string modelFile = Get(report, "model", "file").ToString();
         ShopReviewView.EnsureBackgroundShopReplays(journal, id, character, rawSteps);
+        RestReviewHelper.EnsureBackgroundRestReplays(journal, id, character, rawSteps);
 
         var summaryRow = new HBoxContainer();
         summaryRow.AddThemeConstantOverride("separation", 8);
@@ -399,16 +400,15 @@ internal sealed class HistoryReader(Node screen, NButton button, string journal,
         turnDiffBadgeHost.AddThemeConstantOverride("separation", 6);
         summaryRow.AddChild(turnDiffBadgeHost);
 
-        int reloadsCount = Get(report, "reloads").ValueKind == JsonValueKind.Number && Get(report, "reloads").TryGetInt32(out int rc) ? rc : 0;
         int gapsCount = steps.Count(s => Get(s, "kind").ToString() == "gap");
-        if (reloadsCount > 0 || gapsCount > 0)
+        if (gapsCount > 0)
         {
-            string warnText = reloadsCount > 0 && gapsCount > 0
-                ? ReviewI18n.T($"含 SL/重载 {reloadsCount} 次 · 缺口 {gapsCount}", $"Reloads {reloadsCount} · Gaps {gapsCount}")
-                : gapsCount > 0
-                    ? ReviewI18n.T($"含记录缺口/倒带（{gapsCount} 处）", $"Gaps/Rewind ({gapsCount})")
-                    : ReviewI18n.T($"含 SL/重载（{reloadsCount} 次）", $"Reloads/SL ({reloadsCount})");
-            summaryRow.AddChild(ReviewTheme.MakePill(warnText, ReviewTheme.EnergyOrange, 12));
+            string warnText = ReviewI18n.T($"含记录缺口/倒带（{gapsCount} 处）", $"Gaps/Rewind ({gapsCount})");
+            var warnPill = ReviewTheme.MakePill(warnText, ReviewTheme.EnergyOrange, 12);
+            warnPill.TooltipText = ReviewI18n.T(
+                "检测到时间线缺口或 Mod 倒带/重载，对应节点的记录或复盘结果可能不准确（正常从主菜单退出重进不会触发此警告）。",
+                "Timeline gap or mod-based rewind/reload detected; records or review results at affected nodes may be inaccurate.");
+            summaryRow.AddChild(warnPill);
         }
 
         if (hiddenTrivial > 0 || showTrivialSteps)
@@ -1045,6 +1045,8 @@ internal sealed class HistoryReader(Node screen, NButton button, string journal,
                     var sk = rawSteps[k];
                     if (Get(sk, "floor").ToString() != floorStr || Get(sk, "combat").ToString() != cb.ToString() || Get(sk, "turn").ToString() != tn.ToString())
                         break;
+                    if (Get(sk, "kind").ToString() is not ("Combat" or "CardSelect"))
+                        continue;
                     if (IsDisagreement(rawSteps, k)) { hasDiff = true; break; }
                 }
                 currentFloorTurns.Add((fl, cb, tn, r, hasDiff));
@@ -1857,6 +1859,9 @@ internal sealed class HistoryReader(Node screen, NButton button, string journal,
         recRow.AddChild(ReviewTheme.MakePill("模型首选", ReviewTheme.ModelPurple, 12));
         recRow.AddChild(ReviewTheme.MakeLabel(recText, 15, ReviewTheme.Cream, wrap: true));
         compareBox.AddChild(recRow);
+
+        if (Get(s, "kind").ToString() == "Rest" && Get(s, "floor").TryGetInt32(out int restFl))
+            RestReviewHelper.AppendRestSimulationCard(rightCol, journal, id, character, restFl);
 
         if (Get(s, "guardEvent") is { ValueKind: JsonValueKind.String } ge && ge.GetString() is { Length: > 0 } guardName)
         {

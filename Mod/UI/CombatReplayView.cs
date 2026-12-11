@@ -140,6 +140,52 @@ internal static class CombatReplayView
         return doc.RootElement.Clone();
     }
 
+    internal static JsonElement ExecuteRestReplay(string savePath, string character, string cachePath)
+    {
+        var env = EnvironmentResolver.Resolve();
+        if (string.IsNullOrEmpty(env.PythonPath) || string.IsNullOrEmpty(env.ModelsDir))
+            throw new InvalidDataException(T("未找到推理环境或模型权重，请在 Mod 设置中检查。", "Inference environment or models not found."));
+        string? modelFile = Directory.EnumerateFiles(env.ModelsDir, $"{character}-*.pt").FirstOrDefault();
+        if (modelFile == null)
+            throw new FileNotFoundException(T($"未找到 {character} 的默认权重", $"Missing checkpoint for {character}"));
+
+        var info = new ProcessStartInfo(env.PythonPath)
+        {
+            UseShellExecute = false,
+            CreateNoWindow = true,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            StandardOutputEncoding = Encoding.UTF8,
+            StandardErrorEncoding = Encoding.UTF8
+        };
+        info.Environment["PYTHONUTF8"] = "1";
+        info.Environment["SPIRE_REVIEW_TIME_SCALE"] = Math.Clamp(ReviewConfig.Current.WorkerTimeScale, 4, 64).ToString();
+        info.ArgumentList.Add(env.CombatReplayScript);
+        info.ArgumentList.Add("--rest-save");
+        info.ArgumentList.Add(savePath);
+        info.ArgumentList.Add("--model");
+        info.ArgumentList.Add(modelFile);
+        info.ArgumentList.Add("--game");
+        info.ArgumentList.Add(env.GameDir);
+        info.ArgumentList.Add("--output");
+        info.ArgumentList.Add(cachePath);
+        info.ArgumentList.Add("--parent-pid");
+        info.ArgumentList.Add(System.Environment.ProcessId.ToString());
+        info.ArgumentList.Add("--idle-timeout");
+        info.ArgumentList.Add(IdleTimeoutSeconds());
+
+        using var proc = Process.Start(info) ?? throw new IOException("Failed to launch combat_replay.py --rest-save");
+        var stdoutTask = proc.StandardOutput.ReadToEndAsync();
+        string err = proc.StandardError.ReadToEnd();
+        proc.WaitForExit();
+        stdoutTask.Wait();
+        if (proc.ExitCode != 0 || !File.Exists(cachePath))
+            throw new InvalidOperationException(err.Trim().Split('\n').TakeLast(4).Aggregate("", (s, l) => s + l + " "));
+
+        using var doc = JsonDocument.Parse(File.ReadAllBytes(cachePath));
+        return doc.RootElement.Clone();
+    }
+
     internal static void Open(Node host, Theme theme, string journalPath, string runId, string character,
         int floor, int combatIndex, string mcrPath, JsonElement[] playerCombatSteps, int focusTurn = 1, int initialFromTurn = 1,
         (string[] Added, string[] Removed)? playerDeckDiff = null, int? playerPostCombatHp = null)
