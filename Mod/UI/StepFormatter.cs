@@ -133,7 +133,11 @@ internal static class StepFormatter
             }
         }
         catch { }
-        return Loc("monsters", modelId + ".name", modelId);
+        string locMonster = Loc("monsters", modelId + ".name", "");
+        if (locMonster.Length > 0) return locMonster;
+        string locChar = CharacterName(modelId);
+        if (locChar.Length > 0 && !locChar.Equals(modelId, StringComparison.Ordinal)) return locChar;
+        return modelId;
     }
 
     internal static string CharacterName(string id) =>

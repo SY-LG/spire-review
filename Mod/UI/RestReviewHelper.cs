@@ -36,7 +36,18 @@ internal static class RestReviewHelper
     internal static bool IsRunning(string journalPath, string runId, int floor) =>
         activeRestRuns.TryGetValue(CachePath(journalPath, runId, floor), out var t) && !t.IsCompleted;
 
-    internal static void EnsureBackgroundRestReplays(string journalPath, string runId, string character, JsonElement[] rawSteps)
+    private static bool IsProceedOnlyRestStep(JsonElement s)
+    {
+        var rows = Items(Get(s, "rows"));
+        if (rows.Length == 0) return true;
+        var actRows = Items(Get(s, "actual", "rows"));
+        if (actRows.Length == 1 && actRows[0].TryGetInt32(out int ai) && (uint)ai < rows.Length &&
+            Get(rows[ai], "verb").ToString() == "13")
+            return true;
+        return rows.All(r => Get(r, "verb").ToString() == "13");
+    }
+
+    internal static void EnsureBackgroundRestReplays(string journalPath, string runId, string character, JsonElement[] rawSteps, Action? onAnyCompleted = null)
     {
         string? reviewDir = Path.GetDirectoryName(journalPath);
         if (string.IsNullOrEmpty(reviewDir) || string.IsNullOrEmpty(runId)) return;
@@ -55,7 +66,7 @@ internal static class RestReviewHelper
 
         foreach (var (fl, idxs) in byFloor)
         {
-            var restIdxs = idxs.Where(i => Get(rawSteps[i], "kind").ToString() == "Rest").ToList();
+            var restIdxs = idxs.Where(i => Get(rawSteps[i], "kind").ToString() == "Rest" && !IsProceedOnlyRestStep(rawSteps[i])).ToList();
             if (restIdxs.Count == 0) continue;
             bool hasAnyDiff = idxs.Any(i => IsDisagreement(rawSteps, i));
             if (!hasAnyDiff) continue;
@@ -104,6 +115,8 @@ internal static class RestReviewHelper
             {
                 if (t.IsFaulted && t.Exception != null)
                     Log.Warn($"SpireReview auto rest replay f{fl} skipped: {t.Exception.GetBaseException().Message}");
+                else if (t.IsCompletedSuccessfully)
+                    onAnyCompleted?.Invoke();
             }, TaskScheduler.Default);
         }
     }

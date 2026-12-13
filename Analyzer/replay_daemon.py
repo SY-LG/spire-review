@@ -742,6 +742,8 @@ class BatchTurnJob:
 
             def subworker(wid: int):
                 while True:
+                    if getattr(self.daemon, "shutting_down", False):
+                        return
                     with self.cv:
                         task = self._next_task()
                         if task is None:
@@ -773,6 +775,8 @@ class BatchTurnJob:
                         if kind == "baseline":
                             ok = False
                             for _ in range(2):
+                                if getattr(self.daemon, "shutting_down", False):
+                                    return
                                 try:
                                     req_payload = {"type": "run", "mcr": mcr.resolve().as_posix(), "fromTurn": 0, "maxTurns": 0}
                                     if ev_choices:
@@ -815,6 +819,8 @@ class BatchTurnJob:
                             last_exc = None
                             res = None
                             for _attempt in range(2):
+                                if getattr(self.daemon, "shutting_down", False):
+                                    return
                                 try:
                                     req_payload = {"type": "run", "mcr": mcr.resolve().as_posix(), "fromTurn": tn, "maxTurns": 1}
                                     if ev_choices:
@@ -903,7 +909,8 @@ class BatchTurnJob:
                 self.stage = "error"
         finally:
             # Scale pool back down to 1 warm worker once batch finishes
-            self.daemon.shrink_pool_to(1)
+            if not getattr(self.daemon, "shutting_down", False):
+                self.daemon.shrink_pool_to(1)
 
 
 class WarmReplayDaemon:
@@ -932,6 +939,7 @@ class WarmReplayDaemon:
 
         self.batch_lock = threading.Lock()
         self.batch_jobs: dict[str, BatchTurnJob] = {}
+        self.shutting_down = False
 
     def _ensure_game_copy(self) -> Path:
         with self.sandbox_lock:
@@ -954,13 +962,19 @@ class WarmReplayDaemon:
             return self.models[key]
 
     def _spawn_slot(self, time_scale: float) -> WorkerSlot:
+        if self.shutting_down:
+            raise RuntimeError("Replay daemon is shutting down")
         gc = self._ensure_game_copy()
+        if self.shutting_down:
+            raise RuntimeError("Replay daemon is shutting down")
         with self.pool_lock:
             sid = self.next_slot_id
             self.next_slot_id += 1
         return WorkerSlot(sid, gc, time_scale)
 
     def scale_pool(self, target_count: int, time_scale: float | None = None):
+        if self.shutting_down:
+            return
         ts = float(time_scale) if time_scale and time_scale > 0 else self.default_time_scale
         with self.pool_lock:
             current = len(self.all_slots)
@@ -972,7 +986,13 @@ class WarmReplayDaemon:
             for f in futs:
                 try:
                     sl = f.result()
+                    if self.shutting_down:
+                        sl.close()
+                        continue
                     with self.pool_cv:
+                        if self.shutting_down:
+                            sl.close()
+                            continue
                         self.all_slots.append(sl)
                         self.free_slots.append(sl)
                         self.last_spawn_error = None
@@ -998,6 +1018,8 @@ class WarmReplayDaemon:
             sl.close()
 
     def _acquire_slot(self, high_priority: bool, time_scale: float, on_queue_tick=None) -> WorkerSlot:
+        if self.shutting_down:
+            raise RuntimeError("Replay daemon is shutting down")
         # Ensure at least 1 slot exists
         with self.pool_lock:
             empty = len(self.all_slots) == 0
@@ -1008,6 +1030,8 @@ class WarmReplayDaemon:
 
         last_tick = 0.0
         with self.pool_cv:
+            if self.shutting_down:
+                raise RuntimeError("Replay daemon is shutting down")
             if len(self.all_slots) == 0:
                 err = getattr(self, "last_spawn_error", None) or "no workers could be started"
                 raise RuntimeError(f"Replay worker pool unavailable: {err}")
@@ -1015,6 +1039,8 @@ class WarmReplayDaemon:
                 self.high_priority_waiters += 1
             try:
                 while True:
+                    if self.shutting_down:
+                        raise RuntimeError("Replay daemon is shutting down")
                     if self.free_slots and (high_priority or self.high_priority_waiters == 0):
                         sl = self.free_slots.pop(0)
                         break
@@ -1036,20 +1062,37 @@ class WarmReplayDaemon:
             with self.pool_lock:
                 if sl in self.all_slots:
                     self.all_slots.remove(sl)
+            if self.shutting_down:
+                raise RuntimeError("Replay daemon is shutting down")
             sl = self._spawn_slot(time_scale)
             with self.pool_lock:
+                if self.shutting_down:
+                    sl.close()
+                    raise RuntimeError("Replay daemon is shutting down")
                 self.all_slots.append(sl)
         return sl
 
     def _release_slot(self, sl: WorkerSlot, time_scale: float):
+        if self.shutting_down:
+            sl.close()
+            with self.pool_cv:
+                if sl in self.all_slots:
+                    self.all_slots.remove(sl)
+                self.pool_cv.notify_all()
+            return
         if not sl.is_healthy():
             sl.close()
             with self.pool_lock:
                 if sl in self.all_slots:
                     self.all_slots.remove(sl)
+            if self.shutting_down:
+                return
             try:
                 sl = self._spawn_slot(time_scale)
                 with self.pool_cv:
+                    if self.shutting_down:
+                        sl.close()
+                        return
                     self.all_slots.append(sl)
                     self.free_slots.append(sl)
                     self.pool_cv.notify_all()
@@ -1057,6 +1100,9 @@ class WarmReplayDaemon:
                 pass
             return
         with self.pool_cv:
+            if self.shutting_down:
+                sl.close()
+                return
             self.free_slots.append(sl)
             self.pool_cv.notify_all()
 
@@ -1173,9 +1219,11 @@ class WarmReplayDaemon:
 
     def shutdown(self):
         with self.pool_cv:
+            self.shutting_down = True
             slots_copy = list(self.all_slots)
             self.all_slots.clear()
             self.free_slots.clear()
+            self.pool_cv.notify_all()
         for sl in slots_copy:
             sl.close()
 
@@ -1306,6 +1354,13 @@ def serve(args):
         "gameDir": str(args.game.resolve()),
     }), encoding="utf-8")
 
+    def _cleanup_info():
+        try:
+            if info_path.is_file() and json.loads(info_path.read_text(encoding="utf-8")).get("pid") == os.getpid():
+                info_path.unlink(missing_ok=True)
+        except Exception:
+            pass
+
     def watchdog():
         parent_handle = None
         if os.name == "nt" and args.parent_pid > 0:
@@ -1317,14 +1372,14 @@ def serve(args):
                     res = ctypes.windll.kernel32.WaitForSingleObject(parent_handle, 500)
                     if res != 0x00000102:
                         daemon.shutdown()
-                        server.shutdown()
-                        return
+                        _cleanup_info()
+                        os._exit(0)
                 else:
                     time.sleep(0.5)
                     if args.parent_pid > 0 and not pid_alive(args.parent_pid):
                         daemon.shutdown()
-                        server.shutdown()
-                        return
+                        _cleanup_info()
+                        os._exit(0)
                 with daemon.batch_lock:
                     batch_busy = any(j.running for j in daemon.batch_jobs.values())
                 if not batch_busy and time.monotonic() - daemon.last_activity > args.idle_timeout:
@@ -1340,11 +1395,7 @@ def serve(args):
         server.serve_forever()
     finally:
         daemon.shutdown()
-        try:
-            if info_path.is_file() and json.loads(info_path.read_text(encoding="utf-8")).get("pid") == os.getpid():
-                info_path.unlink(missing_ok=True)
-        except Exception:
-            pass
+        _cleanup_info()
 
 
 if __name__ == "__main__":

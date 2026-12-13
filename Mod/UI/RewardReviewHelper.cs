@@ -44,7 +44,7 @@ internal static class RewardReviewHelper
     internal static bool IsRunning(string journalPath, string runId, int floor) =>
         activeRewardRuns.TryGetValue(CachePath(journalPath, runId, floor), out var t) && !t.IsCompleted;
 
-    internal static void EnsureBackgroundRewardReplays(string journalPath, string runId, string character, JsonElement[] rawSteps)
+    internal static void EnsureBackgroundRewardReplays(string journalPath, string runId, string character, JsonElement[] rawSteps, Action? onAnyCompleted = null)
     {
         string? reviewDir = Path.GetDirectoryName(journalPath);
         if (string.IsNullOrEmpty(reviewDir) || string.IsNullOrEmpty(runId)) return;
@@ -85,6 +85,8 @@ internal static class RewardReviewHelper
             {
                 if (t.IsFaulted && t.Exception != null)
                     Log.Warn($"SpireReview auto reward replay f{fl} skipped: {t.Exception.GetBaseException().Message}");
+                else if (t.IsCompletedSuccessfully)
+                    onAnyCompleted?.Invoke();
             }, TaskScheduler.Default);
         }
     }

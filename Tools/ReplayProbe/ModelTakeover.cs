@@ -1033,7 +1033,7 @@ internal static class ModelTakeover
                         continue;
                     }
                     if (!sentReady &&
-                        run.ActionQueueSynchronizer.CombatState == ActionSynchronizerCombatState.EndTurnPhaseOne &&
+                        run.ActionQueueSynchronizer.CombatState is ActionSynchronizerCombatState.EndTurnPhaseOne or ActionSynchronizerCombatState.EndTurnPhaseOneFlush &&
                         run.ActionExecutor.CurrentlyRunningAction == null &&
                         run.ActionQueueSet.IsEmpty)
                     {
@@ -1184,6 +1184,7 @@ internal static class ModelTakeover
         var run = RunManager.Instance;
         var runState = RunState.FromSerializable(save);
         await run.SetUpSavedSingleplayer(runState, save);
+        await run.GenerateMap();
         var player = runState.Players.Single();
 
         var source = GetFrameSource(resetFlags);
@@ -1416,6 +1417,7 @@ internal static class ModelTakeover
         var run = RunManager.Instance;
         var runState = RunState.FromSerializable(save);
         await run.SetUpSavedSingleplayer(runState, save);
+        await run.GenerateMap();
         var player = runState.Players.Single();
 
         var source = GetFrameSource(resetFlags);
@@ -1453,13 +1455,18 @@ internal static class ModelTakeover
         using var selectorScope = run.CardSelectorStack.PushSelector(player, restSelector);
         try
         {
+            runState.AppendToMapPointHistory(MegaCrit.Sts2.Core.Map.MapPointType.RestSite, RoomType.RestSite, null);
+            var restRoom = new RestSiteRoom();
+            runState.PushRoom(restRoom);
             run.RestSiteSynchronizer.BeginRestSite();
+            await Hook.AfterRoomEntered(runState, restRoom);
             for (int iter = 0; iter < 8; iter++)
             {
                 var restCtx = new RestContext();
                 var decision = new Decision();
                 if (!RoomDecisions.Rest(runState, player, restCtx, decision))
                     break;
+                RoomDecisions.ExtendPotions(runState, player, decision);
                 decision.Episode = scanner.EnsureRunContext() ?? throw new InvalidDataException("missing_run_context");
                 decision.Seal(allowAbandon: false);
                 if (decision.Actions.Count == 0) break;
@@ -1477,6 +1484,13 @@ internal static class ModelTakeover
                 {
                     actions.Add(new { option = "PROCEED" });
                     break;
+                }
+                if (act.Verb == Verb.DiscardPotion && act.Source.Kind == RefKind.PotionSlot &&
+                    player.GetPotionAtSlotIndex(act.Source.Index) is { } discPot)
+                {
+                    await PotionCmd.Discard(discPot);
+                    actions.Add(new { option = "DISCARD_POTION", item = discPot.Id.Entry });
+                    continue;
                 }
                 if (act.Verb == Verb.ChooseOption && act.Source.RestOption is { } restOpt)
                 {
@@ -1542,6 +1556,7 @@ internal static class ModelTakeover
         var run = RunManager.Instance;
         var runState = RunState.FromSerializable(save);
         await run.SetUpSavedSingleplayer(runState, save);
+        await run.GenerateMap();
         var player = runState.Players.Single();
         var inventory = MerchantInventory.CreateForNormalMerchant(player);
 
@@ -1987,14 +2002,15 @@ internal static class ModelTakeover
             }
             else
             {
+                bool isSmith = string.Equals(_getSourceItem(), "SMITH", StringComparison.OrdinalIgnoreCase);
                 prompt = new SelectionPrompt
                 {
-                    Entry = CardSelectEntry.DeckGeneric,
-                    InnerEntry = CardSelectEntry.DeckGeneric,
-                    Kind = CardSelectKind.DeckGeneric,
+                    Entry = isSmith ? CardSelectEntry.DeckForUpgrade : CardSelectEntry.DeckGeneric,
+                    InnerEntry = isSmith ? CardSelectEntry.DeckForUpgrade : CardSelectEntry.DeckGeneric,
+                    Kind = isSmith ? CardSelectKind.DeckUpgrade : CardSelectKind.DeckGeneric,
                     Player = _player,
                     HasPrefs = true,
-                    Prefs = new CardSelectorPrefs(CardSelectorPrefs.RemoveSelectionPrompt, minSelect, maxSelect) { Cancelable = minSelect == 0 },
+                    Prefs = new CardSelectorPrefs(isSmith ? CardSelectorPrefs.UpgradeSelectionPrompt : CardSelectorPrefs.RemoveSelectionPrompt, minSelect, maxSelect) { Cancelable = minSelect == 0 },
                     CanSkip = minSelect == 0,
                     Pile = PileType.Deck.GetPile(_player),
                     PileType = PileType.Deck,

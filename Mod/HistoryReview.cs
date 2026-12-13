@@ -95,6 +95,8 @@ internal sealed class HistoryReader(Node screen, NButton button, string journal,
     private bool loading;
     private bool showTrivialSteps;
     private int diffScope; // 0 = all, 1 = combat, 2 = macro
+    private int activeRawIndex = -1;
+    private int bgRefreshQueued;
 
     private sealed class ActiveLoadJob
     {
@@ -314,7 +316,7 @@ internal sealed class HistoryReader(Node screen, NButton button, string journal,
         }
     }
 
-    private void RenderReport(JsonElement report)
+    private void RenderReport(JsonElement report, int restoreRawIndex = -1)
     {
         if (body == null) return;
         ClearChildren(body);
@@ -381,9 +383,19 @@ internal sealed class HistoryReader(Node screen, NButton button, string journal,
         int combatCompared = combatAgrees + combatDiffs;
         int macroCompared = macroAgrees + macroDiffs;
         string modelFile = Get(report, "model", "file").ToString();
-        ShopReviewView.EnsureBackgroundShopReplays(journal, id, character, rawSteps);
-        RestReviewHelper.EnsureBackgroundRestReplays(journal, id, character, rawSteps);
-        RewardReviewHelper.EnsureBackgroundRewardReplays(journal, id, character, rawSteps);
+        void OnBackgroundSimCompleted()
+        {
+            if (System.Threading.Interlocked.Exchange(ref bgRefreshQueued, 1) != 0) return;
+            Callable.From(() =>
+            {
+                System.Threading.Interlocked.Exchange(ref bgRefreshQueued, 0);
+                if (body == null || !GodotObject.IsInstanceValid(body)) return;
+                RenderReport(report, activeRawIndex);
+            }).CallDeferred();
+        }
+        ShopReviewView.EnsureBackgroundShopReplays(journal, id, character, rawSteps, OnBackgroundSimCompleted);
+        RestReviewHelper.EnsureBackgroundRestReplays(journal, id, character, rawSteps, OnBackgroundSimCompleted);
+        RewardReviewHelper.EnsureBackgroundRewardReplays(journal, id, character, rawSteps, OnBackgroundSimCompleted);
 
         var summaryRow = new HBoxContainer();
         summaryRow.AddThemeConstantOverride("separation", 8);
@@ -1181,6 +1193,7 @@ internal sealed class HistoryReader(Node screen, NButton button, string journal,
             }
 
             current = i;
+            activeRawIndex = rawIdxOf[i];
             focusFloor?.Invoke(int.TryParse(floor, out int n) ? n : -1);
             picker.Select(picker.GetItemIndex(i));
             previous.Disabled = i == 0;
@@ -1436,7 +1449,8 @@ internal sealed class HistoryReader(Node screen, NButton button, string journal,
         };
 
         RefreshTurnDiffBadgeAndFilter();
-        Select(0);
+        int initIdx = restoreRawIndex >= 0 ? Array.IndexOf(rawIdxOf, restoreRawIndex) : 0;
+        Select(initIdx >= 0 ? initIdx : 0, allowShopOverview: restoreRawIndex < 0);
     }
 
     private void RenderStepDetail(JsonElement[] allSteps, int stepIndex, VBoxContainer leftCol, VBoxContainer rightCol, bool highlightHandChoices = true)

@@ -140,7 +140,7 @@ internal static class ShopReviewView
         }));
     }
 
-    internal static void EnsureBackgroundShopReplays(string journalPath, string runId, string character, JsonElement[] rawSteps)
+    internal static void EnsureBackgroundShopReplays(string journalPath, string runId, string character, JsonElement[] rawSteps, Action? onAnyCompleted = null)
     {
         string? reviewDir = Path.GetDirectoryName(journalPath);
         if (string.IsNullOrEmpty(reviewDir) || string.IsNullOrEmpty(runId)) return;
@@ -166,6 +166,8 @@ internal static class ShopReviewView
             {
                 if (t.IsFaulted && t.Exception != null)
                     Log.Warn($"SpireReview auto shop replay f{floorNum} skipped: {t.Exception.GetBaseException().Message}");
+                else if (t.IsCompletedSuccessfully)
+                    onAnyCompleted?.Invoke();
             }, TaskScheduler.Default);
         }
     }
