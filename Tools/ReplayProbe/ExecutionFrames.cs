@@ -37,7 +37,7 @@ internal static class ExecutionFrames
         static void Postfix()
         {
             var vocab = Path.Combine(Path.GetDirectoryName(typeof(ReplayDriver).Assembly.Location)!, "vocab");
-            source = new FrameSource(vocab, "v0.114.0");
+            source = new FrameSource(vocab, "v0.115.0");
             source.SetResetFlags(ResetFlags);
             SpireAdvisor.Entry.Loop = new Scanner(source);
             SpireAdvisor.Entry.Loop.EnsureRunContext();

@@ -105,7 +105,7 @@ def ensure_probe_built(game_dir: Path, dotnet: str):
     dotnet_home = WORKSPACE / "tools" / "dotnet-home"
     if dotnet_home.is_dir():
         env["DOTNET_CLI_HOME"] = str(dotnet_home)
-    ref_dll = PROBE_DIR / "obj" / "ref-game" / "sts2.dll"
+    ref_dll = REPO / "Mod" / "obj" / "ref-game" / "sts2.dll"
     if not ref_dll.is_file():
         subprocess.run(
             [dotnet, "run", "--disable-build-servers", "-p:UseSharedCompilation=false",

@@ -12,7 +12,7 @@
     <Compile Include="../../Mod/EncoderBridge.cs" />
     <Compile Include="../../Mod/ExecutionDecision.cs" />
     <Compile Include="../../vendor/spire-advisor/mod/**/*.cs" />
-    <Reference Include="sts2"><HintPath>$(MSBuildProjectDirectory)/obj/ref-game/sts2.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="sts2"><HintPath>$(MSBuildProjectDirectory)/../../Mod/obj/ref-game/sts2.dll</HintPath><Private>false</Private></Reference>
     <Reference Include="0Harmony"><HintPath>$(GameData)\0Harmony.dll</HintPath><Private>false</Private></Reference>
     <Reference Include="GodotSharp"><HintPath>$(GameData)\GodotSharp.dll</HintPath><Private>false</Private></Reference>
   </ItemGroup>

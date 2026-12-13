@@ -287,7 +287,7 @@ internal static class ModelTakeover
         if (cachedSource == null || cachedResetFlags != resetFlags)
         {
             var vocab = Path.Combine(Path.GetDirectoryName(typeof(ReplayDriver).Assembly.Location)!, "vocab");
-            cachedSource = new FrameSource(vocab, "v0.114.0");
+            cachedSource = new FrameSource(vocab, "v0.115.0");
             cachedSource.SetResetFlags(resetFlags);
             cachedResetFlags = resetFlags;
         }
