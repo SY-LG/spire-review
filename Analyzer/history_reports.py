@@ -39,6 +39,14 @@ def resolve_report(journal, models):
     with journal.open("rb") as stream:
         header = json.loads(stream.readline())
     run_id, character = header["runId"], header["character"]
+    mode = header.get("mode")
+    if mode and mode != "Standard":
+        mode_zh = {"Blitz": "极速模式", "Daily": "每日挑战", "Dread": "恐惧模式", "Custom": "自定义模式"}.get(mode, mode)
+        raise ValueError(f"暂不支持「{mode_zh}」对局的模型复盘（当前仅支持单人标准模式）")
+    if header.get("modifiers"):
+        raise ValueError("暂不支持包含自定义词条的对局复盘（当前仅支持无词条的单人标准模式）")
+    if header.get("custom") and header.get("ascension") != 10:
+        raise ValueError("暂不支持该自定义种子对局的模型复盘（仅支持常规标准模式或进阶 10 自定义种子）")
     if character not in {"IRONCLAD","SILENT","DEFECT","REGENT","NECROBINDER","FOOL"}:
         raise ValueError("当前角色没有默认权重")
     # The selected local release contains exactly one pinned checkpoint per character.
@@ -89,5 +97,7 @@ if __name__ == "__main__":
     args = parser.parse_args()
     try:
         print(resolve_report(args.journal, args.models))
-    except (OSError, ValueError, subprocess.CalledProcessError) as exc:
+    except subprocess.CalledProcessError as exc:
+        sys.exit(f"离线分析进程异常退出（退出码 {exc.returncode}）")
+    except (OSError, ValueError) as exc:
         sys.exit(str(exc))

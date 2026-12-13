@@ -77,13 +77,13 @@ public static partial class Recorder
             var reader = new HistoryReader(__instance, button, Path.Combine(folder, $"{history.StartTime}-{id}.review.jsonl"), id, character,
                 history.MapPointHistory.Sum(act => act.Count),
                 history.WasAbandoned ? ReviewI18n.T("放弃", "Abandoned") : history.Win ? ReviewI18n.T("胜利", "Victory") : ReviewI18n.T("落败", "Defeat"),
-                history.Acts.ToArray(), actAncients, actBosses);
+                history.Acts.ToArray(), actAncients, actBosses, history.GameMode.ToString(), history.Modifiers.Count > 0);
             button.Connect(NClickableControl.SignalName.Released, Callable.From<NButton>(_ => reader.Open()));
         }
     }
 }
 
-internal sealed class HistoryReader(Node screen, NButton button, string journal, string id, string character, int finalFloor, string outcome, MegaCrit.Sts2.Core.Models.ModelId[] acts, string?[] actAncients, string?[] actBosses)
+internal sealed class HistoryReader(Node screen, NButton button, string journal, string id, string character, int finalFloor, string outcome, MegaCrit.Sts2.Core.Models.ModelId[] acts, string?[] actAncients, string?[] actBosses, string gameMode = "Standard", bool hasModifiers = false)
 {
     private CanvasLayer? overlay;
     private VBoxContainer? body;
@@ -109,13 +109,64 @@ internal sealed class HistoryReader(Node screen, NButton button, string journal,
     // Accessed on the Godot main thread. Reopening the history screen reuses an active job AND its live progress.
     private static readonly Dictionary<string, ActiveLoadJob> active = new();
 
+    private static string GameModeLabel(string mode) => mode switch
+    {
+        "Blitz" => ReviewI18n.T("极速模式", "Blitz"),
+        "Daily" => ReviewI18n.T("每日挑战", "Daily"),
+        "Dread" => ReviewI18n.T("恐惧模式", "Dread"),
+        "Custom" => ReviewI18n.T("自定义模式", "Custom"),
+        _ => mode
+    };
+
+    private string? GetUnsupportedRunReason()
+    {
+        if (!string.IsNullOrEmpty(gameMode) && gameMode != "Standard")
+            return ReviewI18n.T(
+                $"暂不支持「{GameModeLabel(gameMode)}」对局的模型复盘（当前仅支持单人标准模式）。",
+                $"Model review is not supported for {GameModeLabel(gameMode)} runs (Standard single-player only).");
+        if (hasModifiers)
+            return ReviewI18n.T(
+                "暂不支持包含自定义词条的对局复盘（当前仅支持无词条的单人标准模式）。",
+                "Model review is not supported for runs with custom modifiers (unmodified Standard single-player only).");
+        if (File.Exists(journal))
+        {
+            try
+            {
+                using var sr = new StreamReader(journal);
+                string? firstLine = sr.ReadLine();
+                if (!string.IsNullOrWhiteSpace(firstLine))
+                {
+                    using var doc = JsonDocument.Parse(firstLine);
+                    var h = doc.RootElement;
+                    string mode = Get(h, "mode").ToString();
+                    if (!string.IsNullOrEmpty(mode) && mode != "Standard")
+                        return ReviewI18n.T(
+                            $"暂不支持「{GameModeLabel(mode)}」对局的模型复盘（当前仅支持单人标准模式）。",
+                            $"Model review is not supported for {GameModeLabel(mode)} runs (Standard single-player only).");
+                    if (Items(Get(h, "modifiers")).Length > 0)
+                        return ReviewI18n.T(
+                            "暂不支持包含自定义词条的对局复盘（当前仅支持无词条的单人标准模式）。",
+                            "Model review is not supported for runs with custom modifiers (unmodified Standard single-player only).");
+                    if (Get(h, "custom").ValueKind == JsonValueKind.True &&
+                        (!Get(h, "ascension").TryGetInt32(out int asc) || asc != 10))
+                        return ReviewI18n.T(
+                            "暂不支持该自定义种子对局的模型复盘（仅支持常规标准模式或进阶 10 自定义种子）。",
+                            "Model review is not supported for this custom-seed run (Standard or Ascension 10 custom seed only).");
+                }
+            }
+            catch { }
+        }
+        return null;
+    }
+
     internal async void Open()
     {
         if (overlay != null && GodotObject.IsInstanceValid(overlay))
             return;
 
         theme ??= ReviewTheme.Create(ReviewTheme.FindGameFont(screen));
-        if (ReviewConfig.Current.WarmupMode == WorkerWarmupMode.OnReviewOpen)
+        string? unsupportedReason = GetUnsupportedRunReason();
+        if (unsupportedReason == null && ReviewConfig.Current.WarmupMode == WorkerWarmupMode.OnReviewOpen)
             CombatReplayView.Warmup(character);
         var (layer, container, _) = ReviewTheme.CreateOverlay(
             screen,
@@ -127,6 +178,12 @@ internal sealed class HistoryReader(Node screen, NButton button, string journal,
             onClose: () => { overlay = null; body = null; statusLabel = null; statusBar = null; });
         overlay = layer;
         body = container;
+
+        if (unsupportedReason != null)
+        {
+            ShowStatus(unsupportedReason, ReviewTheme.EnergyOrange);
+            return;
+        }
 
         if (cachedReport is { } ready)
         {
