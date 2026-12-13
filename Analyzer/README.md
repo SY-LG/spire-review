@@ -22,4 +22,5 @@ python Analyzer/timeline.py "<对局>.review.jsonl"
 - `actual`：游戏确认的玩家操作；`recommendedRow`：UXGuard 修正后的模型首选（与 `actual.rows` 均为本步 `rows` 的零起始索引）。
 - `ranking[].probability`：当前局面下的动作偏好概率；`estimatedPwin`：模型对当前局面的胜率估计。
 - `shopBranch`：商店独立推演结果，`complete` 表示模型已离店，`partial` 保留已完成前缀与中止原因，`pending` 表示选中但当前模拟未结算的动作。
-- 双击 `Analyzer/viewer.html` 可在浏览器中打开一份或多份报告 JSON（同目录 `names-zh.js` 提供 v114 简体中文名称）。
+- 双击 `Analyzer/viewer.html` 可在浏览器中打开一份或多份报告 JSON（同目录 `names-zh.js` 提供简体中文名称）。
+- 战斗接管、商店/火堆/战后奖励推演与批量深度回合分析统一经由 `Analyzer/combat_replay.py` 与常驻后台守护进程 `Analyzer/replay_daemon.py` 调度执行。

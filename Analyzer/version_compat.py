@@ -17,7 +17,7 @@ def _load_mod_version() -> str:
                     return ver.strip()
             except Exception:
                 pass
-    return "0.21.0"
+    return "0.22.0"
 
 
 MOD_VERSION = _load_mod_version()

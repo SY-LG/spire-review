@@ -1,6 +1,6 @@
-# v114 单人战斗回放验证
+# v0.115.0 无头引擎回放与模型接管探针
 
-在 SpireReview 目录运行，Python 仅使用标准库。需要 v0.114.0（a7b9a9c0）的 Windows 游戏文件和 .NET 9 SDK。
+在 SpireReview 目录运行，Python 仅使用标准库。需要 v0.115.0 的 Windows 游戏文件和 .NET 9 SDK。该插件同时支撑 `Analyzer/replay_daemon.py` 的无头战斗模型接管、整局深度回合分歧分析，以及商店/火堆/战后奖励独立推演（详见 `ModelTakeover.cs`）。
 
 ```powershell
 $replays = "..\SpireReview-local-replays"

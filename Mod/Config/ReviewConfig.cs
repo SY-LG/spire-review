@@ -27,7 +27,7 @@ public sealed class ReviewPreferences
 
 internal static class ReviewConfig
 {
-    internal const string ModVersion = "0.21.0";
+    internal const string ModVersion = "0.22.0";
     internal const string MinTurnDiffVersion = "0.21.0";
     internal const string MinShopCacheVersion = "0.21.0";
 

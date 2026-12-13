@@ -12,7 +12,7 @@ if (!(Test-Path $dotnet)) { $dotnet = 'dotnet' }
 if ($LASTEXITCODE) { throw 'Build reference generation failed' }
 
 & $dotnet run --project "$PSScriptRoot/Tests/PatchTest.csproj" -c Release "-p:GameDir=$GameDir" -- "$GameDir/data_sts2_windows_x86_64"
-if ($LASTEXITCODE) { throw 'v114 hook validation failed' }
+if ($LASTEXITCODE) { throw 'v0.115.0 hook validation failed' }
 
 & python -m unittest discover -s "$PSScriptRoot/Tests" -p 'test_*.py'
 if ($LASTEXITCODE) { throw 'Python unit tests failed' }
