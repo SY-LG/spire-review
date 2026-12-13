@@ -329,7 +329,8 @@ internal sealed class HistoryReader(Node screen, NButton button, string journal,
 
         var rawPhases = Phases(rawSteps);
         StepFormatter.SetEquivalentShopFloors(ShopReviewView.ComputeEquivalentShopFloors(journal, id, character, rawSteps));
-        StepFormatter.SetEquivalentRewardFloors(RewardReviewHelper.ComputeEquivalentRewardFloors(journal, id, character, rawSteps));
+        var (eqRewFloors, diffRewFloors) = RewardReviewHelper.ComputeRewardOutcomes(journal, id, character, rawSteps);
+        StepFormatter.SetRewardOutcomeFloors(eqRewFloors, diffRewFloors);
         var keptIndices = new List<int>(rawSteps.Length);
         int hiddenTrivial = 0;
         for (int idx = 0; idx < rawSteps.Length; idx++)

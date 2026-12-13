@@ -582,15 +582,19 @@ internal static class StepFormatter
 
     private static HashSet<(string Segment, int Floor)> equivalentShopFloors = new();
     private static HashSet<(string Segment, int Floor)> equivalentRewardFloors = new();
+    private static HashSet<(string Segment, int Floor)> differentRewardFloors = new();
 
     internal static void SetEquivalentShopFloors(IEnumerable<(string Segment, int Floor)> floors)
     {
         equivalentShopFloors = new HashSet<(string, int)>(floors);
     }
 
-    internal static void SetEquivalentRewardFloors(IEnumerable<(string Segment, int Floor)> floors)
+    internal static void SetRewardOutcomeFloors(
+        IEnumerable<(string Segment, int Floor)> equivalentFloors,
+        IEnumerable<(string Segment, int Floor)> differentFloors)
     {
-        equivalentRewardFloors = new HashSet<(string, int)>(floors);
+        equivalentRewardFloors = new HashSet<(string, int)>(equivalentFloors);
+        differentRewardFloors = new HashSet<(string, int)>(differentFloors);
     }
 
     internal static bool IsShopOutcomeEquivalent(JsonElement s)
@@ -609,6 +613,31 @@ internal static class StepFormatter
         if (kind is not ("Reward" or "CardReward")) return false;
         if (!int.TryParse(Get(s, "floor").ToString(), out int fl)) return false;
         return equivalentRewardFloors.Contains((Get(s, "segment").ToString(), fl));
+    }
+
+    internal static bool IsRewardOutcomeDifferentFallback(JsonElement[] steps, int index)
+    {
+        if (differentRewardFloors.Count == 0) return false;
+        var s = steps[index];
+        if (Get(s, "kind").ToString() is not ("Reward" or "CardReward")) return false;
+        string seg = Get(s, "segment").ToString();
+        if (!int.TryParse(Get(s, "floor").ToString(), out int fl) || !differentRewardFloors.Contains((seg, fl)))
+            return false;
+        // Only flag the representative step (first CardReward, else last Reward on this floor) when no static disagreement exists
+        int repIdx = -1;
+        for (int i = 0; i < steps.Length; i++)
+        {
+            if (Get(steps[i], "segment").ToString() != seg) continue;
+            if (!int.TryParse(Get(steps[i], "floor").ToString(), out int f2) || f2 != fl) continue;
+            string k = Get(steps[i], "kind").ToString();
+            if (k is not ("Reward" or "CardReward")) continue;
+            if (IsDisagreement(steps[i]) && !IsRewardOrderEquivalent(steps, i) &&
+                !IsRedundantCardRewardPreview(steps, i) && !IsProceedAfterSkippedCardReward(steps, i))
+                return false;
+            if (k == "CardReward" && repIdx < 0) repIdx = i;
+            if (k == "Reward" && repIdx < 0) repIdx = i;
+        }
+        return index == repIdx;
     }
 
     private static bool? ResolveAgreesWithFirst(JsonElement s)
@@ -636,23 +665,25 @@ internal static class StepFormatter
         !IsIdenticalCardChoice(s);
 
     internal static bool IsDisagreement(JsonElement[] steps, int index) =>
-        IsDisagreement(steps[index]) &&
+        (IsDisagreement(steps[index]) &&
         !IsRewardOrderEquivalent(steps, index) &&
         !IsRedundantCardRewardPreview(steps, index) &&
         !IsProceedAfterSkippedCardReward(steps, index) &&
         !IsShopOutcomeEquivalent(steps[index]) &&
-        !IsRewardOutcomeEquivalent(steps[index]);
+        !IsRewardOutcomeEquivalent(steps[index])) ||
+        IsRewardOutcomeDifferentFallback(steps, index);
 
     internal static bool IsAgreement(JsonElement s) =>
         Get(s, "status").ToString() == "analyzed" &&
         (ResolveAgreesWithFirst(s) == true || IsIdenticalCardChoice(s));
 
     internal static bool IsAgreement(JsonElement[] steps, int index) =>
-        IsAgreement(steps[index]) ||
+        !IsRewardOutcomeDifferentFallback(steps, index) &&
+        (IsAgreement(steps[index]) ||
         IsRewardOrderEquivalent(steps, index) ||
         IsRedundantCardRewardPreview(steps, index) ||
         IsShopOutcomeEquivalent(steps[index]) ||
-        IsRewardOutcomeEquivalent(steps[index]);
+        IsRewardOutcomeEquivalent(steps[index]));
 
     internal static bool IsCombatStep(JsonElement s, string phase) =>
         Get(s, "kind").ToString() == "Combat" || phase == T("战斗过程", "Combat");

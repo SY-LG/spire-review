@@ -61,10 +61,10 @@ internal static class RewardReviewHelper
 
         foreach (var (fl, idxs) in byFloor)
         {
-            // Only simulate post-combat reward screens that have an archived .post.run.json and at least one disagreement
+            // Simulate whenever claim order can matter (2+ non-gold rewards after AutoGold, or gold + non-gold where gold wasn't claimed first)
             string? postSave = FindPostCombatSave(journalPath, runId, fl);
             if (postSave == null) continue;
-            if (!idxs.Any(i => IsDisagreement(rawSteps, i))) continue;
+            if (!NeedsOrderSimulation(rawSteps, idxs)) continue;
 
             string cachePath = CachePath(journalPath, runId, fl);
             if (TryLoadValidCache(cachePath, character, out _)) continue;
@@ -89,11 +89,37 @@ internal static class RewardReviewHelper
         }
     }
 
-    internal static List<(string Segment, int Floor)> ComputeEquivalentRewardFloors(
+    private static bool NeedsOrderSimulation(JsonElement[] rawSteps, List<int> idxs)
+    {
+        int firstRewIdx = idxs.FirstOrDefault(i => Get(rawSteps[i], "kind").ToString() == "Reward", -1);
+        if (firstRewIdx < 0) return false;
+        var rewards = Items(Get(rawSteps[firstRewIdx], "publicView", "rewards"));
+        int nonGold = 0, gold = 0;
+        foreach (var r in rewards)
+        {
+            if (Get(r, "type").ToString() == "Gold") gold++;
+            else nonGold++;
+        }
+        // Multiple non-gold rewards always have claim-order sensitivity (e.g. Relic/Potion/Card)
+        if (nonGold >= 2) return true;
+        // If Gold + 1 non-gold reward, order matters when the player did not claim Gold first
+        if (nonGold == 1 && gold >= 1)
+        {
+            var rows = Items(Get(rawSteps[firstRewIdx], "rows"));
+            var chosen = Items(Get(rawSteps[firstRewIdx], "actual", "rows"));
+            string firstChosen = chosen.Length == 1 && chosen[0].TryGetInt32(out int ci) && (uint)ci < rows.Length
+                ? Get(rows[ci], "label").ToString() : "";
+            if (firstChosen != "GoldReward") return true;
+        }
+        return false;
+    }
+
+    internal static (List<(string Segment, int Floor)> Equivalent, List<(string Segment, int Floor)> Different) ComputeRewardOutcomes(
         string journalPath, string runId, string character, JsonElement[] rawSteps)
     {
-        var result = new List<(string, int)>();
-        if (string.IsNullOrEmpty(runId)) return result;
+        var eq = new List<(string, int)>();
+        var diff = new List<(string, int)>();
+        if (string.IsNullOrEmpty(runId)) return (eq, diff);
 
         var seen = new HashSet<(string, int)>();
         for (int i = 0; i < rawSteps.Length; i++)
@@ -104,13 +130,15 @@ internal static class RewardReviewHelper
             if (!seen.Add((seg, fl))) continue;
 
             string cachePath = CachePath(journalPath, runId, fl);
-            if (TryLoadValidCache(cachePath, character, out var modelData) &&
-                IsFinalOutcomeEquivalent(rawSteps, seg, fl, modelData))
+            if (TryLoadValidCache(cachePath, character, out var modelData))
             {
-                result.Add((seg, fl));
+                if (IsFinalOutcomeEquivalent(rawSteps, seg, fl, modelData))
+                    eq.Add((seg, fl));
+                else
+                    diff.Add((seg, fl));
             }
         }
-        return result;
+        return (eq, diff);
     }
 
     internal static bool IsFinalOutcomeEquivalent(JsonElement[] rawSteps, string seg, int floor, JsonElement modelData)
@@ -228,7 +256,7 @@ internal static class RewardReviewHelper
 
         var head = new HBoxContainer();
         head.AddThemeConstantOverride("separation", 8);
-        head.AddChild(ReviewTheme.MakeLabel(T("模型战后奖励推演（含自动领金）", "Model Post-Combat Reward Simulation"), 14, ReviewTheme.ModelPurple));
+        head.AddChild(ReviewTheme.MakeLabel(T("模型战后奖励推演", "Model Post-Combat Reward Simulation"), 14, ReviewTheme.ModelPurple));
         if (hasCache)
         {
             bool eq = IsFinalOutcomeEquivalent(rawSteps, seg, floor, data);
