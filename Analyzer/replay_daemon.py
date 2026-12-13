@@ -1135,6 +1135,15 @@ class WarmReplayDaemon:
             on_queue_tick=on_queue_tick, on_heartbeat=on_heartbeat,
         )
 
+    def run_reward_job(self, save_path: Path, model_path: Path,
+                       output_path: Path | None = None, time_scale: float | None = None,
+                       on_queue_tick=None, on_heartbeat=None):
+        return self._run_interactive_job(
+            {"type": "run_reward", "save": str(save_path.resolve())},
+            model_path, output_path, time_scale=time_scale,
+            on_queue_tick=on_queue_tick, on_heartbeat=on_heartbeat,
+        )
+
     def start_batch(self, report_path: Path, model_path: Path, output_path: Path,
                     max_workers: int, time_scale: float) -> dict:
         self.last_activity = time.monotonic()
@@ -1218,6 +1227,14 @@ def serve(args):
                     resp = {"ok": True, "result": res}
                 elif cmd == "run_rest":
                     res = daemon.run_rest_job(
+                        Path(req["save"]),
+                        Path(req["model"]),
+                        Path(req["output"]) if req.get("output") else None,
+                        time_scale=ts,
+                    )
+                    resp = {"ok": True, "result": res}
+                elif cmd == "run_reward":
+                    res = daemon.run_reward_job(
                         Path(req["save"]),
                         Path(req["model"]),
                         Path(req["output"]) if req.get("output") else None,

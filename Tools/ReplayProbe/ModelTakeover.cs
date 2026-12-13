@@ -406,6 +406,37 @@ internal static class ModelTakeover
                     }
                     continue;
                 }
+                if (cmd == "run_reward")
+                {
+                    string savePath = root.GetProperty("save").GetString()!;
+                    string rewardOut = root.GetProperty("output").GetString()!;
+                    int rewardRf = root.TryGetProperty("resetFlags", out var rrf) && rrf.ValueKind == JsonValueKind.Number
+                        ? rrf.GetInt32() : 134216475;
+                    try
+                    {
+                        await RunRewardCore(savePath, tree, workerWriter, workerReader, rewardOut, rewardRf);
+                        try { RunManager.Instance.CleanUp(graceful: false); } catch { }
+                        SelectionCapture.Clear();
+                        pendingChoices.Clear();
+                        await tree.ToSignal(tree, SceneTree.SignalName.ProcessFrame);
+                        workerWriter.WriteLine(JsonSerializer.Serialize(new { type = "done", ok = true }));
+                    }
+                    catch (Exception ex)
+                    {
+                        Log.Error("ModelTakeover reward job error: " + ex);
+                        try { RunManager.Instance.CleanUp(graceful: false); } catch { }
+                        SelectionCapture.Clear();
+                        pendingChoices.Clear();
+                        string errDetail = ex.Message;
+                        if (ex.StackTrace is { } st)
+                        {
+                            var topFrames = string.Join(" <- ", st.Split('\n', StringSplitOptions.RemoveEmptyEntries).Take(3).Select(s => s.Trim()));
+                            if (topFrames.Length > 0) errDetail += " | " + topFrames;
+                        }
+                        workerWriter.WriteLine(JsonSerializer.Serialize(new { type = "done", ok = false, error = errDetail }));
+                    }
+                    continue;
+                }
                 if (cmd != "run") continue;
 
                 string mcr = root.GetProperty("mcr").GetString()!;
@@ -1121,6 +1152,259 @@ internal static class ModelTakeover
         Directory.CreateDirectory(Path.GetDirectoryName(outputPath)!);
         File.WriteAllText(outputPath, JsonSerializer.Serialize(result, new JsonSerializerOptions { WriteIndented = true }), new UTF8Encoding(false));
         Log.Info($"ModelTakeover completed victory={result.victory} hp={finalHp} turns={result.turnsCount} steps={step}");
+    }
+
+    private static bool ShouldDeferAutoGold(Player player, Decision d)
+    {
+        if (player.Relics.Any(r => string.Equals(r.Id.Entry, "ECTOPLASM", StringComparison.OrdinalIgnoreCase)))
+            return false;
+        foreach (var act in d.Actions)
+        {
+            if (act.Source.Kind == RefKind.Reward && act.Source.Reward is RelicReward rr && rr.Relic != null)
+            {
+                // Defer auto-gold when a gold-modifying relic (e.g., Golden Idol / Ceramic Fish / etc.) is on the same reward screen
+                var t = rr.Relic.GetType();
+                var m = t.GetMethod("ModifyGoldGained", System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.Instance);
+                if (m != null && m.DeclaringType != typeof(MegaCrit.Sts2.Core.Models.AbstractModel))
+                    return true;
+            }
+        }
+        return false;
+    }
+
+    private static async Task RunRewardCore(string savePath, SceneTree tree,
+        StreamWriter writer, StreamReader reader, string outputPath, int resetFlags)
+    {
+        var typeInfo = JsonSerializationUtility.GetTypeInfo<SerializableRun>();
+        var save = JsonSerializer.Deserialize(File.ReadAllBytes(savePath), typeInfo)
+            ?? throw new InvalidDataException("Invalid reward SerializableRun snapshot");
+        if (save.PreFinishedRoom == null)
+            throw new InvalidDataException("Reward snapshot missing PreFinishedRoom");
+
+        var run = RunManager.Instance;
+        var runState = RunState.FromSerializable(save);
+        await run.SetUpSavedSingleplayer(runState, save);
+        var player = runState.Players.Single();
+
+        var source = GetFrameSource(resetFlags);
+        var scanner = new Scanner(source);
+        SpireAdvisor.Entry.Loop = scanner;
+        scanner.EnsureRunContext();
+
+        int startHp = player.Creature.CurrentHp;
+        int startGold = player.Gold;
+        var startDeckCounts = CountDeckCards(PileType.Deck.GetPile(player).Cards);
+        var steps = new List<object>();
+        var actions = new List<object>();
+        int step = 0;
+        int? prevAction = null;
+        string currentItemLabel = "";
+
+        var rewardSelector = new ShopModelCardSelector(
+            player,
+            scanner,
+            source,
+            writer,
+            reader,
+            steps,
+            () => currentItemLabel,
+            () => ++step,
+            () => prevAction,
+            v => prevAction = v);
+
+        var skippedRewards = new HashSet<Reward>(ReferenceEqualityComparer.Instance);
+        ulong? savedLocalNetId = LocalContext.NetId;
+        LocalContext.NetId = player.NetId;
+        inShopTakeover = true;
+        activeShopRewardsStack.Clear();
+        activeShopCardReward = null;
+        using var selectorScope = run.CardSelectorStack.PushSelector(player, rewardSelector);
+        try
+        {
+            var preFinishedRoom = AbstractRoom.FromSerializable(save.PreFinishedRoom, runState)
+                ?? throw new InvalidDataException("Failed to deserialize PreFinishedRoom");
+            var offerTask = RewardsCmd.OfferForRoomEnd(player, preFinishedRoom);
+
+            ulong waitStart = Time.GetTicksMsec();
+            int iter = 0;
+            while ((!offerTask.IsCompleted || activeShopRewardsStack.Count > 0) &&
+                   iter < 40 &&
+                   Time.GetTicksMsec() - waitStart < 30000)
+            {
+                if (activeShopRewardsStack.Count > 0)
+                {
+                    var rSet = activeShopRewardsStack.Peek();
+                    if (run.RewardsSetSynchronizer.IsRewardsSetCompleted(rSet))
+                    {
+                        activeShopRewardsStack.Pop();
+                        waitStart = Time.GetTicksMsec();
+                        continue;
+                    }
+                    iter++;
+                    var rCtx = new RewardContext { Set = rSet, Terminal = true };
+                    var rDecision = new Decision();
+                    RoomDecisions.Reward(runState, rSet, rCtx, rDecision);
+                    RoomDecisions.ExtendPotions(runState, player, rDecision);
+                    rDecision.Actions.RemoveAll(a =>
+                        a.Verb == Verb.ChooseOption &&
+                        a.Source.Kind == RefKind.Reward &&
+                        a.Source.Reward != null &&
+                        skippedRewards.Contains(a.Source.Reward));
+                    rDecision.Episode = scanner.EnsureRunContext() ?? throw new InvalidDataException("missing_run_context");
+                    rDecision.Seal(allowAbandon: false);
+                    if (rDecision.Actions.Count == 0)
+                    {
+                        run.RewardsSetSynchronizer.SkipLocalRewardsSet();
+                        activeShopRewardsStack.Pop();
+                        waitStart = Time.GetTicksMsec();
+                        continue;
+                    }
+
+                    int rBestRow = -1;
+                    bool isAutoGold = false;
+                    if (!ShouldDeferAutoGold(player, rDecision))
+                    {
+                        for (int i = 0; i < rDecision.Actions.Count; i++)
+                        {
+                            if ((rDecision.Actions[i].Flags & ActionFlags.AutoGold) != 0)
+                            {
+                                rBestRow = i;
+                                isAutoGold = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (rBestRow < 0)
+                    {
+                        if (rDecision.Actions.Count == 1)
+                        {
+                            rBestRow = 0;
+                        }
+                        else
+                        {
+                            byte[] rFrame = source.Encode(rDecision, scanner.Episode, ++step, 0);
+                            var (qRow, _, _, _) = QueryModel(writer, reader, rFrame, prevAction, step);
+                            prevAction = qRow;
+                            rBestRow = (uint)qRow < rDecision.Actions.Count
+                                ? qRow
+                                : rDecision.Actions.FindIndex(a => a.Verb == Verb.Proceed);
+                        }
+                    }
+                    if (rBestRow < 0)
+                    {
+                        run.RewardsSetSynchronizer.SkipLocalRewardsSet();
+                        activeShopRewardsStack.Pop();
+                        waitStart = Time.GetTicksMsec();
+                        continue;
+                    }
+
+                    var rAct = rDecision.Actions[rBestRow];
+                    if (rAct.Verb == Verb.Proceed)
+                    {
+                        run.RewardsSetSynchronizer.SkipLocalRewardsSet();
+                        activeShopRewardsStack.Pop();
+                        actions.Add(new { kind = "proceed" });
+                    }
+                    else if (rAct.Verb == Verb.DiscardPotion && rAct.Source.Kind == RefKind.PotionSlot &&
+                             player.GetPotionAtSlotIndex(rAct.Source.Index) is { } rDiscarded)
+                    {
+                        string pid = rDiscarded.Id.Entry;
+                        await PotionCmd.Discard(rDiscarded);
+                        actions.Add(new { kind = "discard_potion", item = pid });
+                    }
+                    else if (rAct.Verb == Verb.ChooseOption && rAct.Source.Kind == RefKind.Reward && rAct.Source.Reward is { } chosenReward)
+                    {
+                        if (chosenReward is CardReward cr)
+                        {
+                            currentItemLabel = "CardReward";
+                            activeShopCardReward = cr;
+                            rewardSelector.ResetLastCardRewardSkipped();
+                            var deckBefore = CountDeckCards(PileType.Deck.GetPile(player).Cards);
+                            try
+                            {
+                                await run.RewardsSetSynchronizer.SelectLocalReward(cr);
+                            }
+                            finally
+                            {
+                                activeShopCardReward = null;
+                            }
+                            var (cAdded, _) = DiffDeckCards(deckBefore, CountDeckCards(PileType.Deck.GetPile(player).Cards));
+                            if (cAdded.Length > 0)
+                            {
+                                actions.Add(new { kind = "card", cards = cAdded });
+                            }
+                            else
+                            {
+                                if (!cr.SuccessfullySelected) skippedRewards.Add(cr);
+                                actions.Add(new { kind = "card_skip" });
+                            }
+                        }
+                        else if (chosenReward is PotionReward pr)
+                        {
+                            string pid = pr.Potion?.Id.Entry ?? "";
+                            bool rOk = await run.RewardsSetSynchronizer.SelectLocalReward(pr);
+                            if (rOk && pid.Length > 0)
+                                actions.Add(new { kind = "potion", item = pid });
+                        }
+                        else if (chosenReward is RelicReward rr)
+                        {
+                            string rid = rr.Relic?.Id.Entry ?? "";
+                            currentItemLabel = rid;
+                            bool rOk = await run.RewardsSetSynchronizer.SelectLocalReward(rr);
+                            if (rOk && rid.Length > 0)
+                                actions.Add(new { kind = "relic", item = rid });
+                        }
+                        else if (chosenReward is GoldReward gr)
+                        {
+                            int amt = gr.Amount;
+                            bool rOk = await run.RewardsSetSynchronizer.SelectLocalReward(gr);
+                            if (rOk)
+                                actions.Add(new { kind = "gold", amount = amt, autoGold = isAutoGold });
+                        }
+                        else
+                        {
+                            await run.RewardsSetSynchronizer.SelectLocalReward(chosenReward);
+                        }
+                    }
+                    else
+                    {
+                        run.RewardsSetSynchronizer.SkipLocalRewardsSet();
+                        activeShopRewardsStack.Pop();
+                    }
+                    waitStart = Time.GetTicksMsec();
+                    await tree.ToSignal(tree, SceneTree.SignalName.ProcessFrame);
+                    continue;
+                }
+                await tree.ToSignal(tree, SceneTree.SignalName.ProcessFrame);
+            }
+        }
+        finally
+        {
+            inShopTakeover = false;
+            activeShopRewardsStack.Clear();
+            activeShopCardReward = null;
+            LocalContext.NetId = savedLocalNetId;
+        }
+
+        var (deckAdded, deckRemoved) = DiffDeckCards(startDeckCounts, CountDeckCards(PileType.Deck.GetPile(player).Cards));
+        var result = new
+        {
+            status = "completed",
+            floor = runState.TotalFloor,
+            startGold,
+            finalGold = player.Gold,
+            startHp,
+            finalHp = player.Creature.CurrentHp,
+            relics = player.Relics.Select(r => r.Id.Entry).ToArray(),
+            potions = player.PotionSlots.Where(p => p != null).Select(p => p!.Id.Entry).ToArray(),
+            deckAdded,
+            deckRemoved,
+            actions,
+            steps
+        };
+        Directory.CreateDirectory(Path.GetDirectoryName(outputPath)!);
+        File.WriteAllText(outputPath, JsonSerializer.Serialize(result, new JsonSerializerOptions { WriteIndented = true }), new UTF8Encoding(false));
+        Log.Info($"ModelTakeover reward completed floor={runState.TotalFloor} actions={actions.Count} gold={startGold}->{player.Gold}");
     }
 
     private static async Task RunRestCore(string savePath, SceneTree tree,

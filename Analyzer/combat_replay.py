@@ -98,6 +98,7 @@ def main():
     parser.add_argument("mcr", nargs="?", type=Path, help="Path to native combat .mcr file")
     parser.add_argument("--shop-save", type=Path, help="Path to archived shop SerializableRun .run.json")
     parser.add_argument("--rest-save", type=Path, help="Path to archived campfire SerializableRun .run.json")
+    parser.add_argument("--reward-save", type=Path, help="Path to archived post-combat reward SerializableRun .post.run.json")
     parser.add_argument("--batch-report", type=Path, help="Start/watch unified-pool batch turn analysis for a report JSON")
     parser.add_argument("--batch-prioritize", type=str, help="Prioritize floor:combat[:turn] in active batch job")
     parser.add_argument("--workers", type=int, default=2, help="Max parallel workers for batch turn analysis (1-6)")
@@ -227,6 +228,29 @@ def main():
                 "floor": res.get("floor"),
                 "startHp": res.get("startHp"),
                 "finalHp": res.get("finalHp"),
+                "actionsCount": len(res.get("actions") or []),
+            }, ensure_ascii=False))
+        else:
+            print(json.dumps(res, ensure_ascii=False))
+        return
+
+    if args.reward_save:
+        resp = _send_request(port, {
+            "cmd": "run_reward",
+            "save": str(args.reward_save.resolve()),
+            "model": str(args.model.resolve()),
+            "output": str(args.output.resolve()) if args.output else None,
+            "timeScale": ts,
+        }, token=token)
+        if not resp.get("ok"):
+            sys.exit(resp.get("error", "Warm reward replay failed"))
+        res = resp["result"]
+        if args.output:
+            print(json.dumps({
+                "status": res.get("status"),
+                "floor": res.get("floor"),
+                "startGold": res.get("startGold"),
+                "finalGold": res.get("finalGold"),
                 "actionsCount": len(res.get("actions") or []),
             }, ensure_ascii=False))
         else:

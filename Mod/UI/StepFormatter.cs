@@ -581,10 +581,16 @@ internal static class StepFormatter
     }
 
     private static HashSet<(string Segment, int Floor)> equivalentShopFloors = new();
+    private static HashSet<(string Segment, int Floor)> equivalentRewardFloors = new();
 
     internal static void SetEquivalentShopFloors(IEnumerable<(string Segment, int Floor)> floors)
     {
         equivalentShopFloors = new HashSet<(string, int)>(floors);
+    }
+
+    internal static void SetEquivalentRewardFloors(IEnumerable<(string Segment, int Floor)> floors)
+    {
+        equivalentRewardFloors = new HashSet<(string, int)>(floors);
     }
 
     internal static bool IsShopOutcomeEquivalent(JsonElement s)
@@ -594,6 +600,15 @@ internal static class StepFormatter
         if (kind is not ("Shop" or "CardSelect" or "Reward" or "CardReward")) return false;
         if (!int.TryParse(Get(s, "floor").ToString(), out int fl)) return false;
         return equivalentShopFloors.Contains((Get(s, "segment").ToString(), fl));
+    }
+
+    internal static bool IsRewardOutcomeEquivalent(JsonElement s)
+    {
+        if (equivalentRewardFloors.Count == 0) return false;
+        string kind = Get(s, "kind").ToString();
+        if (kind is not ("Reward" or "CardReward")) return false;
+        if (!int.TryParse(Get(s, "floor").ToString(), out int fl)) return false;
+        return equivalentRewardFloors.Contains((Get(s, "segment").ToString(), fl));
     }
 
     private static bool? ResolveAgreesWithFirst(JsonElement s)
@@ -625,7 +640,8 @@ internal static class StepFormatter
         !IsRewardOrderEquivalent(steps, index) &&
         !IsRedundantCardRewardPreview(steps, index) &&
         !IsProceedAfterSkippedCardReward(steps, index) &&
-        !IsShopOutcomeEquivalent(steps[index]);
+        !IsShopOutcomeEquivalent(steps[index]) &&
+        !IsRewardOutcomeEquivalent(steps[index]);
 
     internal static bool IsAgreement(JsonElement s) =>
         Get(s, "status").ToString() == "analyzed" &&
@@ -635,7 +651,8 @@ internal static class StepFormatter
         IsAgreement(steps[index]) ||
         IsRewardOrderEquivalent(steps, index) ||
         IsRedundantCardRewardPreview(steps, index) ||
-        IsShopOutcomeEquivalent(steps[index]);
+        IsShopOutcomeEquivalent(steps[index]) ||
+        IsRewardOutcomeEquivalent(steps[index]);
 
     internal static bool IsCombatStep(JsonElement s, string phase) =>
         Get(s, "kind").ToString() == "Combat" || phase == T("战斗过程", "Combat");

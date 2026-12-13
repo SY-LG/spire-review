@@ -329,6 +329,7 @@ internal sealed class HistoryReader(Node screen, NButton button, string journal,
 
         var rawPhases = Phases(rawSteps);
         StepFormatter.SetEquivalentShopFloors(ShopReviewView.ComputeEquivalentShopFloors(journal, id, character, rawSteps));
+        StepFormatter.SetEquivalentRewardFloors(RewardReviewHelper.ComputeEquivalentRewardFloors(journal, id, character, rawSteps));
         var keptIndices = new List<int>(rawSteps.Length);
         int hiddenTrivial = 0;
         for (int idx = 0; idx < rawSteps.Length; idx++)
@@ -381,6 +382,7 @@ internal sealed class HistoryReader(Node screen, NButton button, string journal,
         string modelFile = Get(report, "model", "file").ToString();
         ShopReviewView.EnsureBackgroundShopReplays(journal, id, character, rawSteps);
         RestReviewHelper.EnsureBackgroundRestReplays(journal, id, character, rawSteps);
+        RewardReviewHelper.EnsureBackgroundRewardReplays(journal, id, character, rawSteps);
 
         var summaryRow = new HBoxContainer();
         summaryRow.AddThemeConstantOverride("separation", 8);
@@ -1862,6 +1864,8 @@ internal sealed class HistoryReader(Node screen, NButton button, string journal,
 
         if (Get(s, "kind").ToString() == "Rest" && Get(s, "floor").TryGetInt32(out int restFl))
             RestReviewHelper.AppendRestSimulationCard(rightCol, journal, id, character, restFl);
+        else if (Get(s, "kind").ToString() is "Reward" or "CardReward" && Get(s, "floor").TryGetInt32(out int rewFl))
+            RewardReviewHelper.AppendRewardSimulationCard(rightCol, journal, id, character, Get(s, "segment").ToString(), rewFl, allSteps);
 
         if (Get(s, "guardEvent") is { ValueKind: JsonValueKind.String } ge && ge.GetString() is { Length: > 0 } guardName)
         {
