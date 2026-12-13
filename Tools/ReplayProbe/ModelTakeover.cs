@@ -1219,6 +1219,8 @@ internal static class ModelTakeover
         inShopTakeover = true;
         activeShopRewardsStack.Clear();
         activeShopCardReward = null;
+        string status = "completed";
+        string? stopReason = null;
         using var selectorScope = run.CardSelectorStack.PushSelector(player, rewardSelector);
         try
         {
@@ -1378,6 +1380,27 @@ internal static class ModelTakeover
                 }
                 await tree.ToSignal(tree, SceneTree.SignalName.ProcessFrame);
             }
+
+            if (offerTask.IsFaulted)
+            {
+                status = "error";
+                stopReason = offerTask.Exception?.GetBaseException().Message ?? "reward_task_faulted";
+            }
+            else if (offerTask.IsCanceled)
+            {
+                status = "error";
+                stopReason = "reward_task_canceled";
+            }
+            else if (!offerTask.IsCompleted)
+            {
+                status = "partial";
+                stopReason = iter >= 40 ? "max_iterations" : "wait_timeout";
+            }
+            else if (activeShopRewardsStack.Count > 0)
+            {
+                status = "partial";
+                stopReason = "uncompleted_rewards_stack";
+            }
         }
         finally
         {
@@ -1390,12 +1413,14 @@ internal static class ModelTakeover
         var (deckAdded, deckRemoved) = DiffDeckCards(startDeckCounts, CountDeckCards(PileType.Deck.GetPile(player).Cards));
         var result = new
         {
-            status = "completed",
+            status,
+            stopReason,
             floor = runState.TotalFloor,
             startGold,
             finalGold = player.Gold,
             startHp,
             finalHp = player.Creature.CurrentHp,
+            finalMaxHp = player.Creature.MaxHp,
             relics = player.Relics.Select(r => r.Id.Entry).ToArray(),
             potions = player.PotionSlots.Where(p => p != null).Select(p => p!.Id.Entry).ToArray(),
             deckAdded,
@@ -1405,7 +1430,7 @@ internal static class ModelTakeover
         };
         Directory.CreateDirectory(Path.GetDirectoryName(outputPath)!);
         File.WriteAllText(outputPath, JsonSerializer.Serialize(result, new JsonSerializerOptions { WriteIndented = true }), new UTF8Encoding(false));
-        Log.Info($"ModelTakeover reward completed floor={runState.TotalFloor} actions={actions.Count} gold={startGold}->{player.Gold}");
+        Log.Info($"ModelTakeover reward {status} floor={runState.TotalFloor} actions={actions.Count} gold={startGold}->{player.Gold} hp={startHp}->{player.Creature.CurrentHp}/{player.Creature.MaxHp}");
     }
 
     private static async Task RunRestCore(string savePath, SceneTree tree,

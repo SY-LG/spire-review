@@ -109,5 +109,8 @@ internal static class StorageManager
     {
         DeleteDirectoryContents(TryGetSafeSubdir("reports"));
         DeleteDirectoryContents(TryGetSafeSubdir("reports-index"));
+        ShopReviewView.ResetAutoAttempts();
+        RestReviewHelper.ResetAutoAttempts();
+        RewardReviewHelper.ResetAutoAttempts();
     }
 }

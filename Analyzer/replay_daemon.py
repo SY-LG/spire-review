@@ -896,10 +896,13 @@ class BatchTurnJob:
                     f.result()
 
             with self.cv:
+                interrupted = bool(getattr(self.daemon, "shutting_down", False))
+                missing_expected = any(k not in self.turn_results for k in candidate_turns)
                 has_gaps = any(r.get("status") not in (None, "ok") for r in self.turn_results.values())
-                final_st = "partial" if has_gaps else "completed"
+                final_st = "partial" if (interrupted or missing_expected or has_gaps) else "completed"
                 self._write_snapshot(final_st)
-                self._append_timing_archive(final_st)
+                if not interrupted and not missing_expected:
+                    self._append_timing_archive(final_st)
                 self.running = False
                 self.stage = final_st
         except Exception as exc:

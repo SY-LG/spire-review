@@ -307,6 +307,37 @@ class BatchTurnDiffTest(unittest.TestCase):
             self.assertEqual(res["turnDiffCount"], 1)
             self.assertEqual([(t["floor"], t["turn"]) for t in res["turns"]], [(1, 1)])
 
+    def test_batch_job_marks_partial_on_shutdown_with_unchecked_turns(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            rep_dir = root / "reports"
+            rep_dir.mkdir()
+            mcr_dir = root / "replays" / "RUN_SHUT"
+            mcr_dir.mkdir(parents=True)
+            (mcr_dir / "floor1-combat1.mcr").write_bytes(b"fake_mcr")
+            report_path = rep_dir / "rep.json"
+            report_path.write_text(json.dumps({
+                "runId": "RUN_SHUT",
+                "steps": [
+                    {"kind": "Combat", "floor": 1, "combat": 1, "turn": 1, "status": "analyzed", "agreesWithFirst": False},
+                    {"kind": "Combat", "floor": 1, "combat": 1, "turn": 2, "status": "analyzed", "agreesWithFirst": False},
+                ],
+            }), encoding="utf-8")
+            out_path = rep_dir / "turns-RUN_SHUT.json"
+            fake = _FakeDaemon("SHA_SHUT", {
+                ("floor1-combat1.mcr", 0, 0): {"baselinePostTurns": {"1": _make_snap(hp=50), "2": _make_snap(hp=50)}},
+                ("floor1-combat1.mcr", 1, 1): {"status": "turn_completed", "postTurnState": _make_snap(hp=48), "turns": []},
+                ("floor1-combat1.mcr", 2, 1): {"status": "turn_completed", "postTurnState": _make_snap(hp=50), "turns": []},
+            })
+            fake.shutting_down = True
+            job = BatchTurnJob(fake, report_path, root / "m.pt", out_path, max_workers=1, time_scale=24.0)
+            job.run()
+            self.assertEqual(fake.exec_calls, 0)
+            res = json.loads(out_path.read_text(encoding="utf-8"))
+            self.assertEqual(res["status"], "partial")
+            self.assertEqual(res["checkedTurns"], 0)
+            self.assertFalse((root / "timing-history.jsonl").exists())
+
     def test_get_engine_reloads_when_model_file_changes_at_same_path(self):
         import types
         with tempfile.TemporaryDirectory() as tmp:

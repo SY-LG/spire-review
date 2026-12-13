@@ -10,6 +10,9 @@ namespace SpireReview;
 internal static class RewardReviewHelper
 {
     private static readonly ConcurrentDictionary<string, Task<JsonElement>> activeRewardRuns = new(StringComparer.OrdinalIgnoreCase);
+    private static readonly ConcurrentDictionary<string, byte> autoAttempted = new(StringComparer.OrdinalIgnoreCase);
+
+    internal static void ResetAutoAttempts() => autoAttempted.Clear();
 
     internal static string CachePath(string journalPath, string runId, int floor) =>
         Path.Combine(Path.GetDirectoryName(journalPath)!, "reports", $"reward-{runId}-f{floor}.json");
@@ -68,6 +71,7 @@ internal static class RewardReviewHelper
 
             string cachePath = CachePath(journalPath, runId, fl);
             if (TryLoadValidCache(cachePath, character, out _)) continue;
+            if (!autoAttempted.TryAdd($"{cachePath}|{character}", 0)) continue;
 
             _ = activeRewardRuns.GetOrAdd(cachePath, key => Task.Run(() =>
             {
@@ -134,16 +138,17 @@ internal static class RewardReviewHelper
             string cachePath = CachePath(journalPath, runId, fl);
             if (TryLoadValidCache(cachePath, character, out var modelData))
             {
-                if (IsFinalOutcomeEquivalent(rawSteps, seg, fl, modelData))
+                bool? outcome = IsFinalOutcomeEquivalent(rawSteps, seg, fl, modelData);
+                if (outcome == true)
                     eq.Add((seg, fl));
-                else
+                else if (outcome == false)
                     diff.Add((seg, fl));
             }
         }
         return (eq, diff);
     }
 
-    internal static bool IsFinalOutcomeEquivalent(JsonElement[] rawSteps, string seg, int floor, JsonElement modelData)
+    internal static bool? IsFinalOutcomeEquivalent(JsonElement[] rawSteps, string seg, int floor, JsonElement modelData)
     {
         int firstIdx = -1, lastIdx = -1;
         for (int i = 0; i < rawSteps.Length; i++)
@@ -156,20 +161,21 @@ internal static class RewardReviewHelper
                 lastIdx = i;
             }
         }
-        if (firstIdx < 0 || lastIdx < 0) return false;
+        if (firstIdx < 0 || lastIdx < 0) return null;
 
-        // First non-reward step after rewards on this segment (typically Map on the same floor)
+        // First non-reward step after rewards on the same floor and segment (typically Map on the same floor)
         int postIdx = -1;
         for (int i = lastIdx + 1; i < rawSteps.Length; i++)
         {
             if (Get(rawSteps[i], "segment").ToString() != seg) break;
+            if (int.TryParse(Get(rawSteps[i], "floor").ToString(), out int stepFl) && stepFl != floor) break;
             if (Items(Get(rawSteps[i], "publicView", "deck")).Length > 0)
             {
                 postIdx = i;
                 break;
             }
         }
-        if (postIdx < 0) return false;
+        if (postIdx < 0) return null;
 
         var preView = Get(rawSteps[firstIdx], "publicView");
         var postView = Get(rawSteps[postIdx], "publicView");
@@ -178,6 +184,16 @@ internal static class RewardReviewHelper
         if (Get(postView, "gold").ValueKind != JsonValueKind.Number ||
             Get(modelData, "finalGold").ValueKind != JsonValueKind.Number ||
             Get(postView, "gold").GetInt32() != Get(modelData, "finalGold").GetInt32())
+            return false;
+
+        // 1b. HP & MaxHP (e.g. Strawberry/Pear/Mango or healing rewards)
+        if (Get(postView, "hp").ValueKind == JsonValueKind.Number &&
+            Get(modelData, "finalHp").ValueKind == JsonValueKind.Number &&
+            Get(postView, "hp").GetInt32() != Get(modelData, "finalHp").GetInt32())
+            return false;
+        if (Get(postView, "maxHp").ValueKind == JsonValueKind.Number &&
+            Get(modelData, "finalMaxHp").ValueKind == JsonValueKind.Number &&
+            Get(postView, "maxHp").GetInt32() != Get(modelData, "finalMaxHp").GetInt32())
             return false;
 
         // 2. Relics (sorted IDs)
@@ -261,10 +277,13 @@ internal static class RewardReviewHelper
         head.AddChild(ReviewTheme.MakeLabel(T("模型战后奖励推演", "Model Post-Combat Reward Simulation"), 14, ReviewTheme.ModelPurple));
         if (hasCache)
         {
-            bool eq = IsFinalOutcomeEquivalent(rawSteps, seg, floor, data);
-            head.AddChild(ReviewTheme.MakePill(
-                eq ? T("最终结果一致", "Outcome Equivalent") : T("最终结果存在差异", "Outcome Differs"),
-                eq ? ReviewTheme.AgreeGreen : ReviewTheme.DisagreeRed, 11));
+            bool? eq = IsFinalOutcomeEquivalent(rawSteps, seg, floor, data);
+            if (eq.HasValue)
+            {
+                head.AddChild(ReviewTheme.MakePill(
+                    eq.Value ? T("最终结果一致", "Outcome Equivalent") : T("最终结果存在差异", "Outcome Differs"),
+                    eq.Value ? ReviewTheme.AgreeGreen : ReviewTheme.DisagreeRed, 11));
+            }
         }
         box.AddChild(head);
 

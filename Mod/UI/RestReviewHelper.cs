@@ -10,6 +10,9 @@ namespace SpireReview;
 internal static class RestReviewHelper
 {
     private static readonly ConcurrentDictionary<string, Task<JsonElement>> activeRestRuns = new(StringComparer.OrdinalIgnoreCase);
+    private static readonly ConcurrentDictionary<string, byte> autoAttempted = new(StringComparer.OrdinalIgnoreCase);
+
+    internal static void ResetAutoAttempts() => autoAttempted.Clear();
 
     internal static string CachePath(string journalPath, string runId, int floor) =>
         Path.Combine(Path.GetDirectoryName(journalPath)!, "reports", $"rest-{runId}-f{floor}.json");
@@ -98,6 +101,7 @@ internal static class RestReviewHelper
 
             string cachePath = CachePath(journalPath, runId, fl);
             if (TryLoadValidCache(cachePath, character, out _)) continue;
+            if (!autoAttempted.TryAdd($"{cachePath}|{character}", 0)) continue;
 
             _ = activeRestRuns.GetOrAdd(cachePath, key => Task.Run(() =>
             {

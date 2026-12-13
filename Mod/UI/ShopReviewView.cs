@@ -140,6 +140,10 @@ internal static class ShopReviewView
         }));
     }
 
+    private static readonly ConcurrentDictionary<string, byte> AutoAttempted = new(StringComparer.OrdinalIgnoreCase);
+
+    internal static void ResetAutoAttempts() => AutoAttempted.Clear();
+
     internal static void EnsureBackgroundShopReplays(string journalPath, string runId, string character, JsonElement[] rawSteps, Action? onAnyCompleted = null)
     {
         string? reviewDir = Path.GetDirectoryName(journalPath);
@@ -160,6 +164,8 @@ internal static class ShopReviewView
 
             string cachePath = Path.Combine(reviewDir, "reports", $"shop-{runId}-f{floorNum}.json");
             if (TryLoadValidCache(cachePath, character, out var cached) && Get(cached, "status").ToString() == "complete")
+                continue;
+            if (!AutoAttempted.TryAdd($"{cachePath}|{character}", 0))
                 continue;
 
             _ = GetOrStartShopReplay(shopSave, character, cachePath).ContinueWith(t =>
